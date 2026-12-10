@@ -1,0 +1,26 @@
+name: "hairpin"
+description: "Technical double-hairpin & sweeping turn circuit testing tight curvature slowdown and recovery."
+theme: "dark_mat"              # "dark_mat" | "white_board"
+lane_width_m: 0.28
+pixels_per_meter: 280
+dash_length_m: 0.085
+dash_gap_m: 0.075
+dash_width_m: 0.018
+start_s_m: 0.35
+waypoints_m:
+  - [0.75, 0.55]
+  - [1.80, 0.55]
+  - [2.95, 0.55]
+  - [3.55, 0.85]
+  - [3.60, 1.35]
+  - [3.15, 1.65]
+  - [2.50, 1.60]
+  - [2.15, 1.95]
+  - [2.50, 2.35]
+  - [3.10, 2.55]
+  - [2.75, 2.95]
+  - [1.75, 2.95]
+  - [0.80, 2.85]
+  - [0.35, 2.40]
+  - [0.40, 1.75]
+  - [0.35, 1.05]

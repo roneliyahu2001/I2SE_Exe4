@@ -1,0 +1,117 @@
+# Centralized configuration for Ex4: The Amazing Race Autonomous RC Car Framework
+# All paths are relative to repository root (zero hardcoded absolute paths).
+
+vision:
+  # Working resolution for real-time vision (keeps CPU FPS well above 30 FPS even on 1080p inputs)
+  proc_width: 640
+  proc_height: 360
+  # Horizon / ROI fractions (relative to frame height). Real FPV horizon sits at ~0.52.
+  roi_top_frac: 0.50
+  roi_bottom_frac: 0.98
+  # Track polarity mode: "auto" | "dark_road" | "light_road"
+  # auto inspects near-field road luminance & saturation to handle dark mats and white boards
+  polarity_mode: "auto"
+  # Threshold for auto polarity switch (median near-field grayscale V value)
+  auto_light_road_v_thresh: 135
+  # Road surface max HSV saturation (low-saturation asphalt or white foam board)
+  road_max_saturation: 75
+  # Adaptive local contrast parameters for dashed centerline extraction
+  blur_kernel: 5
+  dash_contrast_thresh: 24          # Min luminance contrast vs local background
+  adaptive_block_size: 41           # Local neighborhood window (odd px at proc resolution)
+  min_dash_area: 18                 # Min contour area (px^2 at 640x360)
+  max_dash_area: 8500               # Max contour area (filters out large background blobs)
+  max_dash_width_frac: 0.28         # Reject wide horizontal patterns (e.g., checkered finish line)
+  min_dash_points: 3                # Minimum valid vertical slices/blobs for high-confidence fit
+  num_scan_slices: 18               # Vertical slices across ROI for centerline sampling
+  lookahead_y_frac: 0.62            # Target lookahead row (fraction of full frame height)
+  near_y_frac: 0.86                 # Near-field row for lateral offset error
+  # Temporal smoothing (EMA alpha in (0, 1]; higher = faster response, lower = smoother)
+  ema_alpha: 0.55
+  max_lateral_jump: 0.35            # Outlier rejection threshold in normalized [-1, 1] x-coords
+  hold_frames_on_loss: 6            # Coast gracefully using last track for N frames if temporarily occluded
+
+control:
+  # Control convention (assignment hard constraint):
+  #   wheel: 0..100 (50 = straight, <50 = left, >50 = right)
+  #   speed: 0..100 (forward only, never reverse)
+  wheel_center: 50.0
+  wheel_min: 0.0
+  wheel_max: 100.0
+  # Steering PID + Lookahead Heading gains (calibrated for top-down BEV Pure-Pursuit errors)
+  kp_lateral: 52.0                  # Lateral offset gain (wheel % per unit normalized offset)
+  kp_heading: 52.0                  # Lookahead heading error gain (wheel % per rad)
+  kd_lateral: 10.0                  # PD damping prevents hairpin inside-curb overshoot
+  ki_lateral: 0.0                   # Optional tiny integral trim (default 0 to avoid windup)
+  max_integral: 0.25
+  # Steering slew-rate limit (max wheel % change per frame @ 30fps equivalent) + 1-Euro adaptive EMA
+  max_wheel_delta_per_step: 14.0
+  wheel_ema_alpha: 0.58
+  # Curvature- and confidence-adaptive forward speed (0..100, forward-only)
+  speed_min_cruise: 24.0            # Controlled forward speed on tight 180-deg hairpins
+  speed_max_straight: 84.0          # Fast forward speed on clear straightaways
+  curvature_slowdown_gain: 75.0     # Early braking proportional to upcoming BEV curvature
+  steering_slowdown_gain: 1.60      # Additional braking proportional to |wheel - 50|
+  min_confidence_to_drive: 0.22     # Below this confidence, slow down / stop safely
+  low_confidence_crawl_speed: 18.0  # Safe search speed during brief low-confidence glitches
+  lost_lane_stop_frames: 10         # Stop forward motion if lane lost for this many consecutive frames
+
+recording:
+  output_root: "runs"
+  # Codec preference order: avc1 produces H.264 MP4 playable in macOS QuickTime & mobile browsers
+  codec_preference: ["avc1", "H264", "mp4v"]
+  overlay_centerline_color_bgr: [0, 255, 255]  # Bright Yellow (BGR)
+  overlay_boundary_color_bgr: [255, 190, 0]    # Cyan-Blue subtle lane boundary markers
+  overlay_target_color_bgr: [0, 140, 255]      # Orange lookahead target point
+  centerline_thickness: 4
+
+hardware:
+  # Protocol discovered from https://github.com/naomital/my-car-control
+  car_ip: "172.16.11.1"
+  control_port: 23458
+  rtsp_url: "rtsp://172.16.11.1/live/ch00_1"
+  heartbeat_hz: 20.0
+  watchdog_timeout_sec: 0.5        # Auto-stop if no fresh frame/command for > 0.5 s
+  mock_mode: true                   # Safe default; switch to false when connected to car Wi-Fi
+  # 16-byte UDP packet template & offsets
+  base_packet_hex: "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+  steering_byte_offset: 9
+  throttle_byte_offset: 10
+  checksum_byte_offset: 14
+  checksum_input_offsets: [9, 10, 11]
+  # Race-day calibration parameters (exposed live in the smartphone Web UI)
+  steering_center_byte: 128         # 0x80
+  steering_min_byte: 64             # 0x40 (full left)
+  steering_max_byte: 192            # 0xC0 (full right)
+  invert_steering: false            # Flip if a particular car steers opposite to expected
+  steering_trim: 0.0                # Fine wheel % trim (-15..+15) to make car track straight at 50%
+  throttle_stop_byte: 128           # 0x80
+  throttle_min_move_byte: 134       # 0x86 (minimum pulse to overcome static friction)
+  throttle_max_byte: 168            # 0xA8 (safe ceiling for indoor track racing)
+  pulse_test_duration_sec: 0.35     # Duration for Web UI race-day manual pulse tests
+
+simulator:
+  default_track: "config/tracks/oval.yaml"
+  fps: 30.0
+  frame_width: 640
+  frame_height: 360
+  # Mini RC car bicycle model parameters (meters / radians)
+  wheelbase_m: 0.085
+  max_steer_rad: 0.58               # ~33 deg max front wheel angle
+  max_speed_mps: 0.95               # Realistic mini FPV RC car indoor speed (~0.95 m/s)
+  actuation_lag_frames: 1           # Simulated Wi-Fi + servo delay
+  # Camera extrinsics matching real mini roof-mounted FPV camera (horizon ~52-53% height)
+  camera_height_m: 0.055
+  camera_pitch_deg: -2.0            # Slight upward angle -> horizon sits at ~52% frame height
+  camera_hfov_deg: 105.0
+  # Domain randomization / realism imperfections (enabled by default so sim is never sterile)
+  brightness_jitter: 6.0
+  noise_std: 3.0
+  camera_pitch_jitter_deg: 0.4
+  camera_roll_jitter_deg: 0.6
+
+web:
+  host: "0.0.0.0"
+  port: 8000
+  stream_fps: 25
+  jpeg_quality: 80

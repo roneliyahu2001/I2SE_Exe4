@@ -1,0 +1,137 @@
+"""Unified abstract interfaces and data contracts shared by Video, Sim, and Live Car modes."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+
+
+@dataclass
+class FramePacket:
+    """A single video frame emitted by any FrameSource."""
+
+    frame: np.ndarray            # BGR uint8 image (H, W, 3)
+    frame_index: int             # 0-based sequential frame index
+    timestamp_sec: float         # Timestamp in seconds aligned with video FPS
+    fps: float                   # Source nominal FPS
+    lap_count: int = 0           # Optional lap count (populated by Simulator)
+    lane_violations: int = 0     # Optional out-of-lane count (populated by Simulator)
+
+
+@dataclass
+class LaneDetection:
+    """Output of the lane & centerline perception stage."""
+
+    centerline_points: list[tuple[int, int]] = field(default_factory=list)
+    left_boundary_points: list[tuple[int, int]] = field(default_factory=list)
+    right_boundary_points: list[tuple[int, int]] = field(default_factory=list)
+    dash_points: list[tuple[int, int]] = field(default_factory=list)
+    target_point: Optional[tuple[int, int]] = None
+    lateral_offset: float = 0.0      # Normalized [-1, 1]: <0 lane left, >0 lane right
+    heading_error: float = 0.0       # Radians: <0 curves left, >0 curves right
+    curvature: float = 0.0           # Normalized curvature magnitude [0, ~2]
+    lane_width_px: float = 0.0       # Estimated lane width near bottom of frame
+    confidence: float = 0.0          # Detection confidence in [0.0, 1.0]
+    detected_polarity: str = "dark_road"  # "dark_road" | "light_road"
+    detection_mode: str = "none"     # "dash+road" | "dash" | "boundary" | "road" | "hold" | "none"
+    latency_ms: float = 0.0
+
+
+@dataclass
+class ControlCommand:
+    """Autonomous drive command obeying Ex4 hard constraints.
+
+    - wheel: 0.0 to 100.0 (50.0 = straight forward, <50 = left, >50 = right)
+    - speed: 0.0 to 100.0 (forward only — never negative / no reverse)
+    """
+
+    wheel: float = 50.0
+    speed: float = 0.0
+    steering_error: float = 0.0
+    safety_stop: bool = False
+    reason: str = "ok"
+
+    def clamped(self) -> "ControlCommand":
+        return ControlCommand(
+            wheel=float(np.clip(self.wheel, 0.0, 100.0)),
+            speed=float(np.clip(self.speed, 0.0, 100.0)),
+            steering_error=float(self.steering_error),
+            safety_stop=self.safety_stop,
+            reason=self.reason,
+        )
+
+
+class FrameSource(ABC):
+    """Abstract video frame producer (Video file, FPV Simulator, or Live RTSP stream)."""
+
+    @abstractmethod
+    def open(self) -> None:
+        """Initialize the video source."""
+
+    @abstractmethod
+    def read(self) -> Optional[FramePacket]:
+        """Return the next FramePacket, or None when the stream ends."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release underlying resources."""
+
+    @property
+    @abstractmethod
+    def fps(self) -> float:
+        """Nominal frame rate of the source."""
+
+    @property
+    @abstractmethod
+    def frame_size(self) -> tuple[int, int]:
+        """(width, height) of frames returned by read()."""
+
+    @property
+    def total_frames(self) -> Optional[int]:
+        """Total frame count if known (e.g., video file), else None."""
+        return None
+
+
+class CarActuator(ABC):
+    """Abstract car actuator (No-op for Video Replay, Sim physics, or Wi-Fi UDP RC Car)."""
+
+    @abstractmethod
+    def send(self, command: ControlCommand) -> None:
+        """Apply a wheel/speed control command."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Immediately stop forward motion and center steering."""
+
+    def emergency_stop(self) -> None:
+        """Hard E-STOP (override in hardware adapter for repeated UDP bursts + latch)."""
+        self.stop()
+
+    def close(self) -> None:
+        """Release actuator resources safely."""
+        self.stop()
+
+
+class LaneDetector(ABC):
+    """Abstract lane & yellow-centerline perception module."""
+
+    @abstractmethod
+    def detect(self, frame: np.ndarray) -> LaneDetection:
+        """Detect lane centerline and geometric driving errors from a BGR frame."""
+
+    def reset(self) -> None:
+        """Reset any temporal smoothing state between runs."""
+
+
+class Controller(ABC):
+    """Abstract autonomous steering & forward-speed controller."""
+
+    @abstractmethod
+    def compute(self, detection: LaneDetection, dt: float) -> ControlCommand:
+        """Compute wheel (0-100%, 50%=straight) and speed (0-100%, forward-only)."""
+
+    def reset(self) -> None:
+        """Reset controller internal state (PID memory, slew limiter) between runs."""

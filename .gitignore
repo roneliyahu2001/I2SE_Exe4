@@ -1,0 +1,35 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large media & generated outputs (keep repo lightweight for GitHub)
+runs/*
+data/raw_videos/*.mp4
+data/raw_videos/**/*.mp4
+data/reference_demos/*.mp4
+*.avi
+*.mov
+*.zip
+
+# Keep directory structure tracked
+!runs/.gitkeep
+!data/raw_videos/.gitkeep
+!data/reference_demos/.gitkeep

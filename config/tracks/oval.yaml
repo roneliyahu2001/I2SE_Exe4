@@ -1,0 +1,23 @@
+name: "oval"
+description: "Classic high-speed indoor racing oval on a dark printed race mat with curbs and checkered start/finish."
+theme: "dark_mat"              # "dark_mat" | "white_board"
+lane_width_m: 0.28
+pixels_per_meter: 280
+dash_length_m: 0.085
+dash_gap_m: 0.075
+dash_width_m: 0.018
+start_s_m: 0.35                # Start slightly past checkered finish line on bottom straight
+# Closed-loop centerline control waypoints in meters (clockwise in image coords: +x right, +y down)
+waypoints_m:
+  - [0.85, 0.55]
+  - [1.75, 0.55]
+  - [2.65, 0.55]
+  - [3.25, 0.85]
+  - [3.35, 1.35]
+  - [3.25, 1.85]
+  - [2.65, 2.15]
+  - [1.75, 2.15]
+  - [0.85, 2.15]
+  - [0.35, 1.85]
+  - [0.25, 1.35]
+  - [0.35, 0.85]

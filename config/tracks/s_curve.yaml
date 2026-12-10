@@ -1,0 +1,23 @@
+name: "s_curve"
+description: "Flowing S-curve chicane circuit on a white marker board with solid black lane boundaries and black dashed centerline."
+theme: "white_board"           # "dark_mat" | "white_board"
+lane_width_m: 0.28
+pixels_per_meter: 280
+dash_length_m: 0.085
+dash_gap_m: 0.075
+dash_width_m: 0.017
+start_s_m: 0.30
+waypoints_m:
+  - [0.80, 0.55]
+  - [1.70, 0.55]
+  - [2.70, 0.55]
+  - [3.40, 0.80]
+  - [3.50, 1.35]
+  - [3.20, 1.95]
+  - [2.60, 2.10]
+  - [2.15, 1.55]
+  - [1.65, 1.45]
+  - [1.20, 2.05]
+  - [0.60, 2.05]
+  - [0.30, 1.50]
+  - [0.35, 0.90]

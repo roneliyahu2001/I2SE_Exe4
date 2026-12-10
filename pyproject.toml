@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amazing-race-rc"
+version = "1.0.0"
+description = "Ex4: The Amazing Race — Real-time Autonomous Control of Mini FPV RC Cars"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python>=4.9.0",
+    "numpy>=1.26.0",
+    "PyYAML>=6.0.1",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "qrcode>=7.4.2",
+    "matplotlib>=3.8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+race-rc = "src.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
