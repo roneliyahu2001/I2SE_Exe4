@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
@@ -70,6 +70,27 @@ class _BEVWindowSample:
     dash_hit: bool
 
 
+class RoiGeometry(NamedTuple):
+    """Analysed image region as fractions of the frame (resolution independent).
+
+    ``band`` = (x0, y0, x1, y1): the only rows/cols the detector ever reads (early ROI crop).
+    ``trapezoid`` = 4 (x, y) corners of the IPM source quad (TL, TR, BR, BL); the bottom corners
+    lie slightly outside the frame so the lane is still seen in sharp turns.
+    """
+
+    band: tuple[float, float, float, float]
+    trapezoid: tuple[tuple[float, float], ...]
+
+
+def roi_geometry(cfg: VisionConfig) -> RoiGeometry:
+    """Single source of truth for the ROI crop + IPM trapezoid (detector and GUI overlay)."""
+    y_top = float(np.clip(max(cfg.roi_top_frac + 0.06, 0.56), 0.52, 0.68))
+    y_bot = float(np.clip(cfg.roi_bottom_frac, 0.90, 1.0))
+    side = float(np.clip(getattr(cfg, "roi_side_margin_frac", 0.0), 0.0, 0.15))
+    trap = ((0.16, y_top), (0.84, y_top), (1.06, y_bot), (-0.06, y_bot))
+    return RoiGeometry(band=(side, y_top, 1.0 - side, y_bot), trapezoid=trap)
+
+
 class PolarityAdaptiveLaneDetector(LaneDetector):
     """Real-time BEV Sliding-Window + Huber-Kalman autonomous lane centerline detector."""
 
@@ -104,6 +125,7 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         # Colored-mat surface model (e.g. pink/red/blue foam mats with black borders & dashes)
         self._surf_lab: Optional[np.ndarray] = None
         self._surf_colored: bool = False
+        self._mat_chain_n: int = 0
 
         # Persistent stateful tracker (Kalman filter on BEV curve state [c0, c1, c2])
         self._ema_v_med: Optional[float] = None
@@ -111,6 +133,8 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         self._kf_state: Optional[np.ndarray] = None  # [c0, c1, c2] in BEV coords
         self._kf_cov: np.ndarray = np.diag([400.0, 400.0, 400.0]).astype(np.float64)
         self._u_max_ema: float = 0.80
+        self._speed_hint: float = 0.0  # last commanded speed % (set by the pipeline)
+        self._ema_far: float = 0.0
         self._lost_count: int = 0
         self._ema_lat: float = 0.0
         self._ema_head: float = 0.0
@@ -126,18 +150,22 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         self._ema_lat = 0.0
         self._ema_head = 0.0
         self._ema_curv = 0.0
+        self._ema_far = 0.0
         self._wb_gains = np.ones(3, dtype=np.float32)
         self._wb_seeded = False
         self._surf_lab = None
         self._surf_colored = False
 
+    def set_speed_hint(self, speed_pct: float) -> None:
+        """Last commanded speed % (0..100): stretches the pure-pursuit lookahead at speed."""
+        self._speed_hint = float(np.clip(speed_pct, 0.0, 100.0)) if math.isfinite(speed_pct) else 0.0
+
     def _compute_roi_band(self, w: int, h: int) -> tuple[tuple[int, int], tuple[int, int]]:
         """Rows/cols (proc resolution) covering the IPM trapezoid plus a 2px interpolation guard."""
-        y_top = float(np.clip(max(self.cfg.roi_top_frac + 0.06, 0.56), 0.52, 0.68) * h)
-        y_bot = float(np.clip(self.cfg.roi_bottom_frac, 0.90, 1.0) * h)
+        side, y_top_f, _, y_bot_f = roi_geometry(self.cfg).band
+        y_top, y_bot = y_top_f * h, y_bot_f * h
         r0 = max(0, int(math.floor(y_top)) - 2)
         r1 = min(h, int(math.ceil(y_bot)) + 2)
-        side = float(np.clip(getattr(self.cfg, "roi_side_margin_frac", 0.0), 0.0, 0.15))
         c0 = max(0, int(math.floor(side * w)))
         c1 = min(w, w - c0)
         return (r0, r1), (c0, c1)
@@ -205,18 +233,7 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
     def _build_ipm_matrices(
         self, w: int, h: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        y_top = float(np.clip(max(self.cfg.roi_top_frac + 0.06, 0.56), 0.52, 0.68) * h)
-        y_bot = float(np.clip(self.cfg.roi_bottom_frac, 0.90, 1.0) * h)
-
-        src = np.array(
-            [
-                [0.16 * w, y_top],
-                [0.84 * w, y_top],
-                [1.06 * w, y_bot],
-                [-0.06 * w, y_bot],
-            ],
-            dtype=np.float32,
-        )
+        src = np.array([[fx * w, fy * h] for fx, fy in roi_geometry(self.cfg).trapezoid], dtype=np.float32)
         # Leave 24px horizontal margin in BEV so sharp curves remain inside BEV canvas
         dst = np.array(
             [
@@ -281,6 +298,7 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         #     Learn the surface color under the bumper and segment it as a light road whose board
         #     mask is "same color as the surface" instead of "neutral white".
         board_override: Optional[np.ndarray] = None
+        self._mat_chain_n = 0
         if surface_colored:
             polarity = "light_road"
             y0, y1 = self._SURF_ROWS
@@ -312,11 +330,14 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         # Guard against blank/occluded/featureless frames (e.g., lens covered or flat gray screen)
         bev_fov_vals = gray[self._bev_fov_mask > 0]
         has_scene_structure = (bev_fov_vals.size > 0) and (float(np.std(bev_fov_vals)) >= 6.0)
-        windows = (
-            self._sliding_window_search(likelihood, dash_heat, ego_corridor, anchor_x)
-            if has_scene_structure
-            else []
-        )
+        windows: list[_BEVWindowSample] = []
+        if has_scene_structure and self._mat_chain_n >= 2:
+            # Colored mat with a validated dash chain: sample the centerline from the chain itself.
+            # When the car has drifted onto a border the chain leaves the near field sideways and
+            # a bottom-up search would start on the border; the fit extrapolates the chain instead.
+            windows = self._chain_windows(dash_heat, ego_corridor)
+        if has_scene_structure and len(windows) < 2:
+            windows = self._sliding_window_search(likelihood, dash_heat, ego_corridor, anchor_x)
 
         # 6. Fit regularized BEV curve & update 3-state Huber-clamped Kalman filter
         if len(windows) >= 2:
@@ -351,9 +372,14 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
 
         if state is not None:
             c0, c1, c2 = float(state[0]), float(state[1]), float(state[2])
-            # Evaluate at near-field u_near = 0.16 and lookahead u_look = min(0.56, u_max_ema)
+            # Evaluate at near-field u_near = 0.16 and a speed-adaptive lookahead: the faster the
+            # car, the further ahead the pure-pursuit point (0.56 -> ~0.70 at full speed), which
+            # gives earlier turn-in and calmer straights (classic Lp ~ v scheduling). Never past
+            # the visible part of the curve (u_max_ema).
+            v = float(np.clip(self._speed_hint / 100.0, 0.0, 1.0))
             u_near = 0.16
-            u_look = float(np.clip(min(0.56, self._u_max_ema), 0.28, 0.62))
+            g = float(getattr(self.cfg, "lookahead_speed_gain", 0.16))
+            u_look = float(np.clip(min(0.56 + g * v, self._u_max_ema), 0.28, 0.62 + 0.625 * g * v))
             u_mid = 0.5 * (u_near + u_look)
 
             x_near_bev = float(np.clip(c0 + c1 * u_near + c2 * u_near * u_near, 0.0, self.BEV_W - 1.0))
@@ -374,11 +400,20 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             # Normalized BEV curvature magnitude
             curv = float(np.clip(abs(2.0 * c2) / (self.BEV_W * 0.5), 0.0, 2.5))
 
+            # Far-field bend: direction of the curve at u_far relative to the near tangent. Only
+            # trusted where the curve was actually seen (u_max_ema); else it fades to 0.
+            u_far = float(np.clip(self._u_max_ema, 0.40, 0.90))
+            t_near = math.atan2(c1 + 2.0 * c2 * u_near, float(self.BEV_H))
+            t_far = math.atan2(c1 + 2.0 * c2 * u_far, float(self.BEV_H))
+            far_seen = float(np.clip((self._u_max_ema - 0.40) / 0.25, 0.0, 1.0))
+            far_bend = float(np.clip((t_far - t_near) * far_seen, -1.2, 1.2))
+
             # Direct Kalman output without stacked scalar EMA (keeps closed-loop phase lag minimal!)
             s_alpha = 0.92 if confidence >= 0.45 else 0.60
             self._ema_lat = s_alpha * lat_err + (1.0 - s_alpha) * self._ema_lat
             self._ema_head = s_alpha * head_err + (1.0 - s_alpha) * self._ema_head
             self._ema_curv = 0.40 * curv + 0.60 * self._ema_curv
+            self._ema_far = 0.50 * far_bend + 0.50 * self._ema_far
 
             # Project smooth BEV centerline strictly within [0, u_max_ema] back to FPV coordinates
             us_draw = np.linspace(0.02, float(np.clip(self._u_max_ema, 0.25, 0.92)), 20)
@@ -430,6 +465,7 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             lateral_offset=self._ema_lat if state is not None else 0.0,
             heading_error=self._ema_head if state is not None else 0.0,
             curvature=self._ema_curv if state is not None else 0.0,
+            far_heading=self._ema_far if state is not None else 0.0,
             lane_width_px=lane_width_px,
             confidence=float(np.clip(confidence, 0.0, 1.0)),
             detected_polarity=polarity,
@@ -739,8 +775,22 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
                 border_lut[lbl] = 255
             else:
                 cand_blobs.append((lbl, cx, cy))
-        if board_override is not None and int(np.count_nonzero(border_lut)) >= 3:
-            cand_blobs.extend(self._demote_flanked_centerline(labels, stats, centroids, border_lut))
+        chain_line: Optional[tuple[float, float]] = None
+        if board_override is not None:
+            # Real course (several looped lanes side by side): a dash candidate must look like a
+            # dash AND sit on the mat on both sides; then only the dominant collinear dash chain
+            # (the ego centerline, with its gap structure) is kept. A long stroke is demoted from
+            # border to centerline ONLY when it starts at the bumper and continues that chain
+            # (thick near dash merged with the next one) -- solid borders never qualify.
+            cand_blobs = self._validate_mat_dashes(cand_blobs, labels, stats, board_raw)
+            cand_blobs, chain_line = self._select_dash_chain(
+                cand_blobs, anchor_x, [int(stats[lbl, cv2.CC_STAT_AREA]) for lbl, _, _ in cand_blobs]
+            )
+            self._mat_chain_n = len(cand_blobs) if chain_line is not None else 0
+            if chain_line is not None:
+                cand_blobs.extend(
+                    self._demote_bumper_chain_stroke(labels, stats, centroids, border_lut, chain_line)
+                )
         border_wall = border_lut[labels]
         if board_override is not None and border_lut.any():
             border_wall = self._extend_borders_upward(border_wall, labels, stats, border_lut)
@@ -758,7 +808,22 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
                 border_wall, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
             )
             drivable = cv2.bitwise_and(board_mask, cv2.bitwise_not(walls))
-            ego_corridor = self._flood_select_ego_corridor(drivable, anchor_x, None)
+            seed_mask = None
+            if board_override is not None and chain_line is not None and cand_blobs:
+                # The ego lane is the one around the validated dash chain, not whatever region
+                # happens to be under the bumper after a drift across a border.
+                cl = np.zeros(max(1, n_lbl), dtype=np.uint8)
+                cl[[lbl for lbl, _, _ in cand_blobs]] = 255
+                seed_mask = cv2.dilate(cl[labels], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+                drivable = cv2.bitwise_or(drivable, cv2.bitwise_and(cl[labels], cv2.bitwise_not(walls)))
+                if not self._chain_reaches_bumper(drivable, seed_mask, anchor_x):
+                    # The chain is in a lane the car cannot reach without crossing a border (e.g.
+                    # the return leg seen straight ahead inside a hairpin): not ours. Fall back to
+                    # the bumper-seeded corridor; only dashes inside it are used.
+                    seed_mask = None
+                    chain_line = None
+                    self._mat_chain_n = 0
+            ego_corridor = self._flood_select_ego_corridor(drivable, anchor_x, None, seed_mask=seed_mask)
             ego_corridor = cv2.bitwise_and(
                 cv2.dilate(ego_corridor, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))),
                 board_mask,
@@ -777,45 +842,157 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
                 dash_centroids.append((cx, cy))
 
         dash_mask = dash_lut[labels]
+        if board_override is not None and chain_line is not None and len(dash_centroids) >= 2:
+            # Centerline prior along the validated dash chain: bridges the gaps between dashes and
+            # extends from the lowest dash down to the bumper (inside the ego lane only), so the
+            # near-field windows follow the dashed centerline instead of the corridor ridge,
+            # which can sit on a solid border when the car is drifting across it.
+            a, b = chain_line
+            y_top = int(min(cy for _, cy in dash_centroids))
+            ys = np.arange(y_top, self.BEV_H, 2, dtype=np.float64)
+            xs = a + b * ys
+            pts = np.column_stack([xs, ys]).round().astype(np.int32).reshape(-1, 1, 2)
+            prior = np.zeros_like(dash_mask)
+            cv2.polylines(prior, [pts], False, 128, 3, cv2.LINE_8)
+            prior = cv2.bitwise_and(prior, ego_corridor)
+            dash_mask = cv2.max(dash_mask, prior)
         return ego_corridor, dash_mask, dash_centroids
 
-    @staticmethod
-    def _demote_flanked_centerline(
-        labels: np.ndarray, stats: np.ndarray, centroids: np.ndarray, border_lut: np.ndarray
+    def _validate_mat_dashes(
+        self,
+        cand_blobs: list[tuple[int, float, float]],
+        labels: np.ndarray,
+        stats: np.ndarray,
+        board_raw: np.ndarray,
     ) -> list[tuple[int, float, float]]:
-        """A long dark stroke with solid borders on BOTH sides is the (merged) centerline.
+        """Keep dash-shaped strokes that have mat surface on BOTH their left and right side.
 
-        On the real course the thick near dash under the bumper often merges with the next dash
-        into one stroke long enough to look like a border. Walled off, it splits the lane and
-        the car tracks one half of it. Strokes flanked left AND right (on shared rows) by other
-        border strokes are returned to the dash candidates and removed from ``border_lut``.
+        A fragment of an outer border (clipped by the BEV edge or seen at a sharp turn angle) has
+        floor, a neighbouring loop's border or the FOV edge on one side; a centerline dash sits in
+        the middle of the lane with clean mat left and right.
         """
-        rows_x: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        out: list[tuple[int, float, float]] = []
+        W = self.BEV_W
+        for lbl, cx, cy in cand_blobs:
+            x, y, bw, bh, area = (int(v) for v in stats[lbl, :5])
+            # Thickness: real dashes are 4-22 px wide in BEV (measured), never a broad smear
+            thickness = area / max(1.0, float(max(bw, bh)))
+            if thickness > 24.0:
+                continue
+            sub = labels[y : y + bh, x : x + bw] == lbl
+            rows = np.flatnonzero(sub.any(axis=1))
+            if rows.size == 0:
+                continue
+            left_ok = right_ok = n = 0
+            for r in rows[:: max(1, rows.size // 8)]:
+                cols = np.flatnonzero(sub[r])
+                xl, xr = x + int(cols[0]), x + int(cols[-1])
+                yy = y + int(r)
+                lseg = board_raw[yy, max(0, xl - 12) : max(0, xl - 3)]
+                rseg = board_raw[yy, min(W, xr + 3) : min(W, xr + 12)]
+                n += 1
+                left_ok += int(lseg.size >= 4 and np.count_nonzero(lseg) >= 0.6 * lseg.size)
+                right_ok += int(rseg.size >= 4 and np.count_nonzero(rseg) >= 0.6 * rseg.size)
+            if n and left_ok >= 0.5 * n and right_ok >= 0.5 * n:
+                out.append((lbl, cx, cy))
+        return out
+
+    def _chain_reaches_bumper(self, drivable: np.ndarray, seed_mask: np.ndarray, anchor_x: float) -> bool:
+        """True when the lane holding the dash chain touches the bumper zone (bottom rows near the
+        car / tracked lane) without crossing a border wall. A car straddling a border still has
+        the dashes' lane under its bumper; a neighbouring leg ahead does not."""
+        n_lbl, labels = cv2.connectedComponents(drivable, connectivity=4)
+        if n_lbl <= 1:
+            return False
+        hit = labels[seed_mask > 0]
+        hit = hit[hit > 0]
+        if hit.size == 0:
+            return False
+        chain_lbl = int(np.argmax(np.bincount(hit, minlength=n_lbl)))
+        H, W = self.BEV_H, self.BEV_W
+        band = labels[H - 12 : H]
+        cols = np.zeros(W, dtype=bool)
+        for c in (anchor_x, W * 0.5):
+            lo, hi = int(max(0, c - 60)), int(min(W, c + 61))
+            cols[lo:hi] = True
+        return bool(np.any(band[:, cols] == chain_lbl))
+
+    def _select_dash_chain(
+        self, cand_blobs: list[tuple[int, float, float]], anchor_x: float, areas: Optional[list[int]] = None
+    ) -> tuple[list[tuple[int, float, float]], Optional[tuple[float, float]]]:
+        """Pick the dominant collinear chain of dashes (x = a + b*y) nearest the tracked lane.
+
+        Neighbouring loops of the course have their own dashed centerlines; isolated or
+        off-chain blobs are dropped. Returns (chain members, (a, b)) or (input, None).
+        """
+        if areas is None:
+            areas = [60] * len(cand_blobs)
+        if len(cand_blobs) < 2:
+            if len(cand_blobs) == 1:
+                _, cx, cy = cand_blobs[0]
+                return cand_blobs, (cx, 0.0)
+            return cand_blobs, None
+        pts = np.array([[c[1], c[2]] for c in cand_blobs], dtype=np.float64)
+        # Member weight ~ dash mass: a solid border broken into slivers (area ~14, 3 px wide) by
+        # the far-field resampling lines up just as well as real dashes, but weighs far less.
+        mass = np.array([min(float(a), 140.0) for a in areas], dtype=np.float64) / 60.0
+        best_score, best_inl, best_line = -1e9, None, None
+        n = len(pts)
+        for i in range(n):
+            for j in range(i + 1, n):
+                dy = pts[j, 1] - pts[i, 1]
+                if abs(dy) < 8.0:
+                    continue  # same row: not a chain step
+                b = (pts[j, 0] - pts[i, 0]) / dy
+                if abs(b) > 2.5:
+                    continue  # nearly horizontal: a row of blobs, not a centerline
+                a = pts[i, 0] - b * pts[i, 1]
+                res = np.abs(pts[:, 0] - (a + b * pts[:, 1]))
+                inl = res <= 9.0
+                k = float(mass[inl].sum())
+                x_bot = a + b * float(self.BEV_H)
+                score = k - abs(x_bot - anchor_x) / 45.0
+                if score > best_score:
+                    best_score, best_inl, best_line = score, inl, (a, b)
+        if best_inl is None:
+            # All candidates on one row (e.g. checkered line): keep the one nearest the track
+            k = int(np.argmin(np.abs(pts[:, 0] - anchor_x)))
+            return [cand_blobs[k]], (float(pts[k, 0]), 0.0)
+        members = [c for c, keep in zip(cand_blobs, best_inl) if keep]
+        sel = pts[best_inl]
+        if len(sel) >= 2:
+            b, a = np.polyfit(sel[:, 1], sel[:, 0], 1)
+            best_line = (float(a), float(b))
+        return members, best_line
+
+    def _demote_bumper_chain_stroke(
+        self,
+        labels: np.ndarray,
+        stats: np.ndarray,
+        centroids: np.ndarray,
+        border_lut: np.ndarray,
+        chain_line: tuple[float, float],
+    ) -> list[tuple[int, float, float]]:
+        """Return the thick near dash (merged with the next dash) from the borders to the chain.
+
+        Only a stroke that touches the BEV bottom (bumper), is <= 140 px long and runs along the
+        validated dash chain qualifies; a solid border is long, or off the chain, or both.
+        """
+        a, b = chain_line
+        demoted: list[tuple[int, float, float]] = []
         for lbl in np.flatnonzero(border_lut):
             x, y, bw, bh = (int(v) for v in stats[lbl, :4])
+            if y + bh < self.BEV_H - 3 or max(bw, bh) > 140:
+                continue
             sub = labels[y : y + bh, x : x + bw] == lbl
-            cnt = sub.sum(axis=1)
-            ok = cnt > 0
-            mean_x = (sub * np.arange(x, x + bw)).sum(axis=1)[ok] / cnt[ok]
-            rows_x[int(lbl)] = (np.arange(y, y + bh)[ok], mean_x)
-
-        demoted: list[tuple[int, float, float]] = []
-        for lbl, (ys, xs) in rows_x.items():
-            left = right = False
-            for other, (oys, oxs) in rows_x.items():
-                if other == lbl:
-                    continue
-                common, ia, ib = np.intersect1d(ys, oys, return_indices=True)
-                if common.size < 10:
-                    continue
-                gap = float(np.median(oxs[ib] - xs[ia]))
-                if gap <= -14.0:
-                    left = True
-                elif gap >= 14.0:
-                    right = True
-            if left and right:
+            ys, xs = np.nonzero(sub)
+            if ys.size < 10:
+                continue
+            xs_abs, ys_abs = xs + x, ys + y
+            dev = np.abs(xs_abs - (a + b * ys_abs))
+            if float(np.percentile(dev, 90)) <= 10.0:
                 border_lut[lbl] = 0
-                demoted.append((lbl, float(centroids[lbl, 0]), float(centroids[lbl, 1])))
+                demoted.append((int(lbl), float(centroids[lbl, 0]), float(centroids[lbl, 1])))
         return demoted
 
     @staticmethod
@@ -849,18 +1026,30 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         drivable: np.ndarray,
         anchor_x: float,
         color_barrier: Optional[np.ndarray],
+        seed_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Select the single connected drivable component under the car's bumper (bottom-center)."""
+        """Select the single connected drivable component under the car's bumper (bottom-center).
+
+        With ``seed_mask`` (validated centerline dashes), the component overlapping it most wins.
+        """
         n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(drivable, connectivity=4)
         if n_lbl <= 1:
             return drivable
 
         min_comp_area = int(0.03 * self.BEV_W * self.BEV_H)
         seed_label = 0
+        if seed_mask is not None:
+            hit = labels[seed_mask > 0]
+            hit = hit[hit > 0]
+            if hit.size:
+                cnt = np.bincount(hit, minlength=n_lbl)
+                cand = int(np.argmax(cnt))
+                if cnt[cand] > 0 and stats[cand, cv2.CC_STAT_AREA] >= min_comp_area:
+                    seed_label = cand
 
         # First probe around ego bumper anchor (blend toward BEV center 120 to prevent edge lock-in)
         probe_center = int(np.clip(round(0.65 * anchor_x + 0.35 * (self.BEV_W * 0.5)), 36, self.BEV_W - 36))
-        for dy in (4, 14, 26, 40):
+        for dy in (() if seed_label else (4, 14, 26, 40)):
             yy = self.BEV_H - 1 - dy
             for dx in (0, -12, 12, -26, 26, -42, 42, -62, 62):
                 xx = int(np.clip(probe_center + dx, 0, self.BEV_W - 1))
@@ -921,7 +1110,8 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         dist_norm = np.where(row_max > 2.0, dist / np.maximum(2.0, row_max), 0.0)
         ridge = dist_norm * dist_norm
 
-        dash_f = (dash_mask > 0).astype(np.float32)
+        # Validated dash pixels weigh 1.0; an interpolated chain prior (value 128) weighs ~0.5
+        dash_f = dash_mask.astype(np.float32) * (1.0 / 255.0)
         dash_heat = cv2.GaussianBlur(dash_f, (11, 5), 0)
         dmax = float(np.max(dash_heat))
         if dmax > 0.05:
@@ -1034,6 +1224,37 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
                 slope = 0.55 * inst_dx + 0.45 * slope
             cur_x = x_center
 
+        return samples
+
+    def _chain_windows(self, dash_heat: np.ndarray, ego_corridor: np.ndarray) -> list[_BEVWindowSample]:
+        """One window sample per BEV row band that contains dash-chain heat (real or prior)."""
+        win_h = self.BEV_H // self.NUM_WINDOWS
+        samples: list[_BEVWindowSample] = []
+        xs_all = np.arange(self.BEV_W, dtype=np.float32)
+        for w_idx in range(self.NUM_WINDOWS):
+            y_hi = self.BEV_H - w_idx * win_h
+            y_lo = max(0, y_hi - win_h)
+            prof = dash_heat[y_lo:y_hi].mean(axis=0)
+            peak = float(prof.max())
+            if peak < 0.10:
+                continue
+            k = int(np.argmax(prof))
+            lo, hi = max(0, k - 12), min(self.BEV_W, k + 13)
+            wts = prof[lo:hi]
+            x_c = float(np.sum(xs_all[lo:hi] * wts) / max(1e-6, float(np.sum(wts))))
+            cols = np.where(np.any(ego_corridor[y_lo:y_hi] > 0, axis=0))[0]
+            if cols.size >= 14:
+                l_e, r_e = self._corridor_edges_around(cols, x_c)
+            else:
+                l_e, r_e = x_c - 30.0, x_c + 30.0
+            near_factor = 1.0 + 0.5 * (1.0 - w_idx / float(self.NUM_WINDOWS))
+            real = peak >= 0.30  # actual dash pixels (prior alone peaks ~0.15-0.25 after blur)
+            samples.append(
+                _BEVWindowSample(
+                    y_bev=0.5 * (y_lo + y_hi), x_bev=x_c, left_bev=l_e, right_bev=r_e,
+                    weight=(3.2 if real else 1.6) * near_factor, dash_hit=real,
+                )
+            )
         return samples
 
     @staticmethod

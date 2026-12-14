@@ -154,14 +154,14 @@ def test_overlay_skips_edge_pinned_boundaries_and_flags_turn_memory() -> None:
         confidence=0.95,
         detection_mode="bev_dash",
     )
-    out = _render(frame, det, _Cmd(wheel=50.0, speed=40.0))
+    out = _render(frame, det, _Cmd(wheel=50.0, speed=40.0), show_roi=False)
     edges = np.concatenate([out[120:, :6], out[120:, w - 6 :]], axis=1)
     assert np.all(edges == 90), "edge-pinned boundary drawn as a vertical bar"
     # Confident frame: solid bright yellow core on the centerline
     assert np.any(np.all(out[250:340, 316:325] == (0, 255, 255), axis=-1))
 
     low = _Det(centerline_points=center, confidence=0.30, detection_mode="bev_hold")
-    out_low = _render(frame, low, _Cmd(wheel=30.0, speed=26.0, reason="turn_memory"))
+    out_low = _render(frame, low, _Cmd(wheel=30.0, speed=26.0, reason="turn_memory"), show_roi=False)
     col = out_low[200:355, 318:323]
     assert not np.any(np.all(col == (0, 255, 255), axis=-1)), "low-confidence line must not be solid yellow"
     changed_rows = np.any(np.any(col != 90, axis=-1), axis=1)
@@ -169,3 +169,32 @@ def test_overlay_skips_edge_pinned_boundaries_and_flags_turn_memory() -> None:
     # TURN MEM badge (amber box) under the HUD bar, horizontally centred
     badge = out_low[60:110, 250:390].astype(int)
     assert np.any((badge[..., 2] > 150) & (badge[..., 0] < 120))
+
+
+def test_roi_frame_overlay_matches_detector_geometry_and_toggles() -> None:
+    """show_roi draws the exact analysed band (from VisionConfig) and dims what is ignored."""
+    from src.config import VisionConfig
+    from src.vision.lane_detector import PolarityAdaptiveLaneDetector, roi_geometry
+
+    vcfg = VisionConfig(roi_side_margin_frac=0.05)
+    frame = np.full((360, 640, 3), 150, dtype=np.uint8)
+    det = LaneDetection(confidence=0.9, detection_mode="bev_dash")
+    cmd = ControlCommand(wheel=50.0, speed=30.0)
+    on = render_hud_overlay(frame, det, cmd, show_roi=True, vision_config=vcfg)
+    off = render_hud_overlay(frame, det, cmd, show_roi=False, vision_config=vcfg)
+
+    x0f, y0f, x1f, y1f = roi_geometry(vcfg).band
+    x0, x1, y0, y1 = int(round(x0f * 640)), int(round(x1f * 640)), int(round(y0f * 360)), int(round(y1f * 360))
+    # Same geometry the detector actually crops (single source of truth)
+    d = PolarityAdaptiveLaneDetector(vcfg)
+    (r0, r1), (c0, c1) = d._band_rows, d._band_cols
+    assert abs(r0 + 2 - y0f * d._proc_h) <= 1.0 and abs(r1 - 2 - y1f * d._proc_h) <= 1.0
+    assert abs(c0 - x0f * d._proc_w) <= 1.0
+
+    # Ignored region is dimmed (well below the HUD bar), analysed region untouched
+    assert on[y0 - 20, 320].mean() < 0.75 * off[y0 - 20, 320].mean()
+    assert on[(y0 + y1) // 2, max(1, x0 // 2)].mean() < 0.75 * off[(y0 + y1) // 2, max(1, x0 // 2)].mean()
+    assert np.array_equal(on[(y0 + y1) // 2 + 10, 300], off[(y0 + y1) // 2 + 10, 300])
+    # A frame line is drawn on the band's top edge
+    assert on[y0, (x0 + x1) // 2].mean() > off[y0, (x0 + x1) // 2].mean() + 30
+    assert not np.array_equal(on, off)

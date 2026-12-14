@@ -14,6 +14,7 @@ vision:
   roi_bottom_frac: 0.98
   # Optional symmetric side crop (fraction of width) applied BEFORE resize/IPM (0.0 = keep full width)
   roi_side_margin_frac: 0.0
+  lookahead_speed_gain: 0.16        # pure-pursuit lookahead grows with speed (0.56 -> ~0.70 of BEV at full speed)
   # Neutralize ambient color cast (gray-world on near-field road pixels) before luminance/chroma tests
   neutral_white_balance: true
   # OpenCV worker threads for the vision hot path (1 = lowest latency on small BEV images; 0 = OpenCV default)
@@ -83,6 +84,15 @@ control:
   turn_hold_frames: 15              # latch expires after this many frames (0.5 s) with no confident frame
   turn_memory_conf: 0.45            # below this (or bev_hold / none) a frame is "bad"
   turn_hold_speed: 26.0             # speed cap while steering on turn memory
+  turn_reversal_conf: 0.75          # a latched turn only reverses on a confident (dash-level) frame
+  autonomous_speed_scale: 100.0   # Web UI 'Autonomous Speed' dial (%), scales straight + corner speeds
+  # Slow in, fast out (high-speed lap optimisation)
+  speed_max_boost: 84.0             # top speed ONLY on a verified straight (far field straight, conf >= boost_min_conf)
+  boost_min_conf: 0.80
+  boost_max_far_heading: 0.10       # rad: far field (u~0.55..0.90) counts as straight below this
+  far_slowdown_gain: 45.0           # brake on the far-field bend x current speed: early braking from high speed
+  kd_speed_gain: 0.8                # kd_eff = kd_lateral * (1 + gain * speed/100): calmer at speed
+  exit_accel_mult: 1.8              # faster throttle-up once a straight is confirmed (3 frames): fast out
 
 recording:
   output_root: "runs"
@@ -92,6 +102,7 @@ recording:
   overlay_boundary_color_bgr: [255, 190, 0]    # Cyan-Blue subtle lane boundary markers
   overlay_target_color_bgr: [0, 140, 255]      # Orange lookahead target point
   centerline_thickness: 4
+  show_roi_frame: true                         # Subtle ROI crop frame + IPM trapezoid on the Vision Overlay
 
 hardware:
   # Protocol discovered from https://github.com/naomital/my-car-control
@@ -115,12 +126,12 @@ hardware:
   steering_trim: 0.0                # Fine wheel % trim (-15..+15) to make car track straight at 50%
   throttle_stop_byte: 128           # 0x80
   throttle_min_move_byte: 134       # 0x86 (minimum pulse to overcome static friction)
-  throttle_max_byte: 255            # 0x9A: safe, controllable ceiling for the indoor mat (tune in Web UI Calibration)
-  # Live camera latency (RTSP via OpenCV/FFmpeg): UDP low-latency capture with automatic TCP retry,
-  # and drain of stale buffered packets (a grab() faster than this many ms was already queued)
-  rtsp_transport: "udp"            # "udp" | "tcp"
-  rtsp_drain_fast_grab_ms: 4.0     # measured: buffered 720p grab p50 1.4 ms / p95 3.4 ms
-  rtsp_max_drain: 8
+  throttle_max_byte: 160            # 0x9A: safe, controllable ceiling for the indoor mat (tune in Web UI Calibration)
+  # Live camera decoding (see src/hardware/live_stream.py). "auto" = bundled ffmpeg raw pipe with
+  # nobuffer/low_delay/probesize 32 (no H.264 frame threading), falling back to OpenCV with a single
+  # decoder thread. Transport "auto" lets ffmpeg try UDP first, then TCP.
+  rtsp_backend: "auto"             # "auto" | "ffmpeg" | "opencv"
+  rtsp_transport: "auto"           # "auto" | "udp" | "tcp"
   pulse_test_duration_sec: 0.35     # Duration for Web UI race-day manual pulse tests
 
 simulator:

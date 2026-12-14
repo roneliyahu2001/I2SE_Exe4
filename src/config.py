@@ -61,6 +61,7 @@ class VisionConfig:
     roi_top_frac: float = 0.50
     roi_bottom_frac: float = 0.98
     roi_side_margin_frac: float = 0.0  # Optional symmetric side crop before IPM
+    lookahead_speed_gain: float = 0.16  # pure-pursuit lookahead u grows by this * speed/100 (0 = fixed)
     neutral_white_balance: bool = True  # Gray-world cast removal on the cropped BEV road
     opencv_threads: int = 1  # cv2.setNumThreads for the vision hot path (0 = OpenCV default)
     colored_surface: bool = True  # Auto-detect colored mats (pink/red/blue) with black markings
@@ -117,6 +118,17 @@ class ControlConfig:
     turn_hold_frames: int = 15          # max frames the latch survives without a confident frame
     turn_memory_conf: float = 0.45      # frames below this (or bev_hold/none) are "bad"
     turn_hold_speed: float = 26.0       # speed cap while steering on memory
+    turn_reversal_conf: float = 0.75   # confidence needed to reverse a latched turn (else held)
+    # Live GUI speed dial: percent [0, 100] applied to every autonomous speed (straights AND
+    # corners); forward-only is unchanged (0 stays 0, any motion maps to throttle >= 0x80).
+    autonomous_speed_scale: float = 100.0
+    # Slow in, fast out (high-speed lap optimisation)
+    speed_max_boost: float = 84.0        # top speed ONLY on a verified straight (far field straight + confident)
+    boost_min_conf: float = 0.80         # confidence needed to unlock the boost
+    boost_max_far_heading: float = 0.10  # |far_heading| (rad) below which the far field counts as straight
+    far_slowdown_gain: float = 45.0      # brake on the far-field bend BEFORE the corner reaches the car
+    kd_speed_gain: float = 0.8           # kd_eff = kd_lateral * (1 + gain * speed/100): calm at speed
+    exit_accel_mult: float = 1.8         # faster throttle-up when the far field is straight (corner exit)
 
 
 @dataclass
@@ -127,6 +139,7 @@ class RecordingConfig:
     overlay_boundary_color_bgr: list[int] = field(default_factory=lambda: [255, 190, 0])
     overlay_target_color_bgr: list[int] = field(default_factory=lambda: [0, 140, 255])
     centerline_thickness: int = 4
+    show_roi_frame: bool = True  # draw the analysed ROI band + IPM trapezoid on the overlay
 
 
 @dataclass
@@ -151,11 +164,11 @@ class HardwareConfig:
     throttle_min_move_byte: int = 134
     throttle_max_byte: int = 154
     pulse_test_duration_sec: float = 0.35
-    # Live camera latency: RTSP transport ("udp" with automatic TCP retry, or "tcp") and the
-    # stale-packet drain (a grab() returning faster than this was already buffered -> skip it)
-    rtsp_transport: str = "udp"
-    rtsp_drain_fast_grab_ms: float = 4.0
-    rtsp_max_drain: int = 8
+    # Live camera decoding (src/hardware/live_stream.py):
+    #   backend   "auto" (bundled ffmpeg raw pipe, falls back to OpenCV) | "ffmpeg" | "opencv"
+    #   transport "auto" (ffmpeg tries UDP then TCP) | "udp" | "tcp"
+    rtsp_backend: str = "auto"
+    rtsp_transport: str = "auto"
 
 
 @dataclass

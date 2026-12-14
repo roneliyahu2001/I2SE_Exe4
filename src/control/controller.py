@@ -26,6 +26,8 @@ class AutonomousController(Controller):
         self._lost_frames: int = 0
         self._initialized: bool = False
         self._speed_cmd: float | None = None
+        self._far_straight: bool = False
+        self._boost_streak: int = 0
         self._reset_turn_memory()
 
     def reset(self) -> None:
@@ -35,6 +37,8 @@ class AutonomousController(Controller):
         self._lost_frames = 0
         self._initialized = False
         self._speed_cmd = None
+        self._far_straight = False
+        self._boost_streak = 0
         self._reset_turn_memory()
 
     # ------------------------------------------------------------------
@@ -93,8 +97,18 @@ class AutonomousController(Controller):
             self._speed_cmd += float(np.clip(cfg.speed_brake_alpha, 0.0, 1.0)) * (target - self._speed_cmd)
         else:
             step = cfg.speed_accel_per_step * max(0.5, min(2.5, dt * 30.0))
+            if self._far_straight and self._boost_streak >= 3:
+                # Fast out of the corner, but only once the straight is confirmed on 3 frames in a
+                # row (a single noisy "straight" frame mid-corner never surges the throttle)
+                step *= max(1.0, getattr(cfg, "exit_accel_mult", 1.0))
             self._speed_cmd = min(target, self._speed_cmd + step)
         return self._speed_cmd
+
+    @property
+    def speed_scale(self) -> float:
+        """Autonomous speed dial as a factor in [0, 1] (from ``ControlConfig.autonomous_speed_scale``)."""
+        pct = float(getattr(self.cfg, "autonomous_speed_scale", 100.0))
+        return float(np.clip(pct if math.isfinite(pct) else 100.0, 0.0, 100.0)) / 100.0
 
     def compute(self, detection: LaneDetection, dt: float) -> ControlCommand:
         dt = max(1e-3, min(dt, 0.25))
@@ -142,10 +156,14 @@ class AutonomousController(Controller):
             self._integral = 0.0
 
         # Steering law: positive lat (lane is right) or positive head (curves right) -> wheel > 50%
+        # Speed-scheduled damping: the same lateral rate means a larger overshoot at speed (and
+        # the Wi-Fi/servo lag grows in metres), so damp harder the faster the car is going.
+        v_frac = float(np.clip((self._speed_cmd or 0.0) / 100.0, 0.0, 1.0))
+        kd_eff = cfg.kd_lateral * (1.0 + getattr(cfg, "kd_speed_gain", 0.0) * v_frac)
         steer_delta = (
             cfg.kp_lateral * lat
             + cfg.kp_heading * head
-            + cfg.kd_lateral * (d_lat * 0.033)  # Normalized to ~30fps time scale
+            + kd_eff * (d_lat * 0.033)  # Normalized to ~30fps time scale
             + cfg.ki_lateral * self._integral
         )
         raw_wheel = float(np.clip(cfg.wheel_center + steer_delta, cfg.wheel_min, cfg.wheel_max))
@@ -159,6 +177,18 @@ class AutonomousController(Controller):
                 detection.confidence >= cfg.turn_memory_conf
                 and detection.detection_mode not in ("bev_hold", "none", "hold")
             )
+            # Reversing a latched turn (left hairpin -> sudden hard right) needs strong evidence:
+            # a medium-confidence corridor frame that flips direction mid-hairpin is far more
+            # often the neighbouring leg than a real S-bend, so it is held like a bad frame.
+            dev_now = raw_wheel - cfg.wheel_center
+            if (
+                good
+                and self._turn_dir != 0
+                and np.sign(dev_now) == -self._turn_dir
+                and abs(dev_now) >= cfg.turn_threshold_wheel
+                and detection.confidence < getattr(cfg, "turn_reversal_conf", 0.0)
+            ):
+                good = False
             self._update_turn_memory(raw_wheel, good)
             if not good and self._turn_dir != 0:
                 dev = raw_wheel - cfg.wheel_center
@@ -170,6 +200,10 @@ class AutonomousController(Controller):
         wheel = self._apply_slew_and_smooth(raw_wheel, dt)
 
         # Curvature- and confidence-adaptive forward speed (strictly >= 0, no reverse)
+        if self._far_straight:
+            self._far_straight = False  # re-evaluated below on a good frame only
+        if on_memory or detection.confidence < cfg.min_confidence_to_drive:
+            self._boost_streak = 0
         if on_memory:
             speed = min(cfg.turn_hold_speed, max(cfg.low_confidence_crawl_speed, cfg.speed_min_cruise))
             reason = "turn_memory"
@@ -183,8 +217,26 @@ class AutonomousController(Controller):
             # Far-field bearing: a corner shows up at the lookahead before the wheel turns, so
             # braking on it slows the car BEFORE the turn-in instead of in the middle of it.
             head_term = abs(head) * cfg.heading_slowdown_gain
+            # Slow in: the far field (u ~0.55..0.90) bends ~0.5 s before the corner reaches the
+            # pure-pursuit point -> brake on it early, before the turn-in.
+            far = abs(float(getattr(detection, "far_heading", 0.0) or 0.0))
+            # Scaled by the current speed: it matters when arriving fast (brake early from a
+            # straight), and does not slow the car further once it is already at corner pace.
+            far_term = far * getattr(cfg, "far_slowdown_gain", 0.0) * v_frac
+            # Fast out: a higher top speed only on a verified straight (far field straight, near
+            # field aligned, high confidence, no latched turn).
+            straight_ok = (
+                detection.confidence >= getattr(cfg, "boost_min_conf", 1.1)
+                and far < getattr(cfg, "boost_max_far_heading", 0.0)
+                and abs(head) < 0.12
+                and abs(detection.curvature) < 0.30
+                and self._turn_dir == 0
+            )
+            top = max(cfg.speed_max_straight, getattr(cfg, "speed_max_boost", 0.0)) if straight_ok else cfg.speed_max_straight
+            self._far_straight = straight_ok
+            self._boost_streak = self._boost_streak + 1 if straight_ok else 0
             # Reduce speed smoothly on curves & large steering angles
-            target_speed = cfg.speed_max_straight - curv_term - steer_term - head_term
+            target_speed = top - curv_term - steer_term - head_term - far_term
             # Scale conservatively when confidence is low (< 0.45) to stay safe on blind corners,
             # while preserving full straightaway pace whenever confidence is solid (>= 0.55)
             conf = float(np.clip(detection.confidence, 0.0, 1.0))
@@ -196,17 +248,13 @@ class AutonomousController(Controller):
                 speed = float(np.clip(target_speed * (0.65 + 0.25 * c_frac), cfg.speed_min_cruise, max_safe))
             else:
                 conf_scale = 0.78 + 0.22 * conf
-                speed = float(
-                    np.clip(
-                        target_speed * conf_scale,
-                        cfg.speed_min_cruise,
-                        cfg.speed_max_straight,
-                    )
-                )
+                speed = float(np.clip(target_speed * conf_scale, cfg.speed_min_cruise, top))
             reason = "autonomous_turn" if self._turn_dir != 0 else "autonomous"
 
         if not math.isfinite(speed):
             speed = 0.0
+        # Live speed dial (web UI): read every frame so a change applies without a restart
+        speed *= self.speed_scale
         speed = self._shape_speed(speed, dt)
 
         if not math.isfinite(wheel):

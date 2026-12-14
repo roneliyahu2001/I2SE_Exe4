@@ -4,21 +4,27 @@ Every run produces a synchronized bundle:
   1. original.mp4   -- raw unmodified frames (QuickTime/browser-playable H.264 avc1)
   2. overlay.mp4    -- annotated frames with YELLOW lane centerline + Wheel/Speed HUD
   3. telemetry.csv  -- exact columns `time,frame,wheel,speed` (1 row per video frame at exact FPS)
+  (+ diagnostics.csv -- per-frame stage timings & stream freshness, written by the pipeline)
+
+``RaceRecorder.write()`` only enqueues: both MP4 encoders and the CSV run on the recorder's own
+background writer thread, in submission order, so all files stay frame-synchronized.
 """
 
 from __future__ import annotations
 
 import csv
+import queue
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 import cv2
 import numpy as np
 
-from src.config import RecordingConfig, resolve_repo_path
+from src.config import RecordingConfig, VisionConfig, resolve_repo_path
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 
 # Cache the first working codec per preference tuple so FFmpeg never spams errors on retries
@@ -132,6 +138,41 @@ class RecordingMetadata:
     frame_count: int
 
 
+ROI_FRAME_COLOR = (235, 235, 235)   # soft white crop frame
+ROI_TRAPEZOID_COLOR = (255, 215, 120)  # pale cyan-blue IPM outline (BGR)
+
+
+def _draw_roi_frame(out: np.ndarray, vcfg: VisionConfig, scale: float) -> None:
+    """Dim the ignored region, outline the ROI crop band and the IPM trapezoid (in place)."""
+    from src.vision.lane_detector import roi_geometry  # local: avoid import cycle at module load
+
+    h, w = out.shape[:2]
+    geo = roi_geometry(vcfg)
+    fx0, fy0, fx1, fy1 = geo.band
+    x0, x1 = int(round(fx0 * w)), int(round(fx1 * w))
+    y0, y1 = int(round(fy0 * h)), int(round(fy1 * h))
+    # Light dim (x0.62) of what the detector never reads: above/below the band, and side margins
+    for sl in (np.s_[:y0], np.s_[y1:], np.s_[y0:y1, :x0], np.s_[y0:y1, x1:]):
+        region = out[sl]
+        if region.size:
+            cv2.convertScaleAbs(region, dst=region, alpha=0.62)
+    t = max(1, int(round(1.2 * scale)))
+    # Crop band: thin frame with brighter corner brackets
+    cv2.rectangle(out, (x0, y0), (max(x0, x1 - 1), max(y0, y1 - 1)), ROI_FRAME_COLOR, 1, cv2.LINE_AA)
+    arm = int(round(22 * scale))
+    for cx, cy, dx, dy in ((x0, y0, 1, 1), (x1 - 1, y0, -1, 1), (x0, y1 - 1, 1, -1), (x1 - 1, y1 - 1, -1, -1)):
+        cv2.line(out, (cx, cy), (cx + dx * arm, cy), ROI_FRAME_COLOR, t + 1, cv2.LINE_AA)
+        cv2.line(out, (cx, cy), (cx, cy + dy * arm), ROI_FRAME_COLOR, t + 1, cv2.LINE_AA)
+    # IPM trapezoid (bottom corners lie just outside the frame; clipped by the drawing)
+    trap = np.array([[fx * w, fy * h] for fx, fy in geo.trapezoid], dtype=np.float32)
+    shift = 4
+    pts = np.round(trap * (1 << shift)).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(out, [pts], True, ROI_TRAPEZOID_COLOR, t, cv2.LINE_AA, shift)
+    fs = 0.42 * scale
+    cv2.putText(out, "ROI", (x0 + arm + int(6 * scale), y0 + int(16 * scale)),
+                cv2.FONT_HERSHEY_SIMPLEX, fs, ROI_FRAME_COLOR, max(1, t - 1), cv2.LINE_AA)
+
+
 def render_hud_overlay(
     frame: np.ndarray,
     detection: LaneDetection,
@@ -141,12 +182,22 @@ def render_hud_overlay(
     lap_count: int = 0,
     mode_label: str = "AUTO",
     config: RecordingConfig | None = None,
+    show_roi: bool = True,
+    vision_config: VisionConfig | None = None,
+    diag_lines: Optional[Sequence[str]] = None,
 ) -> np.ndarray:
-    """Render yellow centerline, subtle lane boundaries, and Wheel/Speed HUD onto a copy of frame."""
+    """Render yellow centerline, subtle lane boundaries, and Wheel/Speed HUD onto a copy of frame.
+
+    ``show_roi`` draws the exact region the detector analyses (ROI crop band from
+    ``vision_config`` + IPM trapezoid) and lightly dims everything it ignores.
+    ``diag_lines`` (live mode) are drawn bottom-left: PC latency, stream FPS, frame age, decoder.
+    """
     cfg = config or RecordingConfig()
     out = frame.copy()
     h, w = out.shape[:2]
     scale = max(0.55, min(2.6, w / 848.0))  # HUD grows with resolution (crisp on 1080p too)
+    if show_roi:
+        _draw_roi_frame(out, vision_config or VisionConfig(), scale)
 
     yellow = tuple(int(c) for c in cfg.overlay_centerline_color_bgr)  # (0, 255, 255)
     boundary_col = tuple(int(c) for c in cfg.overlay_boundary_color_bgr)
@@ -308,7 +359,62 @@ def render_hud_overlay(
             cv2.addWeighted(badge_roi, 0.35, np.full_like(badge_roi, (0, 120, 210)), 0.65, 0, dst=badge_roi)
             cv2.putText(out, badge, (bx + pad, by + tht + pad // 2), font, fs, (255, 255, 255), th, cv2.LINE_AA)
 
+    if diag_lines:
+        _draw_diag_block(out, list(diag_lines), scale)
+
     return out
+
+
+def _draw_diag_block(out: np.ndarray, lines: list[str], scale: float) -> None:
+    """Compact translucent latency/freshness panel in the bottom-left corner."""
+    h, w = out.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    fs = 0.42 * scale
+    th = max(1, int(round(1.1 * scale)))
+    line_h = int(round(17 * scale))
+    pad = int(round(6 * scale))
+    tw = max(cv2.getTextSize(t, font, fs, th)[0][0] for t in lines)
+    x0, y1 = int(round(8 * scale)), h - int(round(8 * scale))
+    y0 = max(0, y1 - line_h * len(lines) - pad)
+    roi = out[y0:y1, x0 : min(w, x0 + tw + 2 * pad)]
+    if roi.size:
+        cv2.addWeighted(roi, 0.35, np.full_like(roi, (14, 17, 23)), 0.65, 0, dst=roi)
+    for i, text in enumerate(lines):
+        y = y0 + pad // 2 + line_h * (i + 1) - int(round(4 * scale))
+        cv2.putText(out, text, (x0 + pad, y), font, fs, (215, 235, 250), th, cv2.LINE_AA)
+
+
+DIAGNOSTICS_COLUMNS = [
+    "frame", "time", "wheel", "speed", "confidence", "detection_mode",
+    "vision_ms", "control_ms", "send_ms", "pc_latency_ms",
+    "frame_age_ms", "stream_fps", "buffer_lag_ms", "skipped",
+    "post_ms", "post_backlog", "overlay_reused",
+]
+
+
+class DiagnosticsLogger:
+    """Per-frame latency + stream-freshness CSV (``diagnostics.csv``) next to the race bundle."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("w", newline="", encoding="utf-8")
+        self._writer = csv.DictWriter(self._fh, fieldnames=DIAGNOSTICS_COLUMNS, extrasaction="ignore")
+        self._writer.writeheader()
+        self.rows = 0
+
+    def write(self, row: dict[str, Any]) -> None:
+        clean = {}
+        for k in DIAGNOSTICS_COLUMNS:
+            v = row.get(k)
+            clean[k] = "" if v is None else (f"{v:.3f}" if isinstance(v, float) else v)
+        self._writer.writerow(clean)
+        self.rows += 1
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.flush()
+            self._fh.close()
 
 
 class RaceRecorder:
@@ -321,6 +427,7 @@ class RaceRecorder:
         frame_size: tuple[int, int],
         config: RecordingConfig | None = None,
         output_dir: Path | None = None,
+        writer_queue: int = 64,
     ) -> None:
         self.cfg = config or RecordingConfig()
         self.fps = float(fps) if fps > 0 else 25.0
@@ -346,8 +453,14 @@ class RaceRecorder:
         self._csv_writer = csv.writer(self._csv_file)
         self._csv_writer.writerow(["time", "frame", "wheel", "speed"])
 
-        self._frames_written = 0
+        self._frames_written = 0   # frames accepted by write() (CSV/video index)
         self._closed = False
+        # Encoding runs on its own thread; a bounded queue only back-pressures the caller (the
+        # pipeline's post-processor), never the control thread.
+        self._q: "queue.Queue[Optional[tuple]]" = queue.Queue(maxsize=max(1, int(writer_queue)))
+        self._writer_error: list[BaseException] = []
+        self._writer_thread = threading.Thread(target=self._writer_loop, name="recorder-writer", daemon=True)
+        self._writer_thread.start()
 
     def _open_writer(
         self, path: Path, forced_codec: Optional[str] = None
@@ -387,36 +500,48 @@ class RaceRecorder:
     ) -> None:
         if self._closed:
             return
-        w, h = self.frame_size
-        orig = packet.frame
-        if orig.shape[1] != w or orig.shape[0] != h:
-            orig = cv2.resize(orig, (w, h))
-        over = overlay_frame
-        if over.shape[1] != w or over.shape[0] != h:
-            over = cv2.resize(over, (w, h))
-
-        self._orig_writer.write(orig)
-        self._over_writer.write(over)
-
-        # Exact frame-rate-aligned timestamp (1 row per frame, zero drift/drops)
-        t_sec = self._frames_written / self.fps
-        self._csv_writer.writerow(
-            [
-                f"{t_sec:.6f}",
-                self._frames_written,
-                f"{command.wheel:.2f}",
-                f"{command.speed:.2f}",
-            ]
-        )
+        if self._writer_error:
+            raise self._writer_error[0]
+        index = self._frames_written
         self._frames_written += 1
+        self._q.put((packet.frame, overlay_frame, float(command.wheel), float(command.speed), index))
+
+    def _writer_loop(self) -> None:
+        w, h = self.frame_size
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            if self._writer_error:
+                continue  # keep draining so write()/close() never block forever
+            orig, over, wheel, speed, index = item
+            try:
+                if orig.shape[1] != w or orig.shape[0] != h:
+                    orig = cv2.resize(orig, (w, h))
+                if over.shape[1] != w or over.shape[0] != h:
+                    over = cv2.resize(over, (w, h))
+                self._orig_writer.write(orig)
+                self._over_writer.write(over)
+                # Exact frame-rate-aligned timestamp (1 row per frame, zero drift/drops)
+                self._csv_writer.writerow([f"{index / self.fps:.6f}", index, f"{wheel:.2f}", f"{speed:.2f}"])
+            except BaseException as exc:  # noqa: BLE001
+                self._writer_error.append(exc)
+
+    @property
+    def pending(self) -> int:
+        return self._q.qsize()
 
     def close(self) -> RecordingMetadata:
         if not self._closed:
+            self._closed = True
+            self._q.put(None)  # drain every queued frame, then stop
+            self._writer_thread.join()
             self._orig_writer.release()
             self._over_writer.release()
             self._csv_file.flush()
             self._csv_file.close()
-            self._closed = True
+            if self._writer_error:
+                raise self._writer_error[0]
 
         return RecordingMetadata(
             bundle_dir=self.bundle_dir,

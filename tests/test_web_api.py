@@ -16,6 +16,7 @@ from src.recording.overlay_and_recorder import RaceRecorder, render_hud_overlay
 from web.server import ascii_qr, create_app, detect_lan_ip
 
 import numpy as np
+import pytest
 
 
 def _seed_dummy_bundle(runs_dir: Path, name: str = "20261210_120000_test_run") -> Path:
@@ -301,3 +302,127 @@ def test_mjpeg_stream_no_buffer_headers_and_condition_wakeup(tmp_path: Path) -> 
         seq1, a = session.jpeg_with_seq("overlay", 640, 65)
         seq2, b = session.jpeg_with_seq("overlay", 640, 65)
         assert seq1 == seq2 and a is b
+
+
+def test_shutdown_event_ends_open_streams_promptly(tmp_path: Path) -> None:
+    """Ctrl+C on Windows hung because open MJPEG / WebSocket streams kept uvicorn waiting.
+    request_shutdown() must wake every waiter and end both stream kinds within ~1 s."""
+    import threading
+
+    app = _make_app(tmp_path)
+    session = app.state.session
+
+    # 1) A thread blocked in wait_frame (what the MJPEG generator does) wakes immediately
+    woke: list[float] = []
+
+    def waiter() -> None:
+        t0 = time.perf_counter()
+        session.wait_frame("overlay", session._view_seq["overlay"], timeout=10.0)
+        woke.append(time.perf_counter() - t0)
+
+    th = threading.Thread(target=waiter)
+    th.start()
+    time.sleep(0.1)
+    session.request_shutdown()
+    th.join(timeout=2.0)
+    assert woke and woke[0] < 1.0
+
+    # 2) The MJPEG generator ends instead of looping forever
+    route = next(r for r in app.routes if getattr(r, "path", "") == "/stream.mjpg")
+    resp = route.endpoint(view="overlay", max_frames=0)
+    t0 = time.perf_counter()
+    import asyncio
+
+    async def drain() -> int:
+        n = 0
+        async for _ in resp.body_iterator:
+            n += 1
+        return n
+
+    asyncio.run(asyncio.wait_for(drain(), timeout=3.0))
+    assert time.perf_counter() - t0 < 2.0
+
+    # 3) A connected WebSocket client is closed by the server (code 1001 "going away")
+    session.shutdown_event.clear()
+    with TestClient(app) as client:
+        _push_frame(session, 0, 40)
+        with client.websocket_connect("/ws/stream?view=original") as ws:
+            ws.send_text("next")
+            assert isinstance(ws.receive_bytes(), bytes)
+            t0 = time.perf_counter()
+            session.request_shutdown()
+            ws.send_text("next")
+            from starlette.websockets import WebSocketDisconnect as _WSD
+
+            with pytest.raises(_WSD) as exc:
+                for _ in range(10):
+                    ws.receive_bytes()
+            assert exc.value.code == 1001
+            assert time.perf_counter() - t0 < 2.0
+
+
+def test_autonomous_speed_dial_and_roi_toggle_api(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        sp = client.get("/api/autonomous/speed").json()
+        assert sp["scale"] == 100.0 and sp["throttle_ceiling_byte"] >= 0x80
+        r = client.post("/api/autonomous/speed", json={"scale": 60}).json()
+        assert r["scale"] == 60.0
+        assert session.cfg.control.autonomous_speed_scale == 60.0  # the live controller reads this
+        assert r["effective_max_speed"] == pytest.approx(0.6 * session.cfg.control.speed_max_straight, abs=0.1)
+        assert 0x80 <= r["throttle_ceiling_byte"] <= sp["throttle_ceiling_byte"]
+        assert client.post("/api/autonomous/speed", json={"delta": -5}).json()["scale"] == 55.0
+        assert client.post("/api/autonomous/speed", json={"scale": -5}).json()["scale"] == 0.0  # clamped
+        assert client.post("/api/autonomous/speed", json={"preset": "normal"}).json()["scale"] == 65.0
+        assert client.post("/api/autonomous/speed", json={"scale": 400}).json()["scale"] == 100.0
+        assert client.get("/api/status").json()["autonomous_speed"]["scale"] == 100.0
+
+        assert client.post("/api/view/roi", json={"show": False}).json()["show_roi_frame"] is False
+        assert session.cfg.recording.show_roi_frame is False
+
+        # Save Config persists both
+        client.post("/api/autonomous/speed", json={"scale": 70})
+        assert client.post("/api/config/save").status_code == 200
+    saved = load_config(tmp_path / "default.yaml")
+    assert saved.control.autonomous_speed_scale == 70.0
+    assert saved.recording.show_roi_frame is False
+
+
+def test_sidebar_telemetry_rest_and_websocket_push(tmp_path: Path) -> None:
+    """/api/telemetry + /ws/telemetry feed the right-side gauges; presets change speed live."""
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        idle = client.get("/api/telemetry").json()
+        for key in ("drive_mode", "driving", "recording", "wheel", "speed", "elapsed", "duration", "laps",
+                    "best_lap", "fps", "pc_latency_ms", "lane_lock", "theme", "speed_scale"):
+            assert key in idle, key
+        assert idle["drive_mode"] == "IDLE" and idle["recording"] is False
+        assert client.get("/api/status").json()["live"]["drive_mode"] == "IDLE"
+
+        assert client.post("/api/autonomous/speed", json={"preset": "slow"}).json()["scale"] == 40.0
+        assert client.post("/api/autonomous/speed", json={"preset": "warp"}).status_code == 400
+        assert client.get("/api/telemetry").json()["speed_scale"] == 40.0
+
+        client.post("/api/mode", json={"mode": "sim"})
+        client.post("/api/race/start", json={"duration": 30, "record": False})
+        try:
+            with client.websocket_connect("/ws/telemetry?hz=20") as ws:
+                t0 = time.perf_counter()
+                msgs = [ws.receive_json() for _ in range(8)]
+                dt = time.perf_counter() - t0
+            assert dt < 2.0  # pushed at ~20 Hz, not polled
+            last = msgs[-1]
+            assert last["drive_mode"] == "AUTONOMOUS" and last["duration"] == 30.0
+            deadline = time.time() + 15
+            while time.time() < deadline and session.live_telemetry()["pc_latency_ms"] is None:
+                time.sleep(0.1)
+            lv = session.live_telemetry()
+            assert lv["pc_latency_ms"] is not None and lv["vision_ms"] is not None
+            assert lv["theme"] in ("DARK-MAT", "WHITE-BOARD", "COLOR-MAT")
+            # Live speed change while the race runs (no restart)
+            client.post("/api/autonomous/speed", json={"preset": "fast"})
+            assert session.cfg.control.autonomous_speed_scale == 85.0 and session.running
+        finally:
+            client.post("/api/race/stop")

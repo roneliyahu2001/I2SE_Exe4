@@ -5,6 +5,8 @@ Run with ``python3 -m src.cli web`` (prints the LAN URL + an ASCII QR code for s
 
 from __future__ import annotations
 
+import asyncio
+
 import io
 import re
 import socket
@@ -27,7 +29,7 @@ from pydantic import BaseModel
 
 from src.config import DEFAULT_CONFIG_PATH, AppConfig, HardwareConfig, load_config, resolve_repo_path
 from src.control.controller import AutonomousController
-from src.hardware.rc_car_adapter import MockTransport, RCCarAdapter, build_live_stack
+from src.hardware.rc_car_adapter import MockTransport, RCCarAdapter, build_live_stack, speed_to_throttle_byte
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 from src.pipeline import AutonomousPipeline
 from src.sim.simulator import FPVSimulator
@@ -42,7 +44,13 @@ CALIBRATION_KEYS = {
     "steering_trim": ("hardware", float),
     "throttle_min_move_byte": ("hardware", int),
     "throttle_max_byte": ("hardware", int),
+    # Live: the race pipeline / controller read these from the shared config every frame
+    "autonomous_speed_scale": ("control", float),
+    "show_roi_frame": ("recording", bool),
 }
+SPEED_SCALE_RANGE = (0.0, 100.0)  # GUI drive-speed slider range (%)
+SPEED_PRESETS = {"slow": 40.0, "normal": 65.0, "fast": 85.0, "turbo": 100.0}
+TELEMETRY_PUSH_HZ = 15.0  # /ws/telemetry push rate (sidebar gauges)
 
 
 def check_car_reachable(hw: HardwareConfig, timeout_sec: float = 1.2) -> tuple[bool, str]:
@@ -85,6 +93,18 @@ class CalibrationRequest(BaseModel):
     steering_trim: Optional[float] = None
     throttle_min_move_byte: Optional[int] = None
     throttle_max_byte: Optional[int] = None
+    autonomous_speed_scale: Optional[float] = None
+    show_roi_frame: Optional[bool] = None
+
+
+class SpeedScaleRequest(BaseModel):
+    preset: Optional[str] = None
+    scale: Optional[float] = None  # absolute percent
+    delta: Optional[float] = None  # relative step (the -/+ buttons)
+
+
+class RoiRequest(BaseModel):
+    show: bool
 
 
 class ManualControlRequest(BaseModel):
@@ -124,6 +144,9 @@ class RaceSession:
 
         self.thread: Optional[threading.Thread] = None
         self.stop_event = threading.Event()
+        # Server-wide shutdown (Ctrl+C / SIGTERM / lifespan teardown): ends every open
+        # MJPEG / WebSocket stream at once so uvicorn can exit instead of waiting on them.
+        self.shutdown_event = threading.Event()
         self.estop_latched = False
         self.manual_active = False
         self._manual_wheel = 50.0
@@ -145,6 +168,9 @@ class RaceSession:
         self.last_recording: Optional[str] = None
         self.last_error: Optional[str] = None
         self.last_summary: Optional[dict[str, Any]] = None
+        self._pipeline: Optional[AutonomousPipeline] = None  # active race (for live_metrics)
+        self._race_duration = 60.0
+        self._race_record = False
 
     # -- helpers ----------------------------------------------------------
     @staticmethod
@@ -152,7 +178,8 @@ class RaceSession:
         return {
             "wheel": 50.0, "speed": 0.0, "fps": 0.0, "confidence": 0.0, "polarity": "-",
             "detection_mode": "-", "elapsed": 0.0, "laps": 0, "violations": 0, "frame": 0,
-            "reason": "idle",
+            "reason": "idle", "surface_colored": False, "best_lap": None, "last_lap": None,
+            "_lap_start": 0.0,
         }
 
     @staticmethod
@@ -187,12 +214,19 @@ class RaceSession:
             self._view_seq["overlay"] += 1
             self.frame_seq += 1
             self.frame_cond.notify_all()
+            prev_t = self.telemetry
+            best, last, lap_start = prev_t.get("best_lap"), prev_t.get("last_lap"), prev_t.get("_lap_start", 0.0)
+            if pkt.lap_count > int(prev_t.get("laps", 0) or 0):
+                last = round(pkt.timestamp_sec - float(lap_start or 0.0), 2)
+                best = last if best is None else min(best, last)
+                lap_start = pkt.timestamp_sec
             self.telemetry = {
                 "wheel": round(cmd.wheel, 1), "speed": round(cmd.speed, 1), "fps": round(fps, 1),
                 "confidence": round(det.confidence, 2), "polarity": det.detected_polarity,
+                "surface_colored": bool(getattr(det, "surface_colored", False)),
                 "detection_mode": det.detection_mode, "elapsed": round(pkt.timestamp_sec, 2),
                 "laps": pkt.lap_count, "violations": pkt.lane_violations, "frame": pkt.frame_index,
-                "reason": cmd.reason, "_t": now,
+                "reason": cmd.reason, "best_lap": best, "last_lap": last, "_lap_start": lap_start, "_t": now,
             }
 
     def _publish_raw(self, frame: np.ndarray) -> None:
@@ -206,8 +240,17 @@ class RaceSession:
         """Block until the view's frame sequence passes ``last_seq`` (or timeout); return it."""
         key = "original" if view == "original" else "overlay"
         with self.frame_cond:
-            self.frame_cond.wait_for(lambda: self._view_seq[key] != last_seq, timeout=timeout)
+            self.frame_cond.wait_for(
+                lambda: self._view_seq[key] != last_seq or self.shutdown_event.is_set(), timeout=timeout
+            )
             return self._view_seq[key]
+
+    def request_shutdown(self) -> None:
+        """Wake and end all streams now (safe to call from a signal handler, idempotent)."""
+        self.shutdown_event.set()
+        self.stop_event.set()
+        with self.frame_cond:
+            self.frame_cond.notify_all()
 
     # -- control API --------------------------------------------------------
     def set_mode(self, req: ModeRequest) -> None:
@@ -243,6 +286,8 @@ class RaceSession:
             self.telemetry = self._blank_telemetry()
             self.last_error = None
             self.last_summary = None
+            self._race_duration = max(1.0, float(req.duration))
+            self._race_record = bool(req.record)
             self.thread = threading.Thread(
                 target=self._run_race, args=(req,), name="race-pipeline", daemon=True
             )
@@ -305,6 +350,8 @@ class RaceSession:
             data["throttle_min_move_byte"] = int(np.clip(data["throttle_min_move_byte"], hw.throttle_stop_byte, 255))
         if "throttle_max_byte" in data:
             data["throttle_max_byte"] = int(np.clip(data["throttle_max_byte"], hw.throttle_stop_byte, 255))
+        if "autonomous_speed_scale" in data:
+            data["autonomous_speed_scale"] = float(np.clip(data["autonomous_speed_scale"], *SPEED_SCALE_RANGE))
         with self.lock:
             for key, value in data.items():
                 section, cast = CALIBRATION_KEYS[key]
@@ -317,6 +364,44 @@ class RaceSession:
 
     def calibration(self) -> dict[str, Any]:
         return {key: getattr(getattr(self.cfg, sec), key) for key, (sec, _) in CALIBRATION_KEYS.items()}
+
+    def autonomous_speed(self) -> dict[str, Any]:
+        """Speed dial state: scale %, effective top speed %, and the throttle byte it maps to."""
+        c, hw = self.cfg.control, self.cfg.hardware
+        scale = float(np.clip(c.autonomous_speed_scale, 0.0, 100.0))
+        top = float(c.speed_max_straight) * scale / 100.0
+        corner = float(c.speed_min_cruise) * scale / 100.0
+        return {
+            "scale": round(scale, 1),
+            "range": list(SPEED_SCALE_RANGE),
+            "presets": dict(SPEED_PRESETS),
+            "effective_max_speed": round(top, 1),
+            "effective_corner_speed": round(corner, 1),
+            "throttle_ceiling_byte": speed_to_throttle_byte(top, hw),
+            "throttle_ceiling_hex": f"0x{speed_to_throttle_byte(top, hw):02X}",
+        }
+
+    def set_autonomous_speed(self, req: SpeedScaleRequest) -> dict[str, Any]:
+        with self.lock:
+            cur = float(self.cfg.control.autonomous_speed_scale)
+            if req.preset is not None:
+                if req.preset not in SPEED_PRESETS:
+                    raise HTTPException(400, f"preset must be one of {sorted(SPEED_PRESETS)}")
+                cur = SPEED_PRESETS[req.preset]
+            if req.scale is not None:
+                cur = float(req.scale)
+            if req.delta is not None:
+                cur += float(req.delta)
+            if not np.isfinite(cur):
+                raise HTTPException(400, "scale must be a number")
+            # The running controller reads cfg.control every frame: applies on the next frame
+            self.cfg.control.autonomous_speed_scale = float(np.clip(cur, *SPEED_SCALE_RANGE))
+            return self.autonomous_speed()
+
+    def set_show_roi(self, show: bool) -> dict[str, Any]:
+        with self.lock:
+            self.cfg.recording.show_roi_frame = bool(show)
+        return {"show_roi_frame": self.cfg.recording.show_roi_frame}
 
     # -- pipeline thread -----------------------------------------------------
     def _run_race(self, req: StartRequest) -> None:
@@ -355,6 +440,7 @@ class RaceSession:
                 with self.lock:
                     self.adapter = adapter_for_race
                     self.live_is_mock = is_mock
+                    self._live_source = source
                 actuator = adapter_for_race
                 label = "LIVE:MOCK" if is_mock else "LIVE:CAR"
                 run_name = "web_live_mock" if is_mock else "web_live_car"
@@ -366,7 +452,11 @@ class RaceSession:
                 source=source, detector=detector, controller=controller, actuator=actuator,
                 config=cfg, mode_label=label, record=req.record, run_name=run_name,
                 on_frame=self._on_frame, stop_event=self.stop_event,
+                # live: rendering/recording/UI never block read -> detect -> compute -> UDP out
+                async_post=self.mode == "live",
             )
+            with self.lock:
+                self._pipeline = pipeline
             summary = pipeline.run(max_duration_sec=max(1.0, req.duration))
             with self.lock:
                 if summary.recording is not None:
@@ -378,6 +468,8 @@ class RaceSession:
                     "laps": summary.laps_completed,
                     "violations": summary.lane_violations,
                     "recording": self.last_recording,
+                    "mean_pc_latency_ms": round(float(summary.extra.get("mean_pc_latency_ms", 0.0)), 1),
+                    "p95_pc_latency_ms": round(float(summary.extra.get("p95_pc_latency_ms", 0.0)), 1),
                 }
         except Exception as exc:  # noqa: BLE001 - surface any failure to the UI
             with self.lock:
@@ -386,6 +478,8 @@ class RaceSession:
             with self.lock:
                 self.telemetry["reason"] = "estop" if self.estop_latched else "finished"
                 self.telemetry["speed"] = 0.0
+                self._pipeline = None
+                self._live_source = None
                 if adapter_for_race is not None and self.adapter is adapter_for_race:
                     self.adapter = None
             if adapter_for_race is not None:
@@ -510,6 +604,8 @@ class RaceSession:
                     lap_count=pkt.lap_count,
                     mode_label=label,
                     config=cfg.recording,
+                    show_roi=bool(cfg.recording.show_roi_frame),
+                    vision_config=cfg.vision,
                 )
                 self._on_frame(pkt, overlay, det, cmd)
         except Exception as exc:  # noqa: BLE001
@@ -553,7 +649,77 @@ class RaceSession:
                     "camera": self._camera_stats(),
                 },
                 "calibration": self.calibration(),
+                "autonomous_speed": self.autonomous_speed(),
+                "live": self.live_telemetry(),
             }
+
+    def live_telemetry(self) -> dict[str, Any]:
+        """Compact sidebar telemetry (pushed at 10-20 Hz): never touches the control thread.
+
+        Reads the post-worker's ``pipeline.live_metrics`` snapshot, the camera reader's stats and
+        the adapter's last packet; all of these are written off the control path.
+        """
+        with self.lock:
+            t = dict(self.telemetry)
+            pipeline, adapter, src = self._pipeline, self.adapter, self._live_source
+            running, manual, estop = self.running, self.manual_active, self.estop_latched
+            mode, duration = self.mode, self._race_duration
+            recording = running and not manual and self._race_record
+        metrics = dict(pipeline.live_metrics) if pipeline is not None else {}
+        cam = self._camera_stats() or {}
+        steer_hex = thr_hex = None
+        if adapter is not None and mode == "live":
+            try:
+                pkt = bytes.fromhex(adapter.status().last_packet_hex.replace(" ", ""))
+                hw = self.cfg.hardware
+                steer_hex = f"0x{pkt[hw.steering_byte_offset]:02X}"
+                thr_hex = f"0x{pkt[hw.throttle_byte_offset]:02X}"
+            except (ValueError, IndexError):
+                pass
+        if t.get("surface_colored"):
+            theme = "COLOR-MAT"
+        elif t.get("polarity") == "light_road":
+            theme = "WHITE-BOARD"
+        elif t.get("polarity") == "dark_road":
+            theme = "DARK-MAT"
+        else:
+            theme = "-"
+        conf = float(t.get("confidence", 0.0) or 0.0)
+        stream_fps = cam.get("stream_fps") or metrics.get("stream_fps") or t.get("fps", 0.0)
+
+        def r1(v: Any) -> Any:
+            return None if v is None else round(float(v), 1)
+
+        return {
+            "mode": mode,
+            "drive_mode": "E-STOP" if estop else "MANUAL" if manual else "AUTONOMOUS" if running else "IDLE",
+            "driving": bool((running or manual) and not estop and float(t.get("speed", 0.0)) > 0.0),
+            "recording": bool(recording),
+            "wheel": t.get("wheel", 50.0),
+            "speed": t.get("speed", 0.0),
+            "steer_hex": steer_hex,
+            "throttle_hex": thr_hex,
+            "elapsed": t.get("elapsed", 0.0),
+            "duration": duration,
+            "laps": t.get("laps", 0),
+            "best_lap": t.get("best_lap"),
+            "violations": t.get("violations", 0),
+            "confidence": round(conf, 2),
+            "lane_lock": conf >= 0.5 and t.get("detection_mode") not in ("none", "hold", "bev_hold"),
+            "theme": theme,
+            "detection_mode": t.get("detection_mode"),
+            "fps": r1(stream_fps),
+            "ui_fps": t.get("fps", 0.0),
+            "pc_latency_ms": r1(metrics.get("pc_latency_ms")),
+            "vision_ms": r1(metrics.get("vision_ms")),
+            "frame_age_ms": r1(cam.get("frame_age_ms", metrics.get("frame_age_ms"))),
+            "buffer_lag_ms": cam.get("buffer_lag_ms"),
+            "backend": cam.get("backend"),
+            "skipped": cam.get("skipped"),
+            "post_backlog": metrics.get("post_backlog"),
+            "overlays_reused": metrics.get("overlays_reused"),
+            "speed_scale": round(float(self.cfg.control.autonomous_speed_scale), 1),
+        }
 
     def _camera_stats(self) -> Optional[dict[str, Any]]:
         src = self._live_source
@@ -588,8 +754,17 @@ class RaceSession:
             self._jpeg_cache[(key, int(width), int(quality))] = (seq, data)
         return seq, data
 
-    def shutdown(self) -> None:
-        self.stop_race(wait=True)
+    def shutdown(self, join_timeout: float = 1.5) -> None:
+        """Stop everything for server exit: streams, race thread, car (stop burst), sockets."""
+        self.request_shutdown()
+        with self.lock:
+            adapter = self.adapter
+        if adapter is not None:
+            adapter.stop()  # neutral/zero-throttle packet right away, before any join
+        self.stop_race(wait=False)
+        th = self.thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=join_timeout)
         with self.lock:
             self._close_adapter()
 
@@ -658,8 +833,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):  # pragma: no cover - exercised by uvicorn
-        yield
-        session.shutdown()
+        try:
+            yield
+        finally:
+            session.request_shutdown()
+            await run_in_threadpool(session.shutdown)
 
     app = FastAPI(title="Ex4 Amazing Race — Race Control", version="1.0.0", lifespan=lifespan)
     app.state.session = session
@@ -679,6 +857,26 @@ def create_app(
     @app.get("/api/status")
     def status() -> dict[str, Any]:
         return session.status()
+
+    @app.get("/api/telemetry")
+    def telemetry() -> dict[str, Any]:
+        return session.live_telemetry()
+
+    @app.websocket("/ws/telemetry")
+    async def ws_telemetry(websocket: WebSocket, hz: float = TELEMETRY_PUSH_HZ) -> None:
+        """Push the compact sidebar telemetry at 10-20 Hz (wheel, speed, FPS/latency, timer)."""
+        await websocket.accept()
+        period = 1.0 / float(np.clip(hz, 1.0, 30.0))
+        try:
+            while not session.shutdown_event.is_set():
+                await websocket.send_json(await run_in_threadpool(session.live_telemetry))
+                await asyncio.sleep(period)
+        except (WebSocketDisconnect, RuntimeError):
+            return
+        try:
+            await websocket.close(code=1001)
+        except Exception:  # noqa: BLE001
+            pass
 
     @app.get("/api/options")
     def options() -> dict[str, Any]:
@@ -749,6 +947,18 @@ def create_app(
         save_calibration_to_yaml(app.state.config_path, values)
         return {"saved": True, "path": str(app.state.config_path), "values": values}
 
+    @app.get("/api/autonomous/speed")
+    def get_auto_speed() -> dict[str, Any]:
+        return session.autonomous_speed()
+
+    @app.post("/api/autonomous/speed")
+    def set_auto_speed(req: SpeedScaleRequest) -> dict[str, Any]:
+        return session.set_autonomous_speed(req)
+
+    @app.post("/api/view/roi")
+    def set_roi(req: RoiRequest) -> dict[str, Any]:
+        return session.set_show_roi(req.show)
+
     @app.post("/api/pulse/{kind}")
     def pulse(kind: str) -> dict[str, Any]:
         return session.pulse(kind)
@@ -797,8 +1007,10 @@ def create_app(
 
         def gen() -> Iterator[bytes]:
             sent, last_seq, last_t = 0, -1, 0.0
-            while max_frames <= 0 or sent < max_frames:
+            while (max_frames <= 0 or sent < max_frames) and not session.shutdown_event.is_set():
                 seq = session.wait_frame(view, last_seq, timeout=1.0)
+                if session.shutdown_event.is_set():
+                    return
                 if seq == last_seq:
                     continue
                 # Cap the rate (never sleep past a newer frame: always send the latest)
@@ -827,12 +1039,18 @@ def create_app(
         await websocket.accept()
         last_seq = -1
         try:
-            while True:
-                msg = await websocket.receive_text()
+            while not session.shutdown_event.is_set():
+                try:
+                    # Short receive timeout so a shutdown is noticed even if the client is idle
+                    msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
                 if msg.startswith("view:"):
                     view = msg[5:] or view
                     last_seq = -1
                 seq = await run_in_threadpool(session.wait_frame, view, last_seq, 2.0)
+                if session.shutdown_event.is_set():
+                    break
                 seq, data = await run_in_threadpool(session.jpeg_with_seq, view, stream_w, jpeg_q)
                 if data is None or seq == last_seq:
                     await websocket.send_text("nofile")  # keep-alive; client re-requests
@@ -841,6 +1059,10 @@ def create_app(
                 await websocket.send_bytes(data)
         except WebSocketDisconnect:
             return
+        try:
+            await websocket.close(code=1001)  # going away: server shutting down
+        except Exception:  # noqa: BLE001 - client may already be gone
+            pass
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return app
@@ -895,4 +1117,17 @@ def run_server(cfg: Optional[AppConfig] = None, host: Optional[str] = None, port
     print(f"  Open on your phone (same Wi-Fi): {url}")
     print(f"  Local: http://127.0.0.1:{port}\n")
     print(ascii_qr(url))
-    uvicorn.run(create_app(cfg), host=host, port=port, log_level="warning")
+    print("  Press Ctrl+C to stop (car is stopped, streams closed, exits in ~1-2 s).\n")
+    app = create_app(cfg)
+    session: RaceSession = app.state.session
+
+    class _Server(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:  # SIGINT (Ctrl+C) / SIGTERM / SIGBREAK
+            # uvicorn installs its own signal handlers, so hook its exit path: end the streams
+            # and stop the car right away, otherwise open /stream.mjpg or /ws/stream
+            # connections keep the graceful shutdown waiting forever (Windows Ctrl+C hang).
+            session.request_shutdown()
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=2)
+    _Server(config).run()
