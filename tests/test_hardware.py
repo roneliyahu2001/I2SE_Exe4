@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
+import cv2
 import numpy as np
 import pytest
 
@@ -169,7 +170,7 @@ def test_latest_frame_rtsp_source_drops_stale_frames_and_detects_stall() -> None
     fake = FakeCapture()
     src = LatestFrameRTSPSource(
         "rtsp://mock/live",
-        stall_timeout_sec=0.12,
+        stall_timeout_s=0.12,
         capture_factory=lambda _url: fake,
     )
     src.open()
@@ -288,14 +289,27 @@ def test_unified_mode_config_and_factory(tmp_path, monkeypatch) -> None:
         normalize_mode("INVALID_MODE")
 
 
-def test_rtsp_reader_drains_buffered_packets_and_reports_freshness() -> None:
-    """Packets FFmpeg already queued (fast grab) are skipped; only the newest is decoded."""
+def test_rtsp_low_latency_ffmpeg_options() -> None:
+    from src.hardware.live_stream import LiveStreamVideoSource
 
-    class BurstCapture:
+    opts = LiveStreamVideoSource.ffmpeg_capture_options("auto")
+    assert opts == "fflags;nobuffer|flags;low_delay|probesize;32768|max_delay;100000"
+    assert LiveStreamVideoSource.ffmpeg_capture_options("udp").startswith("rtsp_transport;udp|fflags;nobuffer")
+    assert LiveStreamVideoSource.ffmpeg_capture_options("tcp").startswith("rtsp_transport;tcp|")
+
+
+def test_rtsp_reader_survives_cv2_error_and_releases_only_in_reader_thread() -> None:
+    """Regression: ``cap.read()`` raised ``cv2.error: Unknown C++ exception`` and killed the
+    rtsp-reader thread; close() could also release() while read() was still running."""
+    import threading as _th
+
+    class FlakyCapture:
         def __init__(self) -> None:
-            self.produced = 0
-            self.retrieved: list[int] = []
-            self.backlog = 6  # 6 stale packets already queued when reading starts
+            self.calls = 0
+            self.in_grab = False
+            self.release_during_grab = False
+            self.release_thread: str | None = None
+            self.released = False
 
         def isOpened(self) -> bool:
             return True
@@ -306,42 +320,32 @@ def test_rtsp_reader_drains_buffered_packets_and_reports_freshness() -> None:
         def get(self, _p: int) -> float:
             return 30.0
 
-        def grab(self) -> bool:
-            if self.backlog > 0:
-                self.backlog -= 1  # buffered: returns immediately
-            else:
-                time.sleep(0.03)  # live: waits for the network
-            self.produced += 1
-            return True
-
-        def retrieve(self) -> tuple[bool, np.ndarray]:
-            self.retrieved.append(self.produced)
-            return True, np.full((40, 60, 3), min(255, self.produced), dtype=np.uint8)
+        def read(self) -> tuple[bool, np.ndarray]:
+            self.in_grab = True
+            try:
+                self.calls += 1
+                time.sleep(0.02)
+                if self.calls % 3 == 0:
+                    raise cv2.error("Unknown C++ exception from OpenCV code")
+                return True, np.zeros((40, 60, 3), dtype=np.uint8)
+            finally:
+                self.in_grab = False
 
         def release(self) -> None:
-            pass
+            self.release_during_grab = self.in_grab
+            self.release_thread = _th.current_thread().name
+            self.released = True
 
-    cap = BurstCapture()
-    src = LatestFrameRTSPSource("rtsp://mock/live", stall_timeout_sec=0.5, capture_factory=lambda _u: cap)
+    cap = FlakyCapture()
+    src = LatestFrameRTSPSource("rtsp://mock/live", stall_timeout_s=0.5, capture_factory=lambda _u: cap)
     src.open()
     try:
-        pkt = src.read()
-        assert pkt is not None
-        # The first decoded frame is the one after the whole stale backlog
-        assert cap.retrieved[0] == 7
-        assert src.stats()["drained_packets"] == 6
-        for _ in range(3):
-            assert src.read() is not None
-        st = src.stats()
-        assert 15.0 < st["capture_fps"] < 45.0
-        assert st["frame_age_ms"] < 40.0
+        got = sum(src.read() is not None for _ in range(8))
+        assert got == 8, "reader thread must keep delivering frames after cv2.error"
+        assert src._thread is not None and src._thread.is_alive()
+        assert src.read_errors >= 2
     finally:
         src.close()
-
-
-def test_rtsp_low_latency_ffmpeg_options() -> None:
-    opts = LatestFrameRTSPSource.ffmpeg_options("udp")
-    for token in ("rtsp_transport;udp", "fflags;nobuffer", "flags;low_delay", "max_delay;0",
-                  "reorder_queue_size;0", "analyzeduration;0", "probesize;32768", "avioflags;direct"):
-        assert token in opts
-    assert LatestFrameRTSPSource.ffmpeg_options("tcp").startswith("rtsp_transport;tcp|")
+    assert cap.released
+    assert not cap.release_during_grab
+    assert cap.release_thread == "rtsp-reader"

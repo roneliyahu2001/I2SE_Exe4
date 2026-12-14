@@ -322,3 +322,124 @@ def test_pink_polarity_never_dark_road_without_colored_model() -> None:
     for _ in range(4):
         det = detector.detect(frame)
     assert det.detected_polarity == "light_road"
+
+
+def _pink_course_frame(offset: float = 0.0, curve_px: float = 0.0, neighbour_loops: bool = True) -> np.ndarray:
+    """Real-course look: pink lane (black borders + dashes) with neighbouring loops' solid borders."""
+    frame = _make_synthetic_fpv_frame(polarity="pink_mat", offset_norm=offset, curve_px=curve_px)
+    h, w = frame.shape[:2]
+    horizon = int(h * 0.50)
+    if neighbour_loops:
+        # The mat continues past both borders (looped course): repaint the floor pink and add the
+        # neighbouring lanes' solid black borders outside ours.
+        pink = (108, 83, 197)
+        floor = np.all(frame[horizon:] == (150, 152, 150), axis=-1)
+        frame[horizon:][floor] = pink
+        for side in (-1, 1):
+            pts = []
+            for y in range(horizon + 4, h, 4):
+                t = (y - horizon) / float(h - horizon)
+                half_w = 45.0 + 210.0 * t
+                cx = w * 0.5 + offset * (w * 0.35) * (0.55 + 0.45 * t) + curve_px * ((1.0 - t) ** 2)
+                pts.append((int(cx + side * 2.15 * half_w), y))
+            cv2.polylines(frame, [np.array(pts, dtype=np.int32)], False, (30, 28, 34), 4, cv2.LINE_AA)
+    return frame
+
+
+def _settle(det: PolarityAdaptiveLaneDetector, frame: np.ndarray, n: int = 5):
+    for _ in range(n):
+        out = det.detect(frame)
+    return out
+
+
+def test_neighbour_loop_solid_borders_are_never_the_centerline() -> None:
+    """Regression (real run 18:36): a solid border flanked by other loops' borders was demoted to
+    'centerline' and tracked. Only the dashed centerline may be followed."""
+    detector = PolarityAdaptiveLaneDetector(VisionConfig(polarity_mode="auto"))
+    det = _settle(detector, _pink_course_frame(offset=0.0))
+    assert det.surface_colored
+    assert det.detection_mode == "bev_dash"
+    assert det.confidence >= 0.80
+    assert abs(det.lateral_offset) < 0.08
+    # Every validated dash point lies near the image's dashed centerline (x ~ 320), none on a border
+    assert det.dash_points, "no dashes validated"
+    assert all(abs(x - 320) < 45 for x, _ in det.dash_points)
+
+
+@pytest.mark.parametrize("offset", [-0.42, 0.42])
+def test_drift_onto_border_steers_back_to_dashes(offset: float) -> None:
+    """Car drifted onto a lane border: the fit must follow the dash chain (large offset toward the
+    dashes), never lock onto the border running under the bumper."""
+    detector = PolarityAdaptiveLaneDetector(VisionConfig(polarity_mode="auto"))
+    det = _settle(detector, _pink_course_frame(offset=offset))
+    assert det.detected_polarity == "light_road"
+    assert det.confidence >= 0.55
+    assert np.sign(det.lateral_offset) == np.sign(offset)
+    assert abs(det.lateral_offset) >= 0.20
+
+
+@pytest.mark.parametrize("curve_px", [-160.0, 160.0])
+def test_borders_clipped_in_sharp_turn_are_rejected(curve_px: float) -> None:
+    """In a sharp turn the borders are clipped by the BEV edges into short fragments; they must
+    never be validated as dashes, and the turn direction must come out right."""
+    detector = PolarityAdaptiveLaneDetector(VisionConfig(polarity_mode="auto"))
+    frame = _pink_course_frame(curve_px=curve_px)
+    det = _settle(detector, frame)
+    assert det.confidence >= 0.55
+    assert np.sign(det.heading_error) == np.sign(curve_px)
+    # Dash points must follow the curved centerline, not the borders 100+ px to the side
+    h, w = frame.shape[:2]
+    horizon = int(h * 0.50)
+    for x, y in det.dash_points:
+        t = (y - horizon) / float(h - horizon)
+        cx = w * 0.5 + curve_px * ((1.0 - t) ** 2)
+        half_w = 45.0 + 210.0 * t
+        assert abs(x - cx) < 0.45 * half_w + 12, f"dash point {(x, y)} far from centerline"
+
+
+def test_lookahead_stretches_with_speed_hint() -> None:
+    """Speed-adaptive pure pursuit: the target point moves further up the lane at speed."""
+    frame = _make_synthetic_fpv_frame(polarity="dark_road", curve_px=120.0)
+    tgt = {}
+    for v in (0.0, 90.0):
+        det = PolarityAdaptiveLaneDetector(VisionConfig(polarity_mode="auto"))
+        det.set_speed_hint(v)
+        for _ in range(6):
+            out = det.detect(frame)
+        assert out.target_point is not None
+        tgt[v] = out
+    assert tgt[90.0].target_point[1] < tgt[0.0].target_point[1] - 4  # higher in the image = further
+    assert abs(tgt[90.0].far_heading) > 0.02 and np.sign(tgt[90.0].far_heading) == np.sign(120.0)
+
+
+def test_neighbour_lane_dashes_beyond_a_border_are_not_followed() -> None:
+    """Regression (sim hairpin on pink): inside a hairpin the ego dashes leave the view and the
+    return leg's dashes appear ahead, behind a solid border. A dash chain the car cannot reach
+    without crossing a border must never pull the fit into that lane."""
+    frame = _pink_course_frame(offset=0.0)
+    h, w = frame.shape[:2]
+    horizon = int(h * 0.50)
+    pink = (108, 83, 197)
+    # Erase the ego centerline dashes (lane interior only), draw dashes in the right neighbour lane
+    for y in range(horizon + 2, h):
+        t = (y - horizon) / float(h - horizon)
+        half_w = 45.0 + 210.0 * t
+        cx = w * 0.5
+        x0, x1 = int(cx - 0.75 * half_w), int(cx + 0.75 * half_w)
+        frame[y, max(0, x0):min(w, x1)] = pink
+    for k in range(6):
+        y0 = horizon + 8 + k * 30
+        y1 = y0 + 14
+        pts = []
+        for y in (y0, y1):
+            t = (y - horizon) / float(h - horizon)
+            half_w = 45.0 + 210.0 * t
+            pts.append((int(w * 0.5 + 1.58 * half_w), y))
+        cv2.line(frame, pts[0], pts[1], (30, 28, 34), 5, cv2.LINE_AA)
+    detector = PolarityAdaptiveLaneDetector(VisionConfig(polarity_mode="auto"))
+    det = _settle(detector, frame, 6)
+    assert det.surface_colored
+    # Ego lane is straight ahead: the fit must stay in it (no pull toward the right-hand lane)
+    assert abs(det.lateral_offset) < 0.15
+    assert abs(det.heading_error) < 0.15
+    assert all(x < w * 0.5 + 0.9 * (45.0 + 210.0 * ((y - horizon) / float(h - horizon))) for x, y in det.dash_points)

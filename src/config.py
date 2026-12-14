@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import yaml
 
@@ -61,6 +61,7 @@ class VisionConfig:
     roi_top_frac: float = 0.50
     roi_bottom_frac: float = 0.98
     roi_side_margin_frac: float = 0.0  # Optional symmetric side crop before IPM
+    lookahead_speed_gain: float = 0.16  # pure-pursuit lookahead u grows by this * speed/100 (0 = fixed)
     neutral_white_balance: bool = True  # Gray-world cast removal on the cropped BEV road
     opencv_threads: int = 1  # cv2.setNumThreads for the vision hot path (0 = OpenCV default)
     colored_surface: bool = True  # Auto-detect colored mats (pink/red/blue) with black markings
@@ -82,6 +83,58 @@ class VisionConfig:
     ema_alpha: float = 0.55
     max_lateral_jump: float = 0.35
     hold_frames_on_loss: int = 6
+    # --- Perspective 3-line corridor tracker (src/vision/corridor_tracker.py) ---
+    detector: str = "bev"                # "bev" (default) | "corridor" (perspective 3-line, experimental)
+    theme: str = "auto"               # "auto" (25-frame on-mat vote) | "dark" | "light" | "pink"
+    auto_theme_frames: int = 25
+    process_width: int = 320
+    roi_top: float = 0.55             # top of the analysed road band (fraction of frame height)
+    horizon: float = 0.524            # horizon row (fraction); simulator camera = 0.524
+    width_slope: float = 5.09         # lane width px = slope * (y - horizon) (sim: 0.28 m / 0.055 m)
+    fixed_width: bool = False         # True = never learn half-widths online
+    camera_hfov_deg: float = 105.0
+    line_kernel: int = 27             # black-hat kernel (px @ process_width); real car = 11
+    line_min_contrast: float = 18.0
+    line_rel_contrast: float = 0.22
+    faint_dash_contrast: float = 0.10  # separate dash-sized blobs (motion blur) count from here (0 = off)
+    min_line_area: int = 6
+    dash_len_base: float = 2.0        # dash_len(d) = base + quad * d^2 (d = rows below horizon)
+    dash_len_quad: float = 0.0126     # sim: dash 0.085 m / (f * h); real car = 0.0055
+    light_perpendicular_dash_test: bool = True
+    light_sheet_min_fraction: float = 0.45
+    pink_sheet_min_fraction: float = 0.10
+    dark_sheet_min_fraction: float = 0.25
+    pink_max_hue_iqr: float = 14.0
+    corridor_max_line_density: float = 0.15
+    trace_step: int = 2
+    trace_min_rows: int = 4
+    trace_memory_frames: int = 8      # last frame's whole line guides the next for this long
+    coast_frames: int = 2             # a missed frame right after a steady lane repeats it
+    weak_max_frames: int = 45         # frames a single edge may carry an already acquired lane
+    geometry_rate: float = 0.3        # how fast learned lane half-widths follow a new frame
+    near_row: float = 0.85            # row of "offset" (fraction of the ROI)
+    far_row: float = 0.20             # row whose straight-lane ground distance sets "lookahead"
+    faint_contrast: float = 6.0       # black-hat level of a faint sideways line (and 3x sheet noise)
+    sweep_sheet_rel: float = 0.65     # a turning line needs sheet this bright above and below it
+    # Corner cue: depth ratio q of the inner apex (0 = horizon, 1 = bottom row) -> cue turn_min .. 1
+    turn_far_q: float = 0.40
+    turn_near_q: float = 0.65
+    turn_min: float = 0.20
+    wall_q: float = 0.60              # inner-wall guard: cue capped while that border runs on
+    wall_cap: float = 0.35
+    hairpin_outer_q: float = 0.70     # ... unless the outer border puts the apex this near
+    hairpin_tip_q: float = 0.50
+    hairpin_look: float = 0.30
+    hairpin_hold_frames: int = 20
+    hairpin_settle: float = 0.40
+    # Real-car camera preset (physical car + real FPV videos). Horizon and width slope were
+    # MEASURED on this car's recordings (runs/20261214_*_web_live_car: 0.517 / 4.0 +- 0.15).
+    live_roi_top: float = 0.60
+    live_horizon: float = 0.517
+    live_width_slope: float = 4.0
+    live_line_kernel: int = 21
+    live_dash_len_base: float = 4.0
+    live_dash_len_quad: float = 0.0095   # measured on the pink course (0.007 - 0.011)
 
 
 @dataclass
@@ -117,6 +170,69 @@ class ControlConfig:
     turn_hold_frames: int = 15          # max frames the latch survives without a confident frame
     turn_memory_conf: float = 0.45      # frames below this (or bev_hold/none) are "bad"
     turn_hold_speed: float = 26.0       # speed cap while steering on memory
+    turn_reversal_conf: float = 0.75   # confidence needed to reverse a latched turn (else held)
+    # Live GUI speed dial: percent [0, 100] applied to every autonomous speed (straights AND
+    # corners); forward-only is unchanged (0 stays 0, any motion maps to throttle >= 0x80).
+    autonomous_speed_scale: float = 100.0
+    # Slow in, fast out (high-speed lap optimisation)
+    speed_max_boost: float = 84.0        # top speed ONLY on a verified straight (far field straight + confident)
+    boost_min_conf: float = 0.80         # confidence needed to unlock the boost
+    boost_max_far_heading: float = 0.10  # |far_heading| (rad) below which the far field counts as straight
+    far_slowdown_gain: float = 45.0      # brake on the far-field bend BEFORE the corner reaches the car
+    kd_speed_gain: float = 0.8           # kd_eff = kd_lateral * (1 + gain * speed/100): calm at speed
+    exit_accel_mult: float = 1.8         # faster throttle-up when the far field is straight (corner exit)
+    # --- Racing controller (src/control/controller.py RacingController). All steering values are on
+    # the signed -100..+100 scale (100 = full lock), errors in image half-widths.
+    controller: str = "classic"          # "classic" (BEV PD) | "racing" (corridor signals)
+    r_near_weight: float = 0.5           # e = w * near offset + (1 - w) * lookahead
+    r_kp: float = 58.0
+    r_ki: float = 29.0
+    r_kd: float = 25.0
+    r_prog: float = 0.7                  # progressive P: kp * e * (1 + prog * |e|)
+    r_int_zone: float = 0.25             # integrate only while |e| <= zone (straights)
+    r_int_max: float = 0.5               # error * seconds
+    r_int_bleed_s: float = 0.5
+    r_d_alpha: float = 0.7
+    r_d_limit: float = 30.0              # D contribution cap
+    r_curve_gain: float = 100.0
+    r_curve_feed_from: float = 0.40      # below: the cue only brakes; above: turn commit
+    r_commit_floor: float = 1.6
+    r_commit_slew: float = 2000.0        # per second while committed / locked (~50 ms to full lock)
+    r_slew: float = 600.0                # per second otherwise
+    r_turn_hold_s: float = 0.2           # keep a committed turn through frames that miss it (0 = off)
+    r_turn_hold_exit: float = 0.15       # ... while the lookahead still leans this far into it
+    r_turn_veto_side: float = 0.35       # ignore a cue when the lane lies this far the other way
+    r_turn_veto_bend: float = 0.30
+    r_lock_look: float = 0.45
+    r_lock_frames: int = 2
+    r_lock_cue: float = 0.15
+    r_lock_cue_window_s: float = 0.6
+    r_lock_bend: float = 0.30            # lookahead - offset that also counts as seeing the corner
+    r_lock_release: float = 0.40
+    r_lock_inside: float = 0.33          # share of an inside offset that counts as turn still to do
+    r_max_speed: float = 100.0
+    r_min_speed: float = 25.0
+    r_brake_from: float = 0.25
+    r_brake_to: float = 0.60
+    r_slow_error: float = 1.2
+    r_speed_rise_per_s: float = 150.0
+    r_min_conf: float = 0.25
+    r_lost_speed: float = 1.0
+    r_lost_hold_s: float = 0.4
+    r_start_confirm_frames: int = 3
+    # Optional real-car overrides of any r_* value (None = same as above)
+    live_r_max_speed: Optional[float] = None
+    live_r_min_speed: Optional[float] = None
+    live_r_kp: Optional[float] = None
+    live_r_ki: Optional[float] = None
+    live_r_curve_gain: Optional[float] = None
+    # OPTIONAL lost-lane reverse recovery. Keep OFF for official forward-only grading: with False the
+    # autonomous throttle byte is never below 0x80.
+    reverse_recovery_enabled: bool = False
+    reverse_recovery_speed: float = 25.0   # %, mapped like manual reverse, never below byte 0x6C
+    reverse_recovery_max_s: float = 0.7    # hard cap (larger values are ignored)
+    reverse_recovery_pause_s: float = 0.12
+    reverse_recovery_steer: float = 40.0   # counter-steer away from the last turn (signed scale)
 
 
 @dataclass
@@ -127,6 +243,7 @@ class RecordingConfig:
     overlay_boundary_color_bgr: list[int] = field(default_factory=lambda: [255, 190, 0])
     overlay_target_color_bgr: list[int] = field(default_factory=lambda: [0, 140, 255])
     centerline_thickness: int = 4
+    show_roi_frame: bool = True  # draw the analysed ROI band + IPM trapezoid on the overlay
 
 
 @dataclass
@@ -148,14 +265,17 @@ class HardwareConfig:
     invert_steering: bool = False
     steering_trim: float = 0.0
     throttle_stop_byte: int = 128
-    throttle_min_move_byte: int = 134
-    throttle_max_byte: int = 154
+    # Safe indoor throttle window (raise live from the web UI once verified on the mat, e.g. 0xA0)
+    throttle_min_move_byte: int = 0x94   # 148
+    throttle_max_byte: int = 0x98        # 152
+    steer_throttle_boost: int = 4        # extra throttle bytes at full lock (0..0x20)
+    steer_deadzone: int = 0              # servo deadband compensation (bytes past centre)
     pulse_test_duration_sec: float = 0.35
-    # Live camera latency: RTSP transport ("udp" with automatic TCP retry, or "tcp") and the
-    # stale-packet drain (a grab() returning faster than this was already buffered -> skip it)
-    rtsp_transport: str = "udp"
-    rtsp_drain_fast_grab_ms: float = 4.0
-    rtsp_max_drain: int = 8
+    # Live camera decoding (src/hardware/live_stream.py):
+    #   backend   "auto" (bundled ffmpeg raw pipe, falls back to OpenCV) | "ffmpeg" | "opencv"
+    #   transport "auto" (ffmpeg tries UDP then TCP) | "udp" | "tcp"
+    rtsp_backend: str = "auto"
+    rtsp_transport: str = "auto"
 
 
 @dataclass

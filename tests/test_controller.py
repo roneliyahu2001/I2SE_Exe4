@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.config import ControlConfig
 from src.control.controller import AutonomousController
 from src.interfaces import LaneDetection
@@ -98,9 +100,12 @@ def test_asymmetric_speed_fast_brake_slow_accel() -> None:
     # A single noisy "straight" frame mid-corner must not surge the throttle
     v_spike = ctrl.compute(_det(), DT).speed
     assert v_spike - v_corner <= cfg.speed_accel_per_step + 1e-6
-    # Back on a real straight, speed ramps up gradually (not in one step)
+    # Back on a real straight, speed ramps up (faster once the straight is confirmed on several
+    # frames: "fast out"), but never in one jump
     speeds = [ctrl.compute(_det(), DT).speed for _ in range(40)]
-    assert all(b - a <= cfg.speed_accel_per_step + 1e-6 for a, b in zip(speeds, speeds[1:]))
+    max_step = cfg.speed_accel_per_step * cfg.exit_accel_mult
+    assert all(b - a <= max_step + 1e-6 for a, b in zip(speeds, speeds[1:]))
+    assert speeds[1] - speeds[0] <= cfg.speed_accel_per_step + 1e-6  # not yet confirmed straight
     assert speeds[-1] > v_corner + 15.0
 
 
@@ -154,3 +159,81 @@ def test_noise_without_confirmed_turn_does_not_latch() -> None:
     for k in range(12):  # alternating short wiggles never reach turn_confirm_frames
         ctrl.compute(_det(lat=0.3 if k % 2 else -0.3, head=0.4 if k % 2 else -0.4), DT)
         assert not ctrl.turn_memory_active
+
+
+def test_autonomous_speed_scale_scales_straight_and_corner_speeds_live() -> None:
+    """The GUI speed dial multiplies every autonomous speed, applies on the next frame (the
+    controller reads the shared config) and never produces reverse."""
+    cfg = ControlConfig()
+    ctl = AutonomousController(cfg)
+    straight = LaneDetection(confidence=0.95, detection_mode="bev_dash")
+    corner = LaneDetection(confidence=0.95, detection_mode="bev_dash", heading_error=0.5, curvature=0.6)
+
+    def settle(det: LaneDetection) -> float:
+        ctl.reset()
+        for _ in range(60):
+            cmd = ctl.compute(det, 1 / 30)
+        return cmd.speed
+
+    full_s, full_c = settle(straight), settle(corner)
+    cfg.autonomous_speed_scale = 50.0
+    half_s, half_c = settle(straight), settle(corner)
+    assert half_s == pytest.approx(0.5 * full_s, rel=0.03)
+    assert half_c == pytest.approx(0.5 * full_c, rel=0.03)
+    # Live change mid-run (no reset): next frames move toward the new target
+    cfg.autonomous_speed_scale = 100.0
+    for _ in range(60):
+        cmd = ctl.compute(straight, 1 / 30)
+    assert cmd.speed == pytest.approx(full_s, rel=0.03)
+    for bad in (-50.0, float("nan"), 500.0):
+        cfg.autonomous_speed_scale = bad
+        assert 0.0 <= ctl.compute(straight, 1 / 30).speed <= 100.0
+
+
+def test_slow_in_fast_out_far_field_braking_and_verified_straight_boost() -> None:
+    """Slow in: a far-field bend cuts speed when arriving fast (before the near field turns).
+    Fast out: the boost top speed unlocks only on a verified straight."""
+    cfg = ControlConfig(speed_max_straight=72.0, speed_max_boost=84.0)  # shipped YAML values
+
+    def settle(det: LaneDetection, n: int = 90) -> tuple[AutonomousController, float]:
+        ctl = AutonomousController(cfg)
+        for _ in range(n):
+            cmd = ctl.compute(det, DT)
+        return ctl, cmd.speed
+
+    straight = LaneDetection(confidence=0.95, detection_mode="bev_dash")
+    _, v_boost = settle(straight)
+    assert v_boost > cfg.speed_max_straight + 5.0  # verified straight -> boost
+    assert v_boost <= cfg.speed_max_boost + 1e-6
+    # Same frames at corridor-level confidence: no boost
+    _, v_plain = settle(LaneDetection(confidence=0.6, detection_mode="bev_corridor"))
+    assert v_plain <= cfg.speed_max_straight + 1e-6
+
+    # Arriving fast, a bend appears ONLY in the far field: speed drops within a few frames
+    ctl, _ = settle(straight)
+    far_bend = LaneDetection(confidence=0.95, detection_mode="bev_dash", far_heading=0.45)
+    speeds = [ctl.compute(far_bend, DT).speed for _ in range(4)]
+    assert speeds[-1] < v_boost - 20.0
+    assert all(abs(ctl.compute(far_bend, DT).wheel - 50.0) < 1.0 for _ in range(2))  # no steering yet
+
+    # At corner pace the far term is scaled down by speed (does not crawl the car further)
+    slow_cfg = ControlConfig(far_slowdown_gain=45.0)
+    a = AutonomousController(slow_cfg)
+    a._speed_cmd = 22.0
+    b = AutonomousController(ControlConfig(far_slowdown_gain=0.0))
+    b._speed_cmd = 22.0
+    corner = LaneDetection(confidence=0.9, detection_mode="bev_dash", heading_error=0.3, far_heading=0.3)
+    assert a.compute(corner, DT).speed >= b.compute(corner, DT).speed - 6.0
+
+
+def test_speed_scheduled_damping_is_stronger_at_high_speed() -> None:
+    cfg = ControlConfig(kd_speed_gain=0.8, kp_lateral=0.0, kp_heading=0.0, wheel_ema_alpha=1.0,
+                        max_wheel_delta_per_step=100.0, turn_memory_enabled=False)
+
+    def d_kick(speed: float) -> float:
+        ctl = AutonomousController(cfg)
+        ctl.compute(LaneDetection(lateral_offset=0.0, confidence=0.9, detection_mode="bev_dash"), DT)
+        ctl._speed_cmd = speed
+        return ctl.compute(LaneDetection(lateral_offset=0.05, confidence=0.9, detection_mode="bev_dash"), DT).wheel - 50.0
+
+    assert d_kick(80.0) > 1.4 * d_kick(5.0) > 0.0

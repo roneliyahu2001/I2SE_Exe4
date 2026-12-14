@@ -6,11 +6,11 @@ import argparse
 from pathlib import Path
 
 from src.config import AppConfig, load_config, resolve_repo_path
-from src.control.controller import AutonomousController
+from src.control.controller import build_controller
 from src.pipeline import AutonomousPipeline, PipelineSummary
 from src.sim.simulator import FPVSimulator, SimMetrics
 from src.video_source import NoOpActuator, VideoFileSource
-from src.vision.lane_detector import PolarityAdaptiveLaneDetector
+from src.vision.corridor_tracker import build_lane_detector
 
 
 def run_video_file(
@@ -21,8 +21,8 @@ def run_video_file(
     record: bool = True,
 ) -> PipelineSummary:
     source = VideoFileSource(video_path, max_frames=max_frames)
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    detector = build_lane_detector(cfg.vision, live=True)  # real FPV footage: real-car camera preset
+    controller = build_controller(cfg.control, live=True)
     actuator = NoOpActuator()
 
     pipeline = AutonomousPipeline(
@@ -56,8 +56,8 @@ def run_simulation(
         theme_override=theme_override,
         seed=seed,
     )
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    detector = build_lane_detector(cfg.vision)
+    controller = build_controller(cfg.control)
 
     pipeline = AutonomousPipeline(
         source=sim,
@@ -103,8 +103,8 @@ def run_live_car(
         mock_track=mock_track,
         mock_theme=mock_theme,
     )
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    detector = build_lane_detector(cfg.vision, live=not is_mock)
+    controller = build_controller(cfg.control, live=not is_mock)
     mode_label = "LIVE:MOCK" if is_mock else "LIVE:CAR"
     run_name = "live_mock" if is_mock else "live_car"
 
@@ -152,8 +152,9 @@ def run_unified(
         seed=seed,
         allow_fallback=allow_fallback,
     )
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    real = backend.mode_label == "LIVE:CAR"
+    detector = build_lane_detector(cfg.vision, live=real)
+    controller = build_controller(cfg.control, live=real)
     pipeline = AutonomousPipeline(
         source=backend.source,
         detector=detector,

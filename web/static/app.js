@@ -30,45 +30,84 @@ function msg(text, isErr = false) {
 }
 
 // Live stream: WebSocket with exactly ONE frame in flight. The next frame is requested only
-// after the previous one is decoded and on screen, and the server always answers with the
-// NEWEST frame, so a slow phone / Wi-Fi link skips frames instead of building seconds of lag.
-// Falls back to MJPEG if WebSockets are unavailable.
-let ws = null, wsView = null, wsUrl = null, wsFails = 0;
+// after the previous one is decoded and drawn, and the server always answers with the NEWEST
+// frame, so a slow phone / Wi-Fi link skips frames instead of building seconds of lag.
+// Frames are decoded off the main thread with createImageBitmap() and drawn straight onto a
+// <canvas>: no <img> src swap, no object-URL churn / GC pauses, no layout reflow per frame.
+// Falls back to an <img> (object URL, then MJPEG) when canvas/ImageBitmap/WebSocket are missing.
+const CAN_BITMAP = typeof createImageBitmap === "function" && !!document.createElement("canvas").getContext;
 
-function setStream() {
-  const img = $("stream");
-  if (!("WebSocket" in window) || wsFails >= 3) {
-    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-    img.src = `/stream.mjpg?view=${view}&t=${Date.now()}`;
-    return;
-  }
-  if (ws && ws.readyState <= 1 && wsView === view) return;
-  if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} }
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const sock = new WebSocket(`${proto}://${location.host}/ws/stream?view=${view}`);
-  sock.binaryType = "blob";
-  ws = sock; wsView = view;
-  let gotFrame = false;
-  sock.onopen = () => sock.send("next");
-  sock.onmessage = (ev) => {
-    if (typeof ev.data === "string") { if (sock === ws) sock.send("next"); return; }
-    gotFrame = true; wsFails = 0;
-    const url = URL.createObjectURL(ev.data);
-    img.onload = img.onerror = () => {
-      URL.revokeObjectURL(url);
-      if (sock === ws && sock.readyState === 1) sock.send("next");  // ACK -> next newest frame
-    };
-    if (wsUrl) URL.revokeObjectURL(wsUrl);
-    wsUrl = url;
+function makeStreamPlayer({ canvas, img, viewFn, onFrame, mjpeg = true }) {
+  let ws = null, wsView = null, objUrl = null, fails = 0, enabled = true, retry = null;
+  const ctx = canvas ? canvas.getContext("2d", { alpha: false, desynchronized: true }) : null;
+  const useCanvas = CAN_BITMAP && !!ctx;
+  if (canvas) canvas.hidden = !useCanvas;
+  if (img) img.hidden = useCanvas;
+
+  function draw(blob, done) {
+    if (useCanvas) {
+      createImageBitmap(blob).then((bmp) => {
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+          canvas.width = bmp.width; canvas.height = bmp.height;  // resize only when it changes
+        }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close && bmp.close();
+        done();
+      }, done);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    img.onload = img.onerror = () => { URL.revokeObjectURL(url); done(); };
+    if (objUrl) URL.revokeObjectURL(objUrl);
+    objUrl = url;
     img.src = url;
-  };
-  sock.onclose = () => {
-    if (sock !== ws) return;
-    ws = null;
-    if (!gotFrame) wsFails += 1;
-    setTimeout(setStream, 600);  // reconnect (server restart, Wi-Fi blip)
+  }
+
+  function close() {
+    if (retry) { clearTimeout(retry); retry = null; }
+    if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} ws = null; }
+  }
+
+  function connect() {
+    if (!enabled) { close(); return; }
+    const view = viewFn();
+    if (!("WebSocket" in window) || fails >= 3) {
+      close();
+      if (mjpeg && img) { img.hidden = false; if (canvas) canvas.hidden = true;
+        img.src = `/stream.mjpg?view=${view}&t=${Date.now()}`; }
+      return;
+    }
+    if (ws && ws.readyState <= 1 && wsView === view) return;
+    close();
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const sock = new WebSocket(`${proto}://${location.host}/ws/stream?view=${view}`);
+    sock.binaryType = "blob";
+    ws = sock; wsView = view;
+    let gotFrame = false;
+    const ack = () => { if (sock === ws && sock.readyState === 1) sock.send("next"); };
+    sock.onopen = () => sock.send("next");
+    sock.onmessage = (ev) => {
+      if (typeof ev.data === "string") { ack(); return; }
+      gotFrame = true; fails = 0;
+      draw(ev.data, () => { if (onFrame) onFrame(); ack(); });  // ACK -> next newest frame
+    };
+    sock.onclose = () => {
+      if (sock !== ws) return;
+      ws = null;
+      if (!gotFrame) fails += 1;
+      if (enabled) retry = setTimeout(connect, 600);  // reconnect (server restart, Wi-Fi blip)
+    };
+  }
+
+  return {
+    connect,
+    setEnabled(on) { enabled = !!on; if (enabled) connect(); else { close(); if (img) img.removeAttribute("src"); } },
+    get enabled() { return enabled; },
   };
 }
+
+const mainPlayer = makeStreamPlayer({ canvas: $("streamCanvas"), img: $("stream"), viewFn: () => view });
+function setStream() { mainPlayer.connect(); }
 
 function fill(select, items, current) {
   select.innerHTML = "";
@@ -94,30 +133,146 @@ async function loadOptions() {
     if (el.type === "checkbox") el.checked = !!cal[k]; else el.value = cal[k];
   }
   $("trimOut").textContent = Number(cal.steering_trim).toFixed(1);
+  $("roiChk").checked = cal.show_roi_frame !== false;
+  if (st.autonomous_speed) showSpeed(st.autonomous_speed, true);
+  if (st.throttle_range) showThrottle(st.throttle_range);
+  if (st.autonomy) $("stackSel").value = st.autonomy.stack;
 }
+
+// ---- CV debug mini-screen: off = socket closed and nothing rendered on the server ----
+const cvPlayer = makeStreamPlayer({ canvas: $("cvCanvas"), img: $("cvImg"), viewFn: () => "cv_debug" });
+$("cvChk").addEventListener("change", (e) => {
+  $("cvWrap").hidden = !e.target.checked;
+  cvPlayer.setEnabled(e.target.checked);
+});
+$("stackSel").addEventListener("change", async (e) => {
+  try { await api("/api/autonomy", "POST", { stack: e.target.value }); msg(`Autonomous driver: ${e.target.value}`); }
+  catch (err) { msg(err.message, true); }
+  const st = await api("/api/status");
+  $("stackSel").value = st.autonomy.stack;
+  showSpeed(st.autonomous_speed, true);
+});
+
+// ---- live throttle byte window ----
+function showThrottle(t) {
+  $("thrMin").textContent = t.min_hex; $("thrMax").textContent = t.max_hex;
+  $("cal_throttle_min_move_byte").value = t.min_byte;  // keep the calibration form in step
+  $("cal_throttle_max_byte").value = t.max_byte;
+}
+for (const b of document.querySelectorAll("[data-thr]")) b.addEventListener("click", async () => {
+  try {
+    showThrottle(await api("/api/throttle", "POST", { [`${b.dataset.thr}_delta`]: parseInt(b.dataset.step, 10) }));
+    showSpeed(await api("/api/autonomous/speed"), true);
+  } catch (e) { msg(e.message, true); }
+});
+
+// ---- autonomous speed dial (live) ----
+let spdDragging = false;
+let spdTimer = null;
+function showSpeed(sp, syncSlider) {
+  if (!spdDragging) $("spdScale").textContent = Math.round(sp.scale);
+  $("spdTop").textContent = sp.effective_max_speed.toFixed(0);
+  $("spdByte").textContent = `${sp.throttle_ceiling_hex} (${sp.throttle_ceiling_byte})`;
+  if (syncSlider && !spdDragging) $("spdSlider").value = sp.scale;
+  const presets = sp.presets || {};
+  for (const b of document.querySelectorAll("[data-preset]")) {
+    b.classList.toggle("active", Math.abs((presets[b.dataset.preset] ?? -1) - sp.scale) < 0.5);
+  }
+}
+async function setSpeed(body) {
+  try { showSpeed(await api("/api/autonomous/speed", "POST", body), true); }
+  catch (e) { msg(e.message, true); }
+}
+$("spdMinus").addEventListener("click", () => setSpeed({ delta: -1 }));
+$("spdPlus").addEventListener("click", () => setSpeed({ delta: 1 }));
+for (const b of document.querySelectorAll("[data-preset]")) b.addEventListener("click", () => setSpeed({ preset: b.dataset.preset }));
+$("spdSlider").addEventListener("input", (e) => {
+  spdDragging = true;
+  $("spdScale").textContent = e.target.value;
+  clearTimeout(spdTimer);  // light debounce while dragging: one request per ~80 ms
+  spdTimer = setTimeout(() => setSpeed({ scale: parseFloat(e.target.value) }), 80);
+});
+$("spdSlider").addEventListener("change", (e) => { spdDragging = false; setSpeed({ scale: parseFloat(e.target.value) }); });
+$("roiChk").addEventListener("change", async (e) => {
+  try { await api("/api/view/roi", "POST", { show: e.target.checked }); } catch (err) { msg(err.message, true); }
+});
 
 function setCarLine(ok, text) {
   $("carDot").className = "dot" + (ok === true ? " good" : ok === false ? " bad" : "");
   $("carStatus").innerHTML = text;
 }
 
+// ---- right sidebar: live telemetry (pushed at ~15 Hz over /ws/telemetry) ----
+const GAUGE_R = 48, GAUGE_C = 2 * Math.PI * GAUGE_R, GAUGE_SPAN = 0.75 * GAUGE_C;  // 270-degree arc
+$("speedArc").style.strokeDasharray = `0 ${GAUGE_C}`;
+document.querySelector(".gauge-bg").style.strokeDasharray = `${GAUGE_SPAN} ${GAUGE_C}`;
+const fmt = (v, d = 1, none = "--") => (v === null || v === undefined || Number.isNaN(Number(v))) ? none : Number(v).toFixed(d);
+function pill(id, text, cls) { const el = $(id); el.textContent = text; el.className = "pill" + (cls ? " " + cls : ""); }
+
+function renderLive(lv) {
+  if (!lv) return;
+  // badges
+  pill("bMode", lv.drive_mode, { "E-STOP": "bad", AUTONOMOUS: "good", MANUAL: "warn" }[lv.drive_mode] || "");
+  pill("bDrive", lv.driving ? "DRIVE" : "STOPPED", lv.driving ? "good" : "");
+  pill("bRec", lv.recording ? "● REC" : "REC IDLE", lv.recording ? "rec" : "");
+  // metrics
+  $("mTimer").innerHTML = `${fmt(lv.elapsed)} s <i>/ ${fmt(lv.duration)} s</i>`;
+  $("mLaps").innerHTML = `${lv.laps} <i>(${lv.best_lap != null ? fmt(lv.best_lap) + " s" : "--"})</i>`;
+  const lat = lv.pc_latency_ms;
+  $("mFps").innerHTML = `${fmt(lv.fps)} <i>/ ${fmt(lat)} ms</i>`;
+  $("mFps").className = "v " + (lat == null ? "" : lat <= 20 ? "good" : lat <= 40 ? "warn" : "bad");
+  $("mLane").innerHTML = `${lv.lane_lock ? "LOCK" : "SEARCH"} · ${lv.violations} off <i>${lv.theme}</i>`;
+  $("mLane").className = "v " + (lv.lane_lock ? "good" : lv.drive_mode === "IDLE" ? "" : "warn");
+  const c = Math.round((lv.confidence || 0) * 100);
+  pill("mConf", `CONF ${c}%`, c >= 55 ? "good" : c >= 25 ? "warn" : lv.drive_mode === "IDLE" ? "" : "bad");
+  const diag = [];
+  if (lv.backend) diag.push(`${lv.backend.toUpperCase()} decoder`);
+  if (lv.vision_ms != null) diag.push(`vision ${fmt(lv.vision_ms)} ms`);
+  if (lv.frame_age_ms != null) diag.push(`age ${fmt(lv.frame_age_ms, 0)} ms`);
+  if (lv.buffer_lag_ms != null) diag.push(`lag ${fmt(lv.buffer_lag_ms, 0)} ms`);
+  if (lv.skipped != null) diag.push(`skipped ${lv.skipped}`);
+  if (lv.post_backlog) diag.push(`post q ${lv.post_backlog}`);
+  $("mDiag").textContent = diag.join(" · ");
+  // steering wheel: 0% = -135 deg, 50% = 0, 100% = +135 deg
+  const w = Math.max(0, Math.min(100, Number(lv.wheel)));
+  $("wheelRot").style.transform = `rotate(${((w - 50) / 50) * 135}deg)`;
+  $("aWheel").textContent = `${w.toFixed(1)}%`;
+  $("aWheelHex").textContent = lv.steer_hex || "";
+  $("aWheelDir").textContent = w < 48 ? "LEFT" : w > 52 ? "RIGHT" : "STRAIGHT";
+  // speed gauge
+  const sp = Math.max(0, Math.min(100, Number(lv.speed)));
+  const arc = $("speedArc");
+  arc.style.strokeDasharray = `${(sp / 100) * GAUGE_SPAN} ${GAUGE_C}`;
+  arc.style.stroke = sp > 85 ? "var(--red)" : sp > 60 ? "var(--yellow)" : "var(--green)";
+  $("aSpeedNum").textContent = `${Math.round(sp)}%`;
+  $("aSpeed").textContent = `${sp.toFixed(1)}%`;
+  $("aSpeedHex").textContent = lv.throttle_hex || "";
+  if (!spdDragging && lv.speed_scale != null && document.activeElement !== $("spdSlider")) {
+    $("spdScale").textContent = Math.round(lv.speed_scale);
+    $("spdSlider").value = lv.speed_scale;
+  }
+}
+
+let telWs = null, telFails = 0, telPoll = null;
+function startTelemetry() {
+  if (!("WebSocket" in window) || telFails >= 3) {
+    if (!telPoll) telPoll = setInterval(async () => { try { renderLive(await api("/api/telemetry")); } catch (_) {} }, 100);
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const sock = new WebSocket(`${proto}://${location.host}/ws/telemetry?hz=15`);
+  telWs = sock;
+  let got = false;
+  sock.onmessage = (ev) => { got = true; telFails = 0; try { renderLive(JSON.parse(ev.data)); } catch (_) {} };
+  sock.onclose = () => { if (sock !== telWs) return; telWs = null; if (!got) telFails += 1; setTimeout(startTelemetry, 800); };
+}
+
 function render(st) {
+  if (st.autonomous_speed) showSpeed(st.autonomous_speed, true);
   state = st;
   const t = st.telemetry;
   const live = st.mode === "live";
-
-  // telemetry
-  $("wheel").textContent = Number(t.wheel).toFixed(1);
-  $("speed").textContent = Number(t.speed).toFixed(1);
-  $("wheelDot").style.left = `${t.wheel}%`;
-  $("wheelDir").textContent = t.wheel < 48 ? "LEFT" : t.wheel > 52 ? "RIGHT" : "STRAIGHT";
-  $("speedBar").style.width = `${t.speed}%`;
-  $("timer").textContent = `${Number(t.elapsed).toFixed(1)} s`;
-  $("laps").textContent = t.laps;
-  $("fps").textContent = Math.round(t.fps);
-  const c = Math.round(t.confidence * 100);
-  $("conf").textContent = `${c}%`;
-  $("conf").className = "v " + (c >= 55 ? "good" : c >= 25 ? "warn" : "bad");
+  if (!telWs || telWs.readyState !== 1) renderLive(st.live);
 
   // mode-dependent visibility
   for (const b of document.querySelectorAll("#modeSeg button")) b.classList.toggle("active", b.dataset.mode === st.mode);
@@ -162,6 +317,7 @@ function render(st) {
   else if (!st.running && st.last_summary) {
     const s = st.last_summary;
     msg(`Finished: ${s.frames} frames · ${s.processing_fps} FPS · valid ${s.valid_rate}% · laps ${s.laps} · violations ${s.violations}` +
+        (s.mean_pc_latency_ms ? ` · PC latency ${s.mean_pc_latency_ms} ms (p95 ${s.p95_pc_latency_ms})` : "") +
         (s.recording ? ` · saved ${s.recording}` : ""));
   }
 }
@@ -199,6 +355,7 @@ function calPayload() {
     steering_trim: parseFloat($("cal_steering_trim").value),
     throttle_min_move_byte: parseInt($("cal_throttle_min_move_byte").value, 10),
     throttle_max_byte: parseInt($("cal_throttle_max_byte").value, 10),
+    reverse_recovery_enabled: $("cal_reverse_recovery_enabled").checked,
   };
 }
 
@@ -218,11 +375,12 @@ async function changeMode(mode) {
 }
 
 // ---- race controls ----
-$("estop").addEventListener("click", async () => {
+async function triggerEstop() {
   activeKeys.clear(); syncPadHighlights();
   try { render(await api("/api/estop", "POST")); msg("E-STOP sent (10× stop burst)", true); }
   catch (e) { msg(e.message, true); }
-});
+}
+$("estop").addEventListener("click", triggerEstop);
 $("clearEstop").addEventListener("click", async () => { render(await api("/api/estop/clear", "POST")); msg("E-STOP cleared"); });
 $("start").addEventListener("click", async () => {
   try {
@@ -342,12 +500,27 @@ for (const btn of document.querySelectorAll("#dpad .pad-btn")) {
 
 const keyMap = { w: "w", arrowup: "w", s: "s", arrowdown: "s", a: "a", arrowleft: "a", d: "d", arrowright: "d" };
 
+function isTyping(e) {
+  const t = e.target;
+  const tag = (t && t.tagName) || "";
+  if (tag === "SELECT" || tag === "TEXTAREA" || (t && t.isContentEditable)) return true;
+  return tag === "INPUT" && !["range", "checkbox", "radio", "button"].includes(t.type);
+}
+
+// Global shortcuts: Space / Esc = E-STOP, +/- and ]/[ = drive speed (not while typing)
+window.addEventListener("keydown", (e) => {
+  if (isTyping(e) || e.repeat && (e.key === " " || e.key === "Escape")) return;
+  if (e.key === " " || e.key === "Escape") { e.preventDefault(); triggerEstop(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "+" || e.key === "=" || e.key === "]") { e.preventDefault(); setSpeed({ delta: 5 }); return; }
+  if (e.key === "-" || e.key === "_" || e.key === "[") { e.preventDefault(); setSpeed({ delta: -5 }); }
+});
+
 window.addEventListener("keydown", (e) => {
   if (!state || !state.manual_active) return;
-  const tag = (e.target && e.target.tagName) || "";
-  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (isTyping(e)) return;
   const lk = e.key.toLowerCase();
-  if (lk === " " || lk === "x") {
+  if (lk === "x") {
     e.preventDefault(); activeKeys.clear(); syncPadHighlights(); sendManualState(true); return;
   }
   if (lk === "c") {
@@ -372,4 +545,5 @@ loadOptions()
   .then(() => { if (state && state.mode === "live" && !state.mock) checkCar(); })
   .catch((e) => msg(e.message, true));
 setStream();
+startTelemetry();
 setInterval(poll, 250);
