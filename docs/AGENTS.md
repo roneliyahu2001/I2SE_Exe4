@@ -1,0 +1,312 @@
+# AGENTS.md — AI Agent Handoff, Project State & Detailed Roadmap
+
+> **Project:** Ex4 — *The Amazing Race: Real-Time Autonomous Control of Mini FPV RC Cars* (Ariel University, I2SE)
+> **Repository Root:** `c:\projects\OOP_projects\I2SE_Exe4`
+> **Last Updated:** 2026-12-14 (dev-ran: low-latency vision, physical-car live feed, sim realism)
+> **Purpose of This Document:** Complete technical handoff for the next AI agent or engineer joining this repository. Summarizes everything built so far, tools/protocols/architecture used, hard assignment constraints, known pitfalls already fixed, and a deeply detailed numbered To-Do roadmap for remaining work.
+
+---
+
+## 1. Mission & Hard Assignment Constraints (From Official Ex4 Brief)
+
+**Goal:** Design an end-to-end, real-time, **fully autonomous** (zero human-in-the-loop during races) driving framework for a mini roof-mounted Wi-Fi FPV RC car that completes **as many laps as possible in 1 minute without leaving the lane**.
+
+### Non-Negotiable Constraints
+1. **Pass Gate:** ≥ 1 full lap in < 60 seconds with **0 lane departures**, even if the physical track layout or surface changes on race day.
+2. **Preliminary Gate A (Real FPV Video):** Given an FPV video from the car, compute in real time the **middle line** (marked in **yellow**) and overlay required controls (`Wheel` & `Speed`).
+3. **Preliminary Gate B (FPV Simulation):** Demonstrate the exact same control solution in a realistic FPV car simulation matching the physical car's low-angle camera and steering/throttle dynamics.
+4. **Control Convention:**
+   - `wheel` ∈ `[0.0, 100.0]` (`50.0` = straight forward, `< 50.0` = left, `> 50.0` = right; e.g., `55%` = slightly right).
+   - `speed` ∈ `[0.0, 100.0]` (**strictly forward-only in autonomous mode** — no reverse needed or emitted by `RCCarAdapter.send()`).
+5. **Mandatory Race Recording Bundle:** Every race run must produce 3 strictly frame-synchronized files at the exact original video FPS:
+   - `original.mp4`
+   - `overlay.mp4`
+   - `telemetry.csv` with exact columns: `time,frame,wheel,speed`
+6. **KISS Requirement:** Must be usable by non-CS students via a simple **smartphone web-based application** (FastAPI + mobile-first UI + terminal ASCII QR code).
+7. **Hardware Compatibility:** Must preserve the physical car communication protocol from the official starter repository (`https://github.com/naomital/my-car-control`).
+
+---
+
+## 2. Tech Stack, Tools & Protocols Used
+
+| Layer | Technology / Library | Details |
+| :--- | :--- | :--- |
+| **Language & Runtime** | Python 3.12 (`>=3.10`), `.venv` | Managed via `requirements.txt` & `pyproject.toml` (`race-rc` CLI entry point). |
+| **Computer Vision** | `opencv-python>=4.9.0`, `numpy>=1.26.0` | **Early ROI band crop** (only the road band below the horizon is resized/warped), 240×240 BEV IPM, **neutral white balance** (bright-neutral gray-world, board-dominant scenes only), lighting-invariant luminance top-hat/black-hat (`stackBlur` background), RGB-chroma polarity auto-detection, barrier-bounded ego-corridor (LUT masks), 10-window likelihood search, 3-state Huber-Kalman filter. `vision.opencv_threads: 1`. |
+| **Control & Tuning** | Pure Python + `numpy` | Pure-Pursuit + PD damping + 1-Euro adaptive steering EMA + curvature/confidence speed adaptation + bounded 2-stage coordinate auto-tuner (`src/benchmark/tuner.py`). |
+| **3D FPV Simulator** | Custom vectorized NumPy + OpenCV raycaster | Bicycle kinematics (`wheelbase_m=0.085`, `max_steer_rad=0.58`, `max_speed_mps=0.95`, 1-frame actuation lag), Catmull-Rom spline tracks (`oval`, `s_curve`, `hairpin`), dual themes (`dark_mat`, `white_board`), **2× supersampled textures + per-row trilinear mip-LOD + near-field unsharp mask**, floor-to-horizon rendering (no fog smear), classroom backdrop panorama aligned to the true horizon, cached sensor noise. |
+| **Physical Car Protocol** | Raw UDP (`socket`) + RTSP (`cv2.VideoCapture`) | Official `naomital/my-car-control` protocol: IP `172.16.11.1`, UDP port `23458`, RTSP `rtsp://172.16.11.1/live/ch00_1`. 16-byte packet `ca 47 d5 00 00 00 00 00 66 [steer] [thr] 80 00 00 [xor] 99`, XOR checksum `pkt[9] ^ pkt[10] ^ pkt[11]`, 20 Hz heartbeat, 0.5 s watchdog, 10× E-STOP burst. |
+| **Web Application** | `fastapi>=0.115.0`, `uvicorn[standard]>=0.30.0`, `qrcode>=7.4.2` | Zero-build vanilla HTML/CSS/JS mobile-first UI (`web/static/`), MJPEG live streaming, live calibration, E-STOP, ZIP bundle download, and **physical-car-only Live Feed + Manual Drive** (TCP reachability probe, Vision Overlay / Raw toggle, D-Pad + WASD/Arrows). |
+| **Config & Env** | `PyYAML>=6.0.1` + stdlib `.env` parser | `config/default.yaml` + `.env.example` supporting `MODE=SIMULATION`, `MODE=REAL_CAR`, `MODE=MOCK_HARDWARE`, plus `CAR_IP`, `CONTROL_PORT`, `RTSP_URL`, `SIM_TRACK`. |
+| **Testing & Plotting** | `pytest>=8.0.0`, `httpx>=0.27.0`, `matplotlib>=3.8.0` | 6 test suites (`56` tests passing across vision/latency + pink-mat, control + turn memory/speed shaping, recorder/overlay/async pipeline, simulator E2E, hardware/protocol parity + RTSP drain, and web API/live-car manual drive + low-latency streams). |
+
+---
+
+## 3. Repository Architecture & File Map
+
+```text
+I2SE_Exe4/
+├── .env.example                          # Unified MODE & car network env template
+├── config/
+│   ├── default.yaml                      # Centralized config (mode, vision, control, recording, hardware, sim, web)
+│   └── tracks/{oval,s_curve,hairpin}.yaml
+├── car_control/
+│   └── beginner_car_control.py           # Official starter manual keyboard driver (verbatim from naomital/my-car-control)
+├── assets/
+│   ├── fpv_car_box.jpg                   # Hardware packaging reference photo (starter repo)
+│   └── fpv_car_toy.jpg                   # Physical Wi-Fi FPV car photo (starter repo)
+├── src/
+│   ├── interfaces.py                     # Core ABCs: FrameSource, CarActuator, LaneDetector, Controller
+│   ├── config.py                         # Typed YAML + .env/OS env loader & MODE validator
+│   ├── pipeline.py                       # Unified AutonomousPipeline (hot path read->detect->compute->send; HUD/encode on worker thread)
+│   ├── cli.py                            # CLI: run | manual | video | sim | live | web | tune | benchmark
+│   ├── video_source.py                   # VideoFileSource, RealtimePacer, NoOpActuator
+│   ├── vision/lane_detector.py           # PolarityAdaptiveLaneDetector (early ROI crop + neutral WB + BEV IPM + Kalman)
+│   ├── control/controller.py             # AutonomousController (Pure-Pursuit + PD + speed adaptation)
+│   ├── sim/
+│   │   ├── track.py                      # Catmull-Rom spline track + high-quality procedural textures
+│   │   ├── renderer.py                   # Vectorized 3D pinhole FPV renderer with smooth horizon fade
+│   │   └── simulator.py                  # Bicycle physics + lap/violation/CTE metrics (FrameSource + CarActuator)
+│   ├── hardware/
+│   │   ├── rc_car_adapter.py             # 16-byte UDP protocol, LatestFrameRTSPSource, RCCarAdapter, MockCarSimSource
+│   │   └── factory.py                    # Unified CarBackend factory for MODE=SIMULATION | REAL_CAR | MOCK_HARDWARE
+│   ├── recording/
+│   │   └── overlay_and_recorder.py       # Smooth-curve yellow centerline HUD + synchronized RaceRecorder (mp4v on Windows)
+│   └── benchmark/
+│       ├── tuner.py                      # Bounded 2-stage coordinate auto-tuner
+│       └── evaluator.py                  # Full 8-video + 3-track benchmark & chart generator
+├── web/
+│   ├── server.py                         # FastAPI server (auto race, PHYSICAL-car live feed/manual drive, calibration, E-STOP, ZIP)
+│   └── static/{index.html,app.js,style.css}
+├── tests/                                # test_vision, test_controller, test_recorder, test_simulator_e2e, test_hardware, test_web_api
+└── docs/
+    ├── AGENTS.md                         # THIS FILE — Agent handoff & detailed roadmap
+    ├── SRS.md                            # Software Requirements Specification
+    ├── SIMULATION_REVIEW.md              # Technical review of related FPV/RC simulators
+    ├── TESTING_STRATEGY.md               # Verification & testing strategy
+    ├── BENCHMARK.md                      # Auto-tuner & benchmark methodology
+    ├── RESULTS.md                        # Quantitative results & visual contact sheets
+    └── DEMO_GUIDE.md                     # Race-day runbook & class demo guide
+```
+
+---
+
+## 4. Quick Commands for the Next Agent
+
+```powershell
+# Activate / run with project venv on Windows:
+.venv\Scripts\python.exe -m pytest -v
+
+# Unified MODE execution (SIMULATION vs REAL_CAR vs MOCK_HARDWARE):
+$env:MODE="SIMULATION"; .venv\Scripts\python.exe -m src.cli run --duration 60
+$env:MODE="REAL_CAR";   .venv\Scripts\python.exe -m src.cli run --duration 60
+
+# Launch Smartphone Web App (includes Live Feed + Manual Control + Auto Race + Calibration + E-STOP):
+.venv\Scripts\python.exe -m src.cli web
+
+# Launch official starter manual keyboard script directly:
+.venv\Scripts\python.exe -m src.cli manual
+
+# Run video replay, simulation, tuning, or full benchmark:
+.venv\Scripts\python.exe -m src.cli video --input data/raw_videos/8.mp4
+.venv\Scripts\python.exe -m src.cli sim --all-tracks --duration 60
+.venv\Scripts\python.exe -m src.cli tune --max-candidates 12
+.venv\Scripts\python.exe -m src.cli benchmark
+```
+
+---
+
+## 5. Key Pitfalls Already Solved (Do Not Regress!)
+
+1. **Windows `libopenh264` VideoWriter Crash:** OpenCV's bundled FFmpeg on Windows fails when probing `avc1`/`H264` with `Unspecified error (-1313558101)`. Fixed in `src/recording/overlay_and_recorder.py` by preferring `mp4v` first on `win32` and caching the working codec.
+2. **Windows Path Separators in Web API:** `Path.relative_to()` returns backslashes on Windows while YAML/UI use POSIX forward slashes. Fixed in `web/server.py` using `.as_posix()`.
+3. **Autonomous Forward-Only vs Manual Reverse:** `RCCarAdapter.send()` and `build_packet()` strictly clamp throttle `>= 0x80` (Ex4 autonomous hard constraint, verified by `test_strict_forward_only_throttle_clamping`). Manual reverse (`0x76`..`0x40`) is isolated exclusively in `RCCarAdapter.send_manual()` for interactive Web App / bench testing.
+4. **Starter Protocol Byte Parity:** `test_starter_repo_protocol_byte_parity` imports `car_control/beginner_car_control.py` and asserts byte-for-byte equality on IP, port, RTSP URL, offsets, and `build_packet()` output. Never break this test.
+5. **OpenCV thread-pool overhead (dev-ran):** With OpenCV's default pool (one thread per core, 16 here) the tiny 240×240 BEV ops spend more time in fork/join than in compute. `vision.opencv_threads: 1` (applied in the detector constructor via `cv2.setNumThreads`) cut mean vision latency by ~35%. It is process-global, so don't raise it to speed other code without re-benchmarking vision.
+6. **White balance must never use dark asphalt (dev-ran):** Gray-world on dark pixels "corrects" the blue-tinted charcoal asphalt and pushes white dashes into high chroma (they then fail the `chroma <= 42` dash test). `_neutralize_color_cast()` only uses BRIGHT near-neutral pixels (relative chroma) and only corrects when they cover ≥ 25% of the near field, i.e. white-board scenes. Guarded by `test_dark_mat_rejects_yellow_tire_barrier_and_curbs` and `test_neutral_white_balance_removes_color_cast`.
+7. **No silent simulator fallback in the web app (dev-ran):** In `Live RC Car` mode both the live feed and the autonomous race call `check_car_reachable()` (TCP probe of the RTSP port, ~1 s) and use `build_live_stack(..., allow_fallback=False)`. The web session starts with `mock=False` regardless of `hardware.mock_mode`; mock hardware is only an explicit opt-in (`MODE=MOCK_HARDWARE` or *Bench options → Mock hardware*). Manual driving is refused in `sim`/`video` modes (`400`).
+8. **Stale UI on phones (dev-ran):** Browsers heuristically cached `/static/app.js`, so a phone kept running old JS after an update. A middleware sets `Cache-Control: no-cache` on `/` and `/static/*` (ETag revalidation keeps it cheap).
+9. **Pipeline recording must stay frame-complete:** the async render worker uses a bounded queue with **backpressure** (never drops), so `original.mp4`/`overlay.mp4`/`telemetry.csv` keep 1 row/frame. Only the actuation is decoupled: `actuator.send()` always fires before any HUD/encoding for that frame (`test_pipeline_async_render_keeps_every_frame_and_actuates_first`).
+10. **Colored mats are road, not barriers (dev-ran, real course):** the real course is a **saturated pink foam mat with black borders + black dashes**. The neutral-chroma tests (`chroma <= 50` board / `chroma >= 44` barrier) read the whole mat as a colored barrier wall. `_update_surface_model()` learns the road color on the **raw** BEV (before white balance, which would wash the mat out) over the wide near/mid-field zone `_SURF_ROWS=(150,236)`, `_SURF_COLS=(60,180)` (sub-sampled ×2), **excluding dark pixels** (`L < 0.6·p75(L)`: dashes, borders, out-of-FOV black). The bright pixels are only learned as the road when they are the majority of the zone **and** of the bumper footprint — otherwise the grass/sand/curbs of a dark-mat hairpin were learned as a "colored surface" (hairpin dark_mat seed 7 went off-track before this guard). Lab chroma ≥ `colored_surface_min_chroma` (20) enters, `< 20 − colored_surface_hysteresis` (14) leaves. Measured (EMA): neutral surfaces peak at 17.4 (1080p asphalt clip), real pink on-mat ≥ 29.7 — so **15/−4 would false-trigger on asphalt; keep 20/−6**. While colored: light-road segmentation with a same-chromaticity board mask, 3×3 closing, full-length stroke search, borders extended ≤ 60 px upward, white balance skipped. HUD `COLOR-MAT`.
+11. **The dash under the bumper must never become a wall (dev-ran, real run 17:44):** the thick near dash touches the BEV bottom edge (hole-filling never closes it) and is up to ~75 px long, often merged with the next dash into a > 90 px stroke. Classified as a border it split the lane and the car tracked the half-lane right of the dashes, steering right into a left-hand bend at speed 60–73 (the run left the mat in ~1.5 s). Fixes: colored-mat border rule is `max(bw,bh) > 90 or area > 1600 or (diag > 62 and bbox fill < 0.25)` (real borders fill 0.06–0.09, dashes ≥ 0.4); `_demote_flanked_centerline()` returns a long stroke flanked by borders on **both** sides (median gap ≥ 14 px on ≥ 10 shared rows) to the dash candidates; dash candidates are OR-ed into the board so the lane stays one corridor. Guarded by `test_dusky_cool_pink_mat_with_dash_under_bumper` (4 cases).
+12. **Polarity on a bright colored mat:** with the colored model off/unsettled, `_determine_polarity()` measured only neutral pixels (= the black dashes, V≈40) and called the mat `dark_road`. When neutral pixels are < 35 % of the FOV patch, the whole patch's V median is used instead (`test_pink_polarity_never_dark_road_without_colored_model`).
+13. **Turn memory must still honour the hard stop:** `AutonomousController` latches a turn after `turn_confirm_frames` confident same-direction frames and holds the latched wheel + `turn_hold_speed` through bad frames (conf < `turn_memory_conf`, `bev_hold`, `none`), but `lost_lane_stop_frames` is checked first and clears the latch. The detector keeps curvature intact for the first 3 lost frames (was `*0.90` from frame 1).
+14. **Live feed lag lives in three places:** FFmpeg's demux/decode buffers (fixed by UDP low-latency options + `_grab_newest()` drain: a `grab()` faster than `rtsp_drain_fast_grab_ms` (4 ms; buffered 720p grab p50 1.4 / p95 3.4 ms measured) was already queued → skip it, `retrieve()` only the newest), the server (condition wake-ups, one shared JPEG encode per frame, raw frame published before vision/HUD) and the **browser** (MJPEG has no backpressure, so slow phones queue seconds). The UI uses `/ws/stream` with exactly one frame in flight; `/stream.mjpg` stays as fallback.
+
+---
+
+## 6. Master To-Do List — Completed Work (Detailed)
+
+1. **[DONE] Repository Initialization, Problem Definition & Scope (`README.md`)**
+   - Created modular repo structure, `requirements.txt`, `pyproject.toml`, `.gitignore`, and comprehensive `README.md` aligned with Ex4.
+2. **[DONE] Software Requirements Specification (`docs/SRS.md`)**
+   - Documented functional/non-functional requirements, hard constraints, safety layers, interfaces, and acceptance criteria.
+3. **[DONE] Technical Review of Related Simulators (`docs/SIMULATION_REVIEW.md`)**
+   - Evaluated existing RC/FPV simulators (DonkeyCar, Gazebo, Webots, CARLA, custom 2.5D/3D) and justified the custom lightweight vectorized FPV raycaster.
+4. **[DONE] Custom 3D FPV Racing Simulator (`src/sim/`)**
+   - Built Catmull-Rom spline track generator (`oval`, `s_curve`, `hairpin`), dual themes (`dark_mat`, `white_board`), bicycle dynamics with actuation lag, lap/violation/CTE tracking, and upgraded visual realism (mowed turf, runoff apron, anti-aliased asphalt & curbs, curved dashes, smooth horizon fog blend).
+5. **[DONE] Unified Real-Time Vision & Autonomous Control Pipeline (`src/vision/`, `src/control/`, `src/pipeline.py`)**
+   - Implemented `PolarityAdaptiveLaneDetector` (BEV IPM, auto dark/light polarity, barrier-bounded ego-corridor, 10-window search, 3-state Huber-Kalman filter) and `AutonomousController` (Pure-Pursuit + PD + adaptive steering EMA + curvature speed control).
+   - Achieved 80–180+ FPS core throughput, 99.7–100% valid detection on real FPV videos, and 0 lane violations across all 3 simulator tracks.
+6. **[DONE] Synchronized Overlay & Race Bundle Recorder (`src/recording/overlay_and_recorder.py`)**
+   - Upgraded HUD overlay with smooth polynomial curves, glowing perspective-tapered yellow centerline, clean translucent lane corridor, target reticle, and compact telemetry HUD.
+   - Outputs frame-exact `original.mp4`, `overlay.mp4`, and `telemetry.csv` (`time,frame,wheel,speed`) with Windows `mp4v` codec fix.
+7. **[DONE] Training/Tuning Mechanism & Benchmark Suite (`src/benchmark/`, `docs/BENCHMARK.md`, `docs/RESULTS.md`)**
+   - Implemented 2-stage bounded coordinate auto-tuner (`tuner.py`) and automated multi-video + multi-track benchmark evaluator (`evaluator.py`) generating visual contact sheets and charts.
+8. **[DONE] Official Starter Repo Merge & Unified `MODE` Abstraction (`car_control/`, `src/hardware/factory.py`, `.env.example`)**
+   - Merged `naomital/my-car-control` (`beginner_car_control.py`, hardware photos, sample video) without altering its UDP/RTSP protocol.
+   - Built `create_car_backend()` switching cleanly between `MODE=SIMULATION`, `MODE=REAL_CAR`, and `MODE=MOCK_HARDWARE`.
+   - Added byte-for-byte protocol parity tests in `tests/test_hardware.py`.
+9. **[DONE] KISS Smartphone Web App with Live Feed & Manual Control (`web/`)**
+   - Built FastAPI + MJPEG web app with LAN URL + ASCII QR code, mode switching, live race-day calibration, pulse tests, giant red E-STOP, ZIP bundle download, and **Live Camera Feed + Manual Drive** (D-Pad, speed slider, keyboard WASD/Arrows).
+10. **[DONE] Testing Strategy & Automated Verification (`docs/TESTING_STRATEGY.md`, `tests/`)**
+    - Created 6 pytest suites covering vision, controller, recorder, simulator E2E, hardware protocol/watchdog/E-STOP/parity, and Web API/manual drive.
+11. **[DONE — dev-ran] Track-Ready Ultra-Low-Latency Vision (`src/vision/lane_detector.py`, `src/pipeline.py`, `src/hardware/rc_car_adapter.py`)**
+    - Early ROI band crop: `_band_mapping()` slices (zero-copy view) only the rows/cols the IPM trapezoid needs, resizes just that band, and warps with `M @ T` (exact pixel-center mapping; `test_early_roi_band_warp_matches_full_frame_warp` checks equality with the full-frame path at 640×360, 848×478 and 1920×1080). Optional `vision.roi_side_margin_frac`.
+    - Neutral luminance: bright-neutral white balance (`vision.neutral_white_balance`), `cv2.stackBlur(25)` local background (≈ Gaussian 35×35, 8× faster) for the white top-hat / black-hat, `cv2.threshold`/`bitwise` masks instead of NumPy boolean chains, `cv2.split`/`max`/`min` chroma, LUT-based blob masks (no per-blob full-frame `labels == lbl` scans), vectorized BEV→FPV projection.
+    - Pipeline: hot path is `read → detect → compute → actuator.send`; HUD overlay, MP4 encoding and web preview run on a `pipeline-render` worker thread (`async_render=True`). HUD blends only touch bounding boxes (no full-frame copies).
+    - RTSP: `LatestFrameRTSPSource` still delivers only the freshest frame and now sets FFmpeg low-latency flags (`fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0`) via `OPENCV_FFMPEG_CAPTURE_OPTIONS` unless the user set it.
+12. **[DONE — dev-ran] Web App: Physical-Car-Only Live Feed & Manual Drive + UI Polish (`web/`)**
+    - Removed simulator manual driving (`_manual_sim`); `/api/manual/start` requires `Live RC Car` mode; `/api/manual/control` requires an active live session.
+    - `GET /api/car/check` + automatic probe when switching to Live RC Car: *"Car not reachable at 172.16.11.1 — check Wi-Fi connection"*. Status exposes `car` (ip, rtsp_url, control_port, live_is_mock).
+    - New layout: mode tabs → stream (Vision Overlay / Raw Camera) → Physical Car panel (connection line, Start/Stop Live Feed, D-pad, speed slider, kbd hints, Bench options) → E-STOP + Start Autonomous Race → telemetry → source/calibration/recordings. Start Autonomous Race hands the car over from manual automatically.
+13. **[DONE — dev-ran] Simulator Visual Realism (`src/sim/track.py`, `src/sim/renderer.py`) & HUD polish**
+    - `dark_mat`: mowed turf, sand runoff, yellow/black barrier ribbon, red/white curbs, correlated asphalt grain, anti-aliased 3-row checkered line. `white_board`: laminate wood-plank floor, foam board with contact shadow & paper texture, crisp black tape borders/dashes.
+    - Renderer: 2× supersampled texture (`texture_supersample` in track YAML, default 2.0), per-row trilinear mip LOD (kills far-field shimmer), bicubic + magnification-weighted unsharp mask for the near field, floor rendered to 9 m with a short soft horizon blend, classroom panorama (lights, whiteboard, door, boxes, chairs) whose floor line sits on the true horizon, cached noise frames (~20% faster render).
+    - Controller: `control.speed_min_cruise` 24 → **20** (earlier hairpin turn-in; 13/13 seed/theme runs at 0 violations).
+    - HUD: scale now grows with resolution (crisp on 1080p), lane-corridor tint is built only over the y-span both boundaries share (no ragged wedges on hairpins).
+
+14. **[DONE — dev-ran] Real pink-mat course support (`src/vision/lane_detector.py`, sim theme `pink_mat`)**
+    - First real-car session (`runs/20261214_170248_web_live_car`, 373 frames): before, the pink mat was read as `DARK-MAT` and the yellow line followed a black border; after, every on-mat frame is `COLOR-MAT` with the centerline on the dashes and the corridor bounded by the two borders (99.2% valid frames, the rest are lens-covered/off-mat frames).
+    - New simulator theme `pink_mat` (`--theme pink_mat`, web Theme selector): the white-board layout with a pink foam surface for closed-loop testing of the real course.
+
+15. **[DONE — dev-ran] Real-track fixes after the first live runs (Section 8 items 1–5)**
+    - Vision: wide dark-excluding surface sampler + majority guard, dark-on-bright polarity guard, dash-under-bumper / merged-centerline handling (pitfalls 10–12). Both real runs now track the dashes: run 17:44 frames 0–22 were steering toward the right half-lane at bev_dash; now on the dashes at 99 %. Run 17:02: bev_dash frames 195 → 238.
+    - Control (`src/control/controller.py`): `heading_slowdown_gain` (brake on the far-field bearing before turn-in), asymmetric speed filter (`speed_brake_alpha` 0.85 per frame, `speed_accel_per_step` 2.2 %/frame), turn memory (`turn_memory_*`, `turn_confirm_frames`, `turn_threshold_wheel`, `turn_release_*`, `turn_hold_frames`, `turn_hold_speed`). `speed_max_straight` 84 → 72, `hardware.throttle_max_byte` 255 → **154 (0x9A)** (dataclass default 168 → 154).
+    - Overlay: edge-pinned boundary points (`x ≤ 4` / `x ≥ W−5`) dropped; low-confidence / hold / turn-memory frames draw a dashed translucent amber centerline + `HOLD` / `TURN MEM` badge (no corridor fill, no boundaries, no target reticle); status line shows `TURN MEM` / `CORNER`.
+    - Live feed: `hardware.rtsp_transport` (udp → automatic tcp retry), `rtsp_drain_fast_grab_ms`, `rtsp_max_drain`; `LatestFrameRTSPSource.stats()` (transport, capture_fps, frame_age_ms, drained_packets) shown in `/api/status → car.camera`; `web.jpeg_quality` 80 → 65, new `web.stream_width` 640; `/ws/stream?view=overlay|original` (ACK-per-frame) used by `app.js`, MJPEG fallback after 3 failed WS connects.
+
+### dev-ran Benchmarks (2026-12-14, Windows, 16-core CPU)
+
+Vision + control latency on real FPV video (same machine, back-to-back, best of 2 × 900 frames; `HEAD` detector vs dev-ran detector):
+
+| Clip | Resolution | mean_vision_ms (before → after) | p95_vision_ms (before → after) | core_fps (before → after) | valid detection |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `data/raw_videos/8.mp4` (white board) | 848×478 | 10.19 → **6.92** | 16.01 → **7.90** | 96 → **138** | 100.0% → 100.0% |
+| `data/raw_videos/20260629103348.mp4` | 1920×1080 | 15.49 → **5.74** | 24.69 → **7.32** | 63 → **170** | 100.0% → 100.0% |
+
+(Under heavy parallel load, e.g. 4 simultaneous recorded sims, the same code measures 10–14 ms mean; benchmark on a quiet machine.)
+
+Recorded 60 s simulator races (`python -m src.cli sim --track <t> --duration 60 --output-dir ...`, seed 1234, new renderer), every bundle = `original.mp4` + `overlay.mp4` + `telemetry.csv` with 1800 rows, codec `mp4v`, zero VideoWriter errors:
+
+| Track (theme) | Laps | Violations | Lane stay | CTE RMSE | max\|CTE\| |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| oval (dark_mat) | 3 | 0 | 100% | 1.44 cm | 3.50 cm |
+| s_curve (white_board) | 2 | 0 | 100% | 1.57 cm | 3.80 cm |
+| hairpin (dark_mat) | 2 | 0 | 100% | 2.43 cm | 10.96 cm |
+| oval (white_board) | 2 | 0 | 100% | 2.24 cm | 5.69 cm |
+
+**After the Section 8 fixes (2026-12-14 evening)** — quiet machine, 900 frames, vision + control, original `HEAD` detector vs now: `8.mp4` mean **10.96 → 6.94 ms**, p95 13.88 → 8.59 ms, core 91 → 144 FPS, valid 100 → 100 %; 1080p clip mean **14.03 → 7.04 ms**, p95 21.97 → 9.45 ms, core 71 → 142 FPS, valid 100 → 100 %. Colored-surface model costs ≈ 0.2–0.45 ms/frame. Real pink runs: 17:44 mean 6.14 ms (100 % frames with a lane estimate), 17:02 mean 6.75 ms (99.2 %).
+
+Full 3 × 3 matrix after the controller changes (60 s, seed 1234, recorded, 1800 telemetry rows each, `mp4v`, 0 VideoWriter errors) — every run **0 violations / 100 % lane stay**:
+
+| Track | dark_mat | white_board | pink_mat |
+| :--- | :--- | :--- | :--- |
+| oval | 2 laps, max\|CTE\| 2.97 cm | 2 laps, 4.84 cm | 2 laps, 3.33 cm |
+| s_curve | 1 lap, 3.63 cm | 1 lap, 3.79 cm | 1 lap, 3.69 cm |
+| hairpin | 1 lap, 7.36 cm | 1 lap, 7.02 cm | 1 lap, 9.88 cm |
+
+Lap counts dropped vs. the earlier table (top speed 84 → 72 and the gradual-acceleration filter) — deliberate: the real car left the mat at speed 60–73. Raise `speed_max_straight` / `speed_accel_per_step` only after clean real laps.
+
+Earlier (before the controller changes) — pink-mat theme (real course look), 60 s, seed 1234, recorded (1800 telemetry rows each, `mp4v`, no VideoWriter errors): oval **3 laps**, s_curve **2 laps**, hairpin **2 laps**, all **0 violations / 100% lane stay**, max|CTE| 7.5 / 6.8 / 7.5 cm. Real videos unchanged by the colored-mat mode (0 colored frames on `8.mp4` and the 1080p clip, still 100% valid).
+
+Robustness sweep (`speed_min_cruise=20`): 3 tracks × seeds {42, 1234, 7} + cross-theme runs (hairpin/oval on white_board, s_curve on dark_mat, hairpin white_board seed 7) → **13/13 runs: ≥ 1 lap, 0 violations, 100% valid detection, max|CTE| ≤ 11 cm** (half-width 14 cm). With `speed_min_cruise=24` hairpin seed 7 grazed the edge (14.03 cm).
+
+---
+
+## 7. Master To-Do List — Future Roadmap (Ordered Execution Plan)
+
+### Phase A — Physical Car Bring-Up & Bench Calibration (Highest Priority)
+1. **Verify PC ↔ Car Wi-Fi & RTSP Connectivity:**
+   - Connect laptop to the physical car's Wi-Fi AP (`FPV-XXXX`), disconnect competing phones, verify `ping 172.16.11.1`, and confirm live stream in VLC (`rtsp://172.16.11.1/live/ch00_1`).
+   - If the assigned car uses a different IP/port/RTSP path, copy `.env.example` → `.env` and update `CAR_IP`, `CONTROL_PORT`, `RTSP_URL`.
+2. **Bench-Test Manual Control via Web App & Starter Script:**
+   - Elevate the car's wheels off the ground.
+   - Run `.venv\Scripts\python.exe -m src.cli web`, select **Live RC Car** (the connection line must turn green — if it says *Car not reachable*, fix Wi-Fi first), click **Start Live Feed**, and verify:
+     - Live RTSP video appears smoothly in the browser (`Vision Overlay` and `Raw Camera` views) and the yellow centerline locks onto the real track.
+     - `A`/`D` steer left/right in the correct direction (if inverted, toggle **Invert steering** in Calibration and click **Save Config**).
+     - `W`/`S` spin the drive wheels forward/backward and **E-STOP** immediately halts motion.
+3. **Calibrate Physical Car Trim & Throttle Floor/Ceiling:**
+   - `hardware.throttle_max_byte` is now **154 (0x9A)**. A Web UI *Save Config* writes whatever the Calibration panel shows to `config/default.yaml` (that is how 255 got there before) — re-check it after saving, and raise it in small steps only after clean laps.
+   - Place the car on a straight floor segment and tune `steering_trim` until `wheel=50%` drives dead straight.
+   - Find the exact `throttle_min_move_byte` (lowest byte above `0x80` that reliably overcomes static friction on the actual classroom floor/mat) and a safe `throttle_max_byte` (fast enough for ≥ 2 laps/min without spinning out on hairpins).
+   - Click **Save Config** in the Web App to persist calibrated values to `config/default.yaml`.
+
+### Phase B — Real-Track Vision & Sim-to-Real Verification
+4. **Capture Real-Car FPV Baseline Footage on the Official Class Track:**
+   - Drive 1–2 slow manual laps on the actual classroom track while recording (or via `video` mode on captured clips), then run `python -m src.cli video --input <clip.mp4>` to inspect the yellow centerline overlay.
+5. **Audit & Tune Vision for Real-World Edge Cases:**
+   - Verify glare/specular reflections on white marker boards or glossy floors do not break `PolarityAdaptiveLaneDetector`.
+   - Measure actual RTSP camera latency (glass-to-glass delay) and verify whether `actuation_lag_frames` in `config/default.yaml` (`simulator`) and `lookahead_y_frac` / `kp_heading` (`vision` / `control`) need adjustment for real-world latency.
+   - Check camera mounting angle (horizon fraction vs `roi_top_frac: 0.50`) — adjust `roi_top_frac` if the roof camera sits tilted differently on the assigned car.
+6. **Close the Sim-to-Real Gap:**
+   - Measure the real car's actual top speed (m/s) and minimum turning radius (m) on the classroom surface and update `simulator.max_speed_mps`, `simulator.max_steer_rad`, and `simulator.actuation_lag_frames` in `config/default.yaml` so simulator tuning transfers directly to hardware.
+   - Add a track YAML matching the exact physical race track geometry (`config/tracks/class_track.yaml`) if the TA reveals the track layout beforehand.
+
+### Phase C — Autonomous Track Trials & Speed Optimization
+7. **Conservative First Autonomous Lap (Pass Gate First!):**
+   - Run `MODE=REAL_CAR` with a conservative `throttle_max_byte` (e.g., `150–156`) and verify **≥ 1 full autonomous lap in < 60 seconds with 0 lane departures**, recording the full bundle (`original.mp4`, `overlay.mp4`, `telemetry.csv`).
+8. **Iterative Lap-Time Optimization (Maximize Laps in 1 Minute):**
+   - Gradually raise `throttle_max_byte` and `control.speed_max_straight` while tuning `curvature_slowdown_gain` and `steering_slowdown_gain` so the car accelerates hard on straights and brakes cleanly before hairpins.
+   - Re-run `python -m src.cli tune --apply` in simulation with updated physical car parameters, then validate on the real car.
+9. **Optional Enhancements (Only After Pass Gate Is Rock-Solid):**
+   - Add an automatic **lap counter / finish-line detector** in live real-car mode (detecting the checkered start/finish strip on dark mats) to display live lap count during real races.
+   - Add **one-click recording toggle for Manual Mode** in `web/server.py` so manual exploratory runs on the real track can also save `original.mp4` + `telemetry.csv` (useful both for debugging and for optional behavioral cloning / imitation learning datasets).
+   - *(Optional Research Track)* If exploring ML/RL later, restrict it to **offline Imitation Learning (Behavioral Cloning)** from clean autonomous/manual bundles or **RL/CEM hyperparameter optimization** of controller gains in simulation — do **not** replace the deterministic vision+Pure-Pursuit safety backbone with end-to-end pixels-to-PWM RL before race day.
+
+### Phase D — Live Class Demo & Final Submission Polish
+10. **Execute Official Recorded Race Set (Assignment To-Do #9):**
+    - Perform and archive a clean set of recorded autonomous runs across: (a) real FPV videos, (b) all simulator tracks, and (c) the physical RC car on the class track — verifying every bundle has valid `original.mp4`, `overlay.mp4`, and frame-exact `telemetry.csv`.
+11. **Live Class Demo Rehearsal (`docs/DEMO_GUIDE.md` — Assignment To-Do #10):**
+    - Rehearse the 5-minute setup: laptop Wi-Fi → car, smartphone QR scan, live E-STOP test, 60-second autonomous race with zero human intervention, and instant `.zip` bundle download.
+12. **Final Results Summary & Repo Cleanup (Assignment To-Do #11):**
+    - Re-run `python -m src.cli benchmark` and `pytest -v` after final tuning, update `docs/RESULTS.md` and `README.md` with real-car race lap times and screenshots/videos, remove any temporary scratch artifacts, and verify a clean `git status` before final submission.
+
+---
+
+## 8. Live Real-Track Diagnostics & Active Bug List (2026-12-14)
+
+Live testing with the physical Wi-Fi RC car on the real **pink foam mat** (black solid outer lane borders + black dashed centerline, indoor hallway fluorescent lighting) exposed 5 problems. **Status after the evening fixes on `dev-ran`: all 5 addressed in code and verified offline (recorded real runs, synthetic tests, 9-run sim matrix); not yet re-driven on the physical car.**
+
+1. **Pink mat misread / wrong line — RESOLVED (pitfalls 10–12).** The `Conf 47 % | DARK-MAT (bev_corridor)` screenshot was the pre-fix detector (the web server on port 8000 had not been restarted). With the colored model live (run 17:44) the actual failure was different: the near dash under the bumper became a wall and the car tracked the right half-lane. Both are fixed; the dashes are tracked at 99 % on the recorded frames.
+2. **Car too fast — RESOLVED.** `throttle_max_byte` 255 → 154, `speed_max_straight` 84 → 72, far-field heading braking, asymmetric brake/accelerate filter. (Run 17:44 launched at speed 72.8 with byte 255.)
+3. **No turn memory — RESOLVED.** Controller turn latch + detector keeps curvature for 3 lost frames. Tests: `test_turn_memory_completes_turn_through_bad_frames`, `test_turn_memory_still_honours_lost_lane_safety_stop`, `test_noise_without_confirmed_turn_does_not_latch`.
+4. **Overlay artifacts — RESOLVED.** Edge-pinned boundaries dropped, confidence-aware styling + badges (`test_overlay_skips_edge_pinned_boundaries_and_flags_turn_memory`).
+5. **Multi-second feed delay — RESOLVED in code, measure on the car.** UDP low-latency FFmpeg options + stale-packet drain + `/ws/stream` backpressure. Check `/api/status → car.camera.frame_age_ms` and `drained_packets` while the live feed runs; if the image smears/tears on the car's Wi-Fi (UDP packet loss), set `hardware.rtsp_transport: "tcp"`.
+
+**Next on the real car:** restart the web server (stale code was the first screenshot's cause), Start Live Feed → HUD must read `COLOR-MAT (bev_dash)` with the yellow line on the dashes → 2–3 slow autonomous laps at `throttle_max_byte` 154 → only then raise speed.
+
+---
+
+## 9. Latest Live-Run Action Items (`runs/20261214_183628_web_live_car`)
+
+From the latest physical-car run (`runs/20261214_183628_web_live_car/original.mp4`, `overlay.mp4`, `telemetry.csv`, plus the user-supplied `.zip` archive), the next agent on `dev-ran` must execute the following items:
+
+1. **Forensic Inspection of the Latest Real-Car Recording (`runs/20261214_183628_web_live_car/` & user `.zip`):**
+   - Extract key frames from `original.mp4` and `overlay.mp4` (and analyze `telemetry.csv`) to pinpoint exact failure frames where the detector locked onto a solid black border instead of the dashed centerline.
+2. **Fix Solid Black Border vs. Dashed Centerline Confusion (`src/vision/lane_detector.py`):**
+   - Strictly separate **continuous solid outer black borders** from **discrete dashed centerline segments** in BEV (`_segment_light_road_bev` / colored-mat path), including borders clipped by ROI edges or viewed at sharp turn angles.
+   - Validate centerline dashes by discrete geometry, vertical inter-dash gap structure, and bilateral mat flanks so the yellow centerline reliably locks onto the **real dashed centerline** and never latches onto an outer border.
+3. **Add ROI Crop Frame Visualization in the Web GUI (`src/recording/overlay_and_recorder.py`, `web/`):**
+   - Draw a clean, toggleable visual **ROI / IPM crop frame** in `Vision Overlay` showing the exact cropped ROI band and IPM trapezoid being analyzed.
+4. **Add Live Autonomous Speed Control in the Web GUI (`web/server.py`, `web/static/`, `src/control/controller.py`):**
+   - Add an easy **Autonomous Speed** control (`−` / `+` buttons + slider) directly in the main Web App controls so the user can raise/lower autonomous driving speed live (and optionally save to `config/default.yaml`).
+5. **Fix `rtsp-reader` Thread Crash (`cv2.error: Unknown C++ exception from OpenCV code` at `src/hardware/rc_car_adapter.py:552`):**
+   - `LatestFrameRTSPSource._grab_newest()` calls `cap.grab()` without catching `cv2.error`, and `close()` can race with `cap.release()` while `_reader_loop()` is concurrently inside `cap.grab()`/`retrieve()` (`cv2.VideoCapture` is not thread-safe across threads).
+   - Guard `cap.grab()`/`cap.retrieve()` against `cv2.error`, and ensure `cap.release()` is owned exclusively by `_reader_loop()`'s `finally:` block (or only called after `_thread.join()` completes).
+6. **Fix `Ctrl+C` Clean Shutdown on Windows in `python -m src.cli web` (`web/server.py`):**
+   - Pressing `Ctrl+C` hangs because open `/stream.mjpg` / `/ws/stream` connections keep Uvicorn waiting indefinitely and waiting `Condition`s are not woken on shutdown.
+   - Add a `shutdown_event` triggered on `SIGINT`/`SIGTERM` and `lifespan` teardown to immediately terminate all active MJPEG/WebSocket streams, stop the car safely (`stop()` / stop burst), and pass `timeout_graceful_shutdown=2` to `uvicorn.run()` so `Ctrl+C` exits cleanly within ~1–2 seconds on Windows.
+7. **High-Speed Stability & Lap-Count Maximization ("Slow In, Fast Out") (`src/control/controller.py`, `src/vision/lane_detector.py`):**
+   - At low speed the car already tracks cleanly, but it is too slow to maximize laps in 60 seconds; at higher speed it loses stability/overshoots corners.
+   - Implement **speed-adaptive lookahead & latency lead** (look further ahead in BEV as speed increases for earlier corner turn-in), **early far-field corner braking** (brake before reaching the corner using far-field heading/curvature, then accelerate hard on verified straightaways), and **speed-scheduled steering damping** (calm on high-speed straights, crisp turn-in on corners) so the car completes **maximum laps per minute with 0 lane departures**.

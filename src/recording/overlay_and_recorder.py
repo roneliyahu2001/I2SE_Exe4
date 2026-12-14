@@ -9,6 +9,7 @@ Every run produces a synchronized bundle:
 from __future__ import annotations
 
 import csv
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,105 @@ import numpy as np
 
 from src.config import RecordingConfig, resolve_repo_path
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
+
+# Cache the first working codec per preference tuple so FFmpeg never spams errors on retries
+_WORKING_CODEC_CACHE: dict[tuple[str, ...], str] = {}
+
+
+def _smooth_curve(points: list[tuple[int, int]], samples: int = 40) -> np.ndarray:
+    """Fit a smooth quadratic/linear curve x(y) through lane points to eliminate jagged polylines."""
+    if len(points) < 3:
+        return np.array(points, dtype=np.int32).reshape((-1, 1, 2))
+    arr = np.asarray(points, dtype=np.float64)
+    # Sort bottom-to-top by y (descending) and deduplicate y values
+    order = np.argsort(-arr[:, 1])
+    arr = arr[order]
+    ys = arr[:, 1]
+    xs = arr[:, 0]
+    y_min, y_max = float(np.min(ys)), float(np.max(ys))
+    if y_max - y_min < 6.0:
+        return np.round(arr).astype(np.int32).reshape((-1, 1, 2))
+
+    deg = 2 if len(arr) >= 4 else 1
+    try:
+        coeffs = np.polyfit(ys, xs, deg)
+        y_grid = np.linspace(y_max, y_min, samples)
+        x_grid = np.polyval(coeffs, y_grid)
+        # Keep fitted curve within reasonable bounds of observed points
+        x_lo = float(np.min(xs)) - 20.0
+        x_hi = float(np.max(xs)) + 20.0
+        x_grid = np.clip(x_grid, x_lo, x_hi)
+        pts = np.column_stack([np.round(x_grid), np.round(y_grid)]).astype(np.int32)
+        return pts.reshape((-1, 1, 2))
+    except (np.linalg.LinAlgError, ValueError):
+        return np.round(arr).astype(np.int32).reshape((-1, 1, 2))
+
+
+def _drop_edge_pinned(points: list[tuple[int, int]], w: int, margin: int = 4) -> list[tuple[int, int]]:
+    """Remove boundary points collapsed onto the image's left/right edge (projection clipping).
+
+    Poorly bounded corridors project onto x=0 / x=W-1, which drew vertical cyan bars glued to the
+    frame edges. Those points carry no lane information, so they are simply not drawn.
+    """
+    return [(x, y) for (x, y) in points if margin < x < w - 1 - margin]
+
+
+def _dashed_polyline(
+    img: np.ndarray, pts: np.ndarray, color: tuple[int, int, int], thick: int, dash: int, gap: int
+) -> None:
+    """Draw a dashed polyline along pts (N x 2) with dash/gap lengths in pixels."""
+    if len(pts) < 2:
+        return
+    seg = np.diff(pts.astype(np.float32), axis=0)
+    seg_len = np.hypot(seg[:, 0], seg[:, 1])
+    s_cum = np.concatenate(([0.0], np.cumsum(seg_len)))
+    total = float(s_cum[-1])
+    period = float(dash + gap)
+    s = 0.0
+    while s < total:
+        s_end = min(total, s + dash)
+        xs = np.interp([s, s_end], s_cum, pts[:, 0].astype(np.float32))
+        ys = np.interp([s, s_end], s_cum, pts[:, 1].astype(np.float32))
+        cv2.line(img, (int(xs[0]), int(ys[0])), (int(xs[1]), int(ys[1])), color, thick, cv2.LINE_AA)
+        s += period
+
+
+def _corridor_polygon(left: Optional[np.ndarray], right: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Lane-corridor polygon sampled over the y-span BOTH boundaries share (no ragged wedges)."""
+    if left is None or right is None or len(left) < 3 or len(right) < 3:
+        return None
+    lp = left.reshape(-1, 2).astype(np.float64)
+    rp = right.reshape(-1, 2).astype(np.float64)
+    y_lo = max(lp[:, 1].min(), rp[:, 1].min())
+    y_hi = min(lp[:, 1].max(), rp[:, 1].max())
+    span = max(float(np.ptp(lp[:, 1])), float(np.ptp(rp[:, 1])))
+    if y_hi - y_lo < max(12.0, 0.45 * span):
+        return None
+    ys = np.linspace(y_hi, y_lo, 24)
+    lo, ro = np.argsort(lp[:, 1]), np.argsort(rp[:, 1])
+    xl = np.interp(ys, lp[lo, 1], lp[lo, 0])
+    xr = np.interp(ys, rp[ro, 1], rp[ro, 0])
+    if np.median(xr - xl) <= 4.0:
+        return None
+    left_side = np.column_stack([xl, ys])
+    right_side = np.column_stack([xr, ys])[::-1]
+    return np.round(np.vstack([left_side, right_side])).astype(np.int32)
+
+
+def _blend_roi(out: np.ndarray, pts: np.ndarray, pad: int, draw, alpha: float) -> None:
+    """Alpha-blend a drawing into ``out`` touching only the bounding box of ``pts`` (no full-frame copy)."""
+    h, w = out.shape[:2]
+    pts = np.asarray(pts).reshape(-1, 2)
+    x0 = max(0, int(pts[:, 0].min()) - pad - 2)
+    y0 = max(0, int(pts[:, 1].min()) - pad - 2)
+    x1 = min(w, int(pts[:, 0].max()) + pad + 3)
+    y1 = min(h, int(pts[:, 1].max()) + pad + 3)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = out[y0:y1, x0:x1]
+    layer = roi.copy()
+    draw(layer, np.array([x0, y0], dtype=np.int32))
+    cv2.addWeighted(layer, alpha, roi, 1.0 - alpha, 0, dst=roi)
 
 
 @dataclass
@@ -46,55 +146,92 @@ def render_hud_overlay(
     cfg = config or RecordingConfig()
     out = frame.copy()
     h, w = out.shape[:2]
-    scale = max(0.55, min(1.35, w / 848.0))
+    scale = max(0.55, min(2.6, w / 848.0))  # HUD grows with resolution (crisp on 1080p too)
 
     yellow = tuple(int(c) for c in cfg.overlay_centerline_color_bgr)  # (0, 255, 255)
     boundary_col = tuple(int(c) for c in cfg.overlay_boundary_color_bgr)
     target_col = tuple(int(c) for c in cfg.overlay_target_color_bgr)
     line_thick = max(2, int(round(cfg.centerline_thickness * scale)))
 
-    # 1. Draw subtle lane boundaries (translucent ribbon + thin boundary strokes)
-    if len(detection.left_boundary_points) >= 2 and len(detection.right_boundary_points) >= 2:
-        ribbon = out.copy()
-        poly_pts = np.array(
-            detection.left_boundary_points + list(reversed(detection.right_boundary_points)),
-            dtype=np.int32,
+    reason = getattr(command, "reason", "") or ""
+    on_memory = reason == "turn_memory"
+    low_conf = (
+        on_memory
+        or detection.confidence < 0.50
+        or detection.detection_mode in ("bev_hold", "hold", "none")
+    )
+
+    # 1. Smooth lane boundary curves & clean translucent corridor fill (edge-pinned points dropped)
+    left_pts = _drop_edge_pinned(detection.left_boundary_points, w)
+    right_pts = _drop_edge_pinned(detection.right_boundary_points, w)
+    left_curve = _smooth_curve(left_pts, samples=32) if len(left_pts) >= 3 else None
+    right_curve = _smooth_curve(right_pts, samples=32) if len(right_pts) >= 3 else None
+    if left_curve is not None:
+        left_curve[:, 0, 0] = np.clip(left_curve[:, 0, 0], 0, w - 1)
+    if right_curve is not None:
+        right_curve[:, 0, 0] = np.clip(right_curve[:, 0, 0], 0, w - 1)
+
+    poly_pts = _corridor_polygon(left_curve, right_curve) if not low_conf else None
+    if poly_pts is not None:
+        _blend_roi(out, poly_pts, 0, lambda img, off: cv2.fillPoly(img, [poly_pts - off], (120, 200, 70), cv2.LINE_AA), 0.08)
+
+    for curve in (left_curve, right_curve):
+        if curve is not None and len(curve) >= 2 and not low_conf:
+            # Subtle dark casing + crisp cyan boundary stroke
+            cv2.polylines(out, [curve], False, (20, 24, 30), max(2, int(round(3.5 * scale))), cv2.LINE_AA)
+            cv2.polylines(out, [curve], False, boundary_col, max(1, int(round(2.0 * scale))), cv2.LINE_AA)
+
+    # 2a. Low confidence / hold / turn memory: dashed translucent amber centerline (the car is
+    #     steering on memory, so a crisp solid line would overstate what vision sees right now)
+    if low_conf and len(detection.centerline_points) >= 2:
+        smooth_cl = _smooth_curve(detection.centerline_points, samples=36)
+        pts_2d = smooth_cl.reshape((-1, 2))
+        amber = (0, 170, 255)
+        dash_px = max(8, int(round(14 * scale)))
+        _blend_roi(
+            out, pts_2d, line_thick + 4,
+            lambda img, off: _dashed_polyline(img, pts_2d - off, amber, line_thick, dash_px, dash_px),
+            0.70,
         )
-        cv2.fillPoly(ribbon, [poly_pts], (60, 110, 40))
-        cv2.addWeighted(ribbon, 0.16, out, 0.84, 0, out)
 
-    for pts in (detection.left_boundary_points, detection.right_boundary_points):
-        if len(pts) >= 2:
-            arr = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(out, [arr], False, boundary_col, max(1, int(round(2 * scale))), cv2.LINE_AA)
-
-    # 2. Draw detected dash centroids subtly so reviewer can verify tracking anchor points
-    for dx, dy in detection.dash_points:
-        cv2.circle(out, (dx, dy), max(3, int(round(4 * scale))), (0, 200, 255), -1, cv2.LINE_AA)
-
-    # 3. Draw the primary YELLOW lane centerline ("middle line") with dark outline for contrast on white boards!
-    if len(detection.centerline_points) >= 2:
-        pts_arr = np.array(detection.centerline_points, dtype=np.int32).reshape((-1, 1, 2))
-        # Dark casing makes bright yellow pop cleanly on BOTH dark mats AND bright white boards
+    # 2b. Smooth glowing YELLOW lane centerline with subtle perspective taper (confident frames)
+    if not low_conf and len(detection.centerline_points) >= 2:
+        smooth_cl = _smooth_curve(detection.centerline_points, samples=36)
+        pts_2d = smooth_cl.reshape((-1, 2))
+        # Soft outer glow blended cleanly into road
+        glow_th = line_thick + max(6, int(round(8 * scale)))
+        _blend_roi(
+            out, pts_2d, glow_th,
+            lambda img, off: cv2.polylines(img, [smooth_cl - off.reshape(1, 1, 2)], False, (0, 200, 255), glow_th, cv2.LINE_AA),
+            0.22,
+        )
+        # Crisp dark casing for contrast on both dark mats and white boards
         cv2.polylines(
-            out, [pts_arr], False, (20, 20, 20), line_thick + max(2, int(round(3 * scale))), cv2.LINE_AA
+            out, [smooth_cl], False, (18, 20, 24), line_thick + max(2, int(round(2.5 * scale))), cv2.LINE_AA
         )
-        cv2.polylines(out, [pts_arr], False, yellow, line_thick, cv2.LINE_AA)
+        # Perspective-tapered bright yellow core (thicker near bottom, sleeker toward horizon)
+        n_seg = len(pts_2d) - 1
+        for i in range(n_seg):
+            t = i / max(1, n_seg - 1)  # 0 = bottom (near), 1 = top (far)
+            seg_thick = max(2, int(round(line_thick * (1.15 - 0.45 * t))))
+            cv2.line(out, tuple(pts_2d[i]), tuple(pts_2d[i + 1]), yellow, seg_thick, cv2.LINE_AA)
 
-    # 4. Draw lookahead target point & reference center guide
-    if detection.target_point is not None:
+    # 3. Clean lookahead target reticle (no cluttered straight line across road)
+    if detection.target_point is not None and not low_conf:
         tx, ty = detection.target_point
-        cv2.line(out, (w // 2, h - 1), (tx, ty), (180, 180, 180), max(1, int(round(1.5 * scale))), cv2.LINE_AA)
-        cv2.circle(out, (tx, ty), max(5, int(round(7 * scale))), (20, 20, 20), -1, cv2.LINE_AA)
-        cv2.circle(out, (tx, ty), max(3, int(round(5 * scale))), target_col, -1, cv2.LINE_AA)
+        r_outer = max(6, int(round(8 * scale)))
+        r_inner = max(3, int(round(4 * scale)))
+        cv2.circle(out, (tx, ty), r_outer + 1, (18, 20, 24), max(2, int(round(2.5 * scale))), cv2.LINE_AA)
+        cv2.circle(out, (tx, ty), r_outer, target_col, max(1, int(round(1.8 * scale))), cv2.LINE_AA)
+        cv2.circle(out, (tx, ty), r_inner, yellow, -1, cv2.LINE_AA)
 
-    # 5. Top translucent HUD bar (Wheel %, Speed %, Confidence, FPS, Timer/Laps)
-    hud_h = int(round(88 * scale))
-    hud_overlay = out.copy()
-    cv2.rectangle(hud_overlay, (0, 0), (w, hud_h), (16, 18, 24), -1)
-    cv2.addWeighted(hud_overlay, 0.72, out, 0.28, 0, out)
+    # 4. Compact translucent top HUD bar (leaves full view of horizon & road)
+    hud_h = int(round(68 * scale))
+    hud_roi = out[: min(h, hud_h + 1)]
+    cv2.addWeighted(hud_roi, 0.28, np.full_like(hud_roi, (14, 17, 23)), 0.72, 0, dst=hud_roi)
+    cv2.line(out, (0, hud_h), (w, hud_h), (48, 56, 70), 1)
 
-    pad = int(round(14 * scale))
+    pad = int(round(12 * scale))
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     # Wheel text + visual steering bar (0..100%, 50% centered)
@@ -105,50 +242,71 @@ def render_hud_overlay(
     speed_str = f"Speed: {speed:5.1f}%"
 
     cv2.putText(
-        out, wheel_str, (pad, int(round(28 * scale))), font, 0.65 * scale, (0, 255, 255), max(1, int(round(2 * scale))), cv2.LINE_AA
+        out, wheel_str, (pad, int(round(22 * scale))), font, 0.56 * scale, (0, 245, 255), max(1, int(round(1.6 * scale))), cv2.LINE_AA
     )
     # Steering gauge bar
     bar_x = pad
-    bar_y = int(round(40 * scale))
-    bar_w = int(round(210 * scale))
-    bar_h = int(round(14 * scale))
-    cv2.rectangle(out, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (70, 75, 85), -1)
+    bar_y = int(round(31 * scale))
+    bar_w = int(round(195 * scale))
+    bar_h = int(round(11 * scale))
+    cv2.rectangle(out, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (55, 62, 74), -1)
     mid_x = bar_x + bar_w // 2
     knob_x = bar_x + int(round((wheel / 100.0) * bar_w))
-    cv2.line(out, (mid_x, bar_y - 3), (mid_x, bar_y + bar_h + 3), (230, 230, 230), max(1, int(round(1.5 * scale))))
-    fill_col = (0, 230, 120) if abs(wheel - 50.0) < 18 else (0, 180, 255)
+    cv2.line(out, (mid_x, bar_y - 2), (mid_x, bar_y + bar_h + 2), (220, 225, 235), max(1, int(round(1.2 * scale))))
+    fill_col = (80, 230, 140) if abs(wheel - 50.0) < 18 else (0, 190, 255)
     cv2.rectangle(out, (min(mid_x, knob_x), bar_y + 2), (max(mid_x, knob_x), bar_y + bar_h - 2), fill_col, -1)
-    cv2.circle(out, (knob_x, bar_y + bar_h // 2), max(4, int(round(6 * scale))), (0, 255, 255), -1, cv2.LINE_AA)
+    cv2.circle(out, (knob_x, bar_y + bar_h // 2), max(4, int(round(5 * scale))), (0, 245, 255), -1, cv2.LINE_AA)
 
     # Speed text + throttle bar (0..100%, forward only)
-    sp_x = pad + int(round(295 * scale))
-    sp_col = (80, 90, 255) if command.safety_stop else (90, 240, 140)
+    sp_x = pad + int(round(230 * scale))
+    sp_col = (80, 95, 255) if command.safety_stop else (90, 240, 145)
     cv2.putText(
-        out, speed_str, (sp_x, int(round(28 * scale))), font, 0.65 * scale, sp_col, max(1, int(round(2 * scale))), cv2.LINE_AA
+        out, speed_str, (sp_x, int(round(22 * scale))), font, 0.56 * scale, sp_col, max(1, int(round(1.6 * scale))), cv2.LINE_AA
     )
-    sp_bar_w = int(round(170 * scale))
-    cv2.rectangle(out, (sp_x, bar_y), (sp_x + sp_bar_w, bar_y + bar_h), (70, 75, 85), -1)
+    sp_bar_w = int(round(150 * scale))
+    cv2.rectangle(out, (sp_x, bar_y), (sp_x + sp_bar_w, bar_y + bar_h), (55, 62, 74), -1)
     sp_fill_w = int(round((speed / 100.0) * sp_bar_w))
     cv2.rectangle(out, (sp_x, bar_y + 2), (sp_x + sp_fill_w, bar_y + bar_h - 2), sp_col, -1)
 
-    # Status line under bars (polarity, detection mode, confidence)
+    # Compact status line under bars
     conf_pct = int(round(detection.confidence * 100))
-    pol_short = "DARK-MAT" if detection.detected_polarity == "dark_road" else "WHITE-BOARD"
-    status_line = f"Conf: {conf_pct:3d}% | Track: {pol_short} ({detection.detection_mode})"
+    if getattr(detection, "surface_colored", False):
+        pol_short = "COLOR-MAT"
+    else:
+        pol_short = "DARK-MAT" if detection.detected_polarity == "dark_road" else "WHITE-BOARD"
+    status_line = f"Conf: {conf_pct:3d}% | {pol_short} ({detection.detection_mode})"
     if command.safety_stop:
         status_line += " | SAFETY STOP"
+    elif on_memory:
+        status_line += " | TURN MEM"
+    elif reason == "autonomous_turn":
+        status_line += " | CORNER"
     cv2.putText(
-        out, status_line, (pad, int(round(74 * scale))), font, 0.48 * scale, (215, 220, 230), max(1, int(round(1.3 * scale))), cv2.LINE_AA
+        out, status_line, (pad, int(round(59 * scale))), font, 0.43 * scale, (195, 205, 220), max(1, int(round(1.1 * scale))), cv2.LINE_AA
     )
 
     # Right-aligned telemetry block (Mode, FPS, Timer, Laps)
-    right_x = w - int(round(220 * scale))
+    right_x = w - int(round(205 * scale))
     cv2.putText(
-        out, f"{mode_label} | {fps_actual:4.1f} FPS", (right_x, int(round(28 * scale))), font, 0.55 * scale, (235, 240, 245), max(1, int(round(1.6 * scale))), cv2.LINE_AA
+        out, f"{mode_label} | {fps_actual:4.1f} FPS", (right_x, int(round(22 * scale))), font, 0.50 * scale, (235, 240, 248), max(1, int(round(1.4 * scale))), cv2.LINE_AA
     )
     cv2.putText(
-        out, f"T: {elapsed_sec:5.1f}s | Laps: {lap_count}", (right_x, int(round(56 * scale))), font, 0.55 * scale, (190, 230, 255), max(1, int(round(1.5 * scale))), cv2.LINE_AA
+        out, f"T: {elapsed_sec:5.1f}s | Laps: {lap_count}", (right_x, int(round(49 * scale))), font, 0.50 * scale, (180, 225, 255), max(1, int(round(1.3 * scale))), cv2.LINE_AA
     )
+
+    # 5. Clear badge whenever the centerline is not a confident live measurement
+    if low_conf and not command.safety_stop:
+        badge = "TURN MEM" if on_memory else "HOLD"
+        fs = 0.52 * scale
+        th = max(1, int(round(1.5 * scale)))
+        (tw, tht), _ = cv2.getTextSize(badge, font, fs, th)
+        bx = (w - tw) // 2 - pad
+        by = hud_h + int(round(10 * scale))
+        bw_, bh_ = tw + 2 * pad, tht + pad
+        badge_roi = out[by : by + bh_, max(0, bx) : max(0, bx) + bw_]
+        if badge_roi.size:
+            cv2.addWeighted(badge_roi, 0.35, np.full_like(badge_roi, (0, 120, 210)), 0.65, 0, dst=badge_roi)
+            cv2.putText(out, badge, (bx + pad, by + tht + pad // 2), font, fs, (255, 255, 255), th, cv2.LINE_AA)
 
     return out
 
@@ -194,14 +352,26 @@ class RaceRecorder:
     def _open_writer(
         self, path: Path, forced_codec: Optional[str] = None
     ) -> tuple[cv2.VideoWriter, str]:
-        codecs = [forced_codec] if forced_codec else list(self.cfg.codec_preference)
-        if "mp4v" not in codecs:
-            codecs.append("mp4v")
+        if forced_codec:
+            codecs = [forced_codec]
+        else:
+            pref = list(self.cfg.codec_preference)
+            if "mp4v" not in pref:
+                pref.append("mp4v")
+            # On Windows, OpenCV's bundled FFmpeg lacks Cisco's libopenh264 DLL so probing
+            # avc1/H264 emits noisy VideoWriter errors before falling back. Prefer mp4v first.
+            if sys.platform == "win32" and "mp4v" in pref:
+                pref = ["mp4v"] + [c for c in pref if c != "mp4v"]
+            cache_key = tuple(pref)
+            cached = _WORKING_CODEC_CACHE.get(cache_key)
+            codecs = [cached] + [c for c in pref if c != cached] if cached else pref
 
         for codec in codecs:
             fourcc = cv2.VideoWriter_fourcc(*codec)
             writer = cv2.VideoWriter(str(path), fourcc, self.fps, self.frame_size)
             if writer.isOpened():
+                if not forced_codec:
+                    _WORKING_CODEC_CACHE[tuple(codecs)] = codec
                 return writer, codec
             writer.release()
 

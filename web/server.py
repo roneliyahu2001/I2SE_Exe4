@@ -15,15 +15,17 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterator, Optional
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from src.config import DEFAULT_CONFIG_PATH, AppConfig, load_config, resolve_repo_path
+from src.config import DEFAULT_CONFIG_PATH, AppConfig, HardwareConfig, load_config, resolve_repo_path
 from src.control.controller import AutonomousController
 from src.hardware.rc_car_adapter import MockTransport, RCCarAdapter, build_live_stack
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
@@ -41,6 +43,21 @@ CALIBRATION_KEYS = {
     "throttle_min_move_byte": ("hardware", int),
     "throttle_max_byte": ("hardware", int),
 }
+
+
+def check_car_reachable(hw: HardwareConfig, timeout_sec: float = 1.2) -> tuple[bool, str]:
+    """Fast TCP probe of the car's RTSP port (fails in ~1 s instead of a 4 s RTSP open timeout)."""
+    parsed = urlparse(hw.rtsp_url)
+    host = parsed.hostname or hw.car_ip
+    port = parsed.port or 554
+    try:
+        with socket.create_connection((host, port), timeout=timeout_sec):
+            return True, f"Car reachable at {host} (RTSP :{port}, UDP control :{hw.control_port})"
+    except OSError:
+        return False, (
+            f"Car not reachable at {host} — check Wi-Fi connection "
+            f"(join the car's FPV-XXXX network, then retry)"
+        )
 
 
 # ----------------------------------------------------------------------
@@ -70,6 +87,12 @@ class CalibrationRequest(BaseModel):
     throttle_max_byte: Optional[int] = None
 
 
+class ManualControlRequest(BaseModel):
+    wheel: float = 50.0
+    speed: float = 0.0
+    reverse: bool = False
+
+
 # ----------------------------------------------------------------------
 # Race session manager
 # ----------------------------------------------------------------------
@@ -84,19 +107,38 @@ class RaceSession:
         self.cfg.recording.output_root = str(runs_root)
         self.lock = threading.RLock()
 
-        self.mode = "sim"
+        if cfg.mode == "REAL_CAR":
+            self.mode = "live"
+            self.mock = False
+        elif cfg.mode == "MOCK_HARDWARE":
+            self.mode = "live"
+            self.mock = True
+        else:
+            self.mode = "sim"
+            # 'Live RC Car' in the web app always means the PHYSICAL car; mock hardware is an
+            # explicit opt-in (MODE=MOCK_HARDWARE or the 'Bench options' checkbox), never implicit.
+            self.mock = False
         self.video = self._default_video()
-        self.track = "config/tracks/oval.yaml"
+        self.track = cfg.simulator.default_track
         self.theme: Optional[str] = None
-        self.mock = bool(cfg.hardware.mock_mode)
 
         self.thread: Optional[threading.Thread] = None
         self.stop_event = threading.Event()
         self.estop_latched = False
+        self.manual_active = False
+        self._manual_wheel = 50.0
+        self._manual_speed = 0.0
+        self._manual_reverse = False
         self.adapter: Optional[RCCarAdapter] = None
         self.live_is_mock: Optional[bool] = None
 
         self.frame_seq = 0
+        # Per-view frame sequence + condition so streams wake up the instant a frame lands
+        # (no sleep polling) and each frame is JPEG-encoded once, shared by all viewers.
+        self.frame_cond = threading.Condition(self.lock)
+        self._view_seq: dict[str, int] = {"overlay": 0, "original": 0}
+        self._jpeg_cache: dict[tuple[str, int, int], tuple[int, bytes]] = {}
+        self._live_source: Any = None
         self.latest_overlay: Optional[np.ndarray] = None
         self.latest_original: Optional[np.ndarray] = None
         self.telemetry: dict[str, Any] = self._blank_telemetry()
@@ -116,12 +158,12 @@ class RaceSession:
     @staticmethod
     def list_videos() -> list[str]:
         root = resolve_repo_path("data/raw_videos")
-        return sorted(str(p.relative_to(resolve_repo_path("."))) for p in root.rglob("*.mp4"))
+        return sorted(p.relative_to(resolve_repo_path(".")).as_posix() for p in root.rglob("*.mp4"))
 
     @staticmethod
     def list_tracks() -> list[str]:
         root = resolve_repo_path("config/tracks")
-        return sorted(str(p.relative_to(resolve_repo_path("."))) for p in root.glob("*.yaml"))
+        return sorted(p.relative_to(resolve_repo_path(".")).as_posix() for p in root.glob("*.yaml"))
 
     def _default_video(self) -> Optional[str]:
         vids = self.list_videos()
@@ -139,8 +181,12 @@ class RaceSession:
             inst = 1.0 / max(1e-3, now - prev) if now > prev else 0.0
             fps = 0.15 * inst + 0.85 * float(self.telemetry.get("fps", 0.0) or inst)
             self.latest_overlay = overlay
-            self.latest_original = pkt.frame
+            if self.latest_original is not pkt.frame:
+                self.latest_original = pkt.frame
+                self._view_seq["original"] += 1
+            self._view_seq["overlay"] += 1
             self.frame_seq += 1
+            self.frame_cond.notify_all()
             self.telemetry = {
                 "wheel": round(cmd.wheel, 1), "speed": round(cmd.speed, 1), "fps": round(fps, 1),
                 "confidence": round(det.confidence, 2), "polarity": det.detected_polarity,
@@ -148,6 +194,20 @@ class RaceSession:
                 "laps": pkt.lap_count, "violations": pkt.lane_violations, "frame": pkt.frame_index,
                 "reason": cmd.reason, "_t": now,
             }
+
+    def _publish_raw(self, frame: np.ndarray) -> None:
+        """Publish the raw camera frame immediately (before vision / HUD) for the Raw view."""
+        with self.lock:
+            self.latest_original = frame
+            self._view_seq["original"] += 1
+            self.frame_cond.notify_all()
+
+    def wait_frame(self, view: str, last_seq: int, timeout: float = 1.0) -> int:
+        """Block until the view's frame sequence passes ``last_seq`` (or timeout); return it."""
+        key = "original" if view == "original" else "overlay"
+        with self.frame_cond:
+            self.frame_cond.wait_for(lambda: self._view_seq[key] != last_seq, timeout=timeout)
+            return self._view_seq[key]
 
     # -- control API --------------------------------------------------------
     def set_mode(self, req: ModeRequest) -> None:
@@ -157,8 +217,8 @@ class RaceSession:
             raise HTTPException(400, f"Unknown video: {req.video}")
         if req.track is not None and req.track not in self.list_tracks():
             raise HTTPException(400, f"Unknown track: {req.track}")
-        if req.theme not in (None, "", "dark_mat", "white_board"):
-            raise HTTPException(400, "theme must be dark_mat | white_board")
+        if req.theme not in (None, "", "dark_mat", "white_board", "pink_mat"):
+            raise HTTPException(400, "theme must be dark_mat | white_board | pink_mat")
         self.stop_race(wait=True)
         with self.lock:
             self.mode = req.mode
@@ -280,10 +340,16 @@ class RaceSession:
                 source, actuator = sim, sim
                 label, run_name = f"SIM:{sim.track.name.upper()}", f"web_sim_{sim.track.name}_{sim.track.theme}"
             else:
+                if not self.mock:
+                    ok, why = check_car_reachable(cfg.hardware)
+                    if not ok:
+                        raise RuntimeError(why)
                 with self.lock:
                     self._close_adapter()
+                # Never silently swap the physical car for the simulator: an explicit
+                # "Mock hardware" choice is the only way to drive without the car.
                 source, adapter_for_race, is_mock = build_live_stack(
-                    cfg.hardware, cfg.simulator, mock=self.mock, allow_fallback=True,
+                    cfg.hardware, cfg.simulator, mock=self.mock, allow_fallback=False,
                     mock_track=self.track, mock_theme=self.theme,
                 )
                 with self.lock:
@@ -315,7 +381,7 @@ class RaceSession:
                 }
         except Exception as exc:  # noqa: BLE001 - surface any failure to the UI
             with self.lock:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = f"{exc}" if isinstance(exc, RuntimeError) else f"{type(exc).__name__}: {exc}"
         finally:
             with self.lock:
                 self.telemetry["reason"] = "estop" if self.estop_latched else "finished"
@@ -325,29 +391,202 @@ class RaceSession:
             if adapter_for_race is not None:
                 adapter_for_race.close()
 
+    def start_manual(self) -> None:
+        """Start the PHYSICAL car live camera feed + manual drive session (never the simulator)."""
+        if self.mode != "live":
+            raise HTTPException(
+                400, "Live feed & manual drive are only for the physical car — select 'Live RC Car' first"
+            )
+        with self.lock:
+            if self.estop_latched:
+                raise HTTPException(409, "E-STOP latched — clear it before starting manual drive")
+            if self.running:
+                raise HTTPException(409, "Stop the active session before starting manual drive")
+        if not self.mock:
+            ok, why = check_car_reachable(self.cfg.hardware)
+            if not ok:
+                with self.lock:
+                    self.last_error = why
+                raise HTTPException(503, why)
+        with self.lock:
+            self.stop_event = threading.Event()
+            self.manual_active = True
+            self._manual_wheel = 50.0
+            self._manual_speed = 0.0
+            self._manual_reverse = False
+            self.telemetry = self._blank_telemetry()
+            self.telemetry["reason"] = "manual"
+            self.last_error = None
+            self.last_summary = None
+            self.thread = threading.Thread(
+                target=self._run_manual, name="car-live-feed", daemon=True
+            )
+            self.thread.start()
+
+    def set_manual_control(self, req: ManualControlRequest) -> dict[str, Any]:
+        if self.estop_latched:
+            raise HTTPException(409, "E-STOP latched")
+        w = float(np.clip(req.wheel, 0.0, 100.0))
+        s = float(np.clip(req.speed, 0.0, 100.0))
+        rev = bool(req.reverse)
+        with self.lock:
+            if not self.manual_active:
+                raise HTTPException(409, "Start the car live feed before driving manually")
+            self._manual_wheel = w
+            self._manual_speed = s
+            self._manual_reverse = rev
+            adapter = self.adapter
+            self.telemetry["wheel"] = round(w, 1)
+            self.telemetry["speed"] = round(s, 1)
+            self.telemetry["reason"] = "manual_rev" if (rev and s > 0.0) else "manual"
+        if adapter is not None:
+            adapter.send_manual(w, s, reverse=rev)  # immediate packet; heartbeat repeats it at 20 Hz
+        return self.status()
+
+    def _run_manual(self) -> None:
+        from src.recording.overlay_and_recorder import render_hud_overlay
+
+        cfg = self.cfg
+        detector = PolarityAdaptiveLaneDetector(cfg.vision)
+        adapter_for_manual: Optional[RCCarAdapter] = None
+        source = None
+        try:
+            with self.lock:
+                self._close_adapter()
+            try:
+                source, adapter_for_manual, is_mock = build_live_stack(
+                    cfg.hardware,
+                    cfg.simulator,
+                    mock=self.mock,
+                    allow_fallback=False,
+                    mock_track=self.track,
+                    mock_theme=self.theme,
+                )
+            except (RuntimeError, OSError, cv2.error) as exc:
+                raise RuntimeError(
+                    f"Car camera stream not available at {cfg.hardware.rtsp_url} — "
+                    f"check Wi-Fi connection to the car ({exc})"
+                ) from exc
+            with self.lock:
+                self.adapter = adapter_for_manual
+                self.live_is_mock = is_mock
+                self._live_source = source
+            label = "MANUAL:MOCK" if is_mock else "MANUAL:CAR"
+
+            t0 = time.perf_counter()
+            fps_smooth = float(source.fps or 25.0)
+            while not self.stop_event.is_set():
+                t_loop0 = time.perf_counter()
+                pkt = source.read()
+                if pkt is None:
+                    if not self.stop_event.is_set():
+                        raise RuntimeError("Car camera stream stalled — check Wi-Fi signal / car battery")
+                    break
+                with self.lock:
+                    w = self._manual_wheel
+                    s = self._manual_speed
+                    rev = self._manual_reverse
+                adapter_for_manual.send_manual(w, s, reverse=rev)
+                # Raw view goes out before vision/HUD work so it is never delayed by them
+                self._publish_raw(pkt.frame)
+
+                # Vision runs on the live feed so you can verify the yellow centerline on the
+                # real track before pressing Start Autonomous Race (Raw/Overlay toggle in UI).
+                det = detector.detect(pkt.frame)
+                cmd = ControlCommand(
+                    wheel=w,
+                    speed=s,
+                    safety_stop=self.estop_latched,
+                    reason="manual_rev" if (rev and s > 0.0) else "manual",
+                )
+                inst_fps = 1.0 / max(1e-3, time.perf_counter() - t_loop0)
+                fps_smooth = 0.2 * inst_fps + 0.8 * fps_smooth
+                overlay = render_hud_overlay(
+                    frame=pkt.frame,
+                    detection=det,
+                    command=cmd,
+                    fps_actual=min(999.9, fps_smooth),
+                    elapsed_sec=time.perf_counter() - t0,
+                    lap_count=pkt.lap_count,
+                    mode_label=label,
+                    config=cfg.recording,
+                )
+                self._on_frame(pkt, overlay, det, cmd)
+        except Exception as exc:  # noqa: BLE001
+            with self.lock:
+                self.last_error = f"{exc}" if isinstance(exc, RuntimeError) else f"{type(exc).__name__}: {exc}"
+        finally:
+            if source is not None:
+                try:
+                    source.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            with self.lock:
+                self._live_source = None
+                self.manual_active = False
+                self._manual_speed = 0.0
+                self._manual_wheel = 50.0
+                self._manual_reverse = False
+                self.telemetry["speed"] = 0.0
+                self.telemetry["reason"] = "estop" if self.estop_latched else "idle"
+                if adapter_for_manual is not None and self.adapter is adapter_for_manual:
+                    self.adapter = None
+            if adapter_for_manual is not None:
+                adapter_for_manual.close()
+
     # -- status / frames ------------------------------------------------------
     def status(self) -> dict[str, Any]:
         with self.lock:
             tel = {k: v for k, v in self.telemetry.items() if not k.startswith("_")}
             return {
                 "mode": self.mode, "video": self.video, "track": self.track, "theme": self.theme,
-                "mock": self.mock, "running": self.running, "estop_latched": self.estop_latched,
+                "mock": self.mock, "running": self.running, "manual_active": self.manual_active,
+                "estop_latched": self.estop_latched,
                 "telemetry": tel, "last_recording": self.last_recording, "last_error": self.last_error,
                 "last_summary": self.last_summary,
                 "hardware": asdict(self.adapter.status()) if self.adapter is not None else None,
+                "car": {
+                    "ip": self.cfg.hardware.car_ip,
+                    "rtsp_url": self.cfg.hardware.rtsp_url,
+                    "control_port": self.cfg.hardware.control_port,
+                    "live_is_mock": self.live_is_mock,
+                    "camera": self._camera_stats(),
+                },
                 "calibration": self.calibration(),
             }
 
-    def jpeg(self, view: str = "overlay", width: int = 640, quality: int = 80) -> Optional[bytes]:
-        with self.lock:
-            frame = self.latest_original if view == "original" else self.latest_overlay
-        if frame is None:
+    def _camera_stats(self) -> Optional[dict[str, Any]]:
+        src = self._live_source
+        stats = getattr(src, "stats", None)
+        try:
+            return stats() if callable(stats) else None
+        except Exception:  # noqa: BLE001
             return None
+
+    def jpeg(self, view: str = "overlay", width: int = 640, quality: int = 80) -> Optional[bytes]:
+        return self.jpeg_with_seq(view, width, quality)[1]
+
+    def jpeg_with_seq(self, view: str = "overlay", width: int = 640, quality: int = 80) -> tuple[int, Optional[bytes]]:
+        """Newest frame of ``view`` as JPEG, encoded at most once per frame (shared by all viewers)."""
+        key = "original" if view == "original" else "overlay"
+        with self.lock:
+            frame = self.latest_original if key == "original" else self.latest_overlay
+            seq = self._view_seq[key]
+            cached = self._jpeg_cache.get((key, int(width), int(quality)))
+        if frame is None:
+            return seq, None
+        if cached is not None and cached[0] == seq:
+            return seq, cached[1]
         h, w = frame.shape[:2]
         if w > width:
             frame = cv2.resize(frame, (width, int(round(h * width / w))), interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
-        return buf.tobytes() if ok else None
+        if not ok:
+            return seq, None
+        data = buf.tobytes()
+        with self.lock:
+            self._jpeg_cache[(key, int(width), int(quality))] = (seq, data)
+        return seq, data
 
     def shutdown(self) -> None:
         self.stop_race(wait=True)
@@ -426,6 +665,13 @@ def create_app(
     app.state.session = session
     app.state.config_path = cfg_path
 
+    @app.middleware("http")
+    async def no_stale_ui(request, call_next):  # phones must never run a cached, outdated UI
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -440,7 +686,7 @@ def create_app(
             "modes": list(MODES),
             "videos": session.list_videos(),
             "tracks": session.list_tracks(),
-            "themes": ["dark_mat", "white_board"],
+            "themes": ["dark_mat", "white_board", "pink_mat"],
             "polarity_modes": ["auto", "dark_road", "light_road"],
         }
 
@@ -456,6 +702,26 @@ def create_app(
 
     @app.post("/api/race/stop")
     def stop() -> dict[str, Any]:
+        session.stop_race(wait=True)
+        return session.status()
+
+    @app.get("/api/car/check")
+    def car_check() -> dict[str, Any]:
+        ok, message = check_car_reachable(session.cfg.hardware)
+        return {"reachable": ok, "message": message, "car_ip": session.cfg.hardware.car_ip,
+                "rtsp_url": session.cfg.hardware.rtsp_url}
+
+    @app.post("/api/manual/start")
+    def manual_start() -> dict[str, Any]:
+        session.start_manual()
+        return session.status()
+
+    @app.post("/api/manual/control")
+    def manual_control(req: ManualControlRequest) -> dict[str, Any]:
+        return session.set_manual_control(req)
+
+    @app.post("/api/manual/stop")
+    def manual_stop() -> dict[str, Any]:
         session.stop_race(wait=True)
         return session.status()
 
@@ -515,22 +781,66 @@ def create_app(
             raise HTTPException(404, "No frame yet — start a race")
         return Response(content=data, media_type="image/jpeg")
 
+    no_buffer_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
+    jpeg_q = int(getattr(cfg.web, "jpeg_quality", 65))
+    stream_w = int(getattr(cfg.web, "stream_width", 640))
+
     @app.get("/stream.mjpg")
     def stream(view: str = "overlay", max_frames: int = 0) -> StreamingResponse:
-        period = 1.0 / max(1, int(cfg.web.stream_fps))
+        # Legacy / fallback MJPEG: wakes on the frame condition (no sleep polling). Browsers can
+        # still queue MJPEG on slow links; the app uses the backpressured /ws/stream instead.
+        min_period = 1.0 / max(1, int(cfg.web.stream_fps))
 
         def gen() -> Iterator[bytes]:
-            sent, last_seq = 0, -1
+            sent, last_seq, last_t = 0, -1, 0.0
             while max_frames <= 0 or sent < max_frames:
-                seq = session.frame_seq
-                data = session.jpeg(view, quality=cfg.web.jpeg_quality) if seq != last_seq else None
-                if data is not None:
-                    last_seq = seq
-                    sent += 1
-                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + data + b"\r\n"
-                time.sleep(period)
+                seq = session.wait_frame(view, last_seq, timeout=1.0)
+                if seq == last_seq:
+                    continue
+                # Cap the rate (never sleep past a newer frame: always send the latest)
+                dt = time.perf_counter() - last_t
+                if dt < min_period:
+                    time.sleep(min_period - dt)
+                seq, data = session.jpeg_with_seq(view, stream_w, jpeg_q)
+                if data is None:
+                    continue
+                last_seq, last_t = seq, time.perf_counter()
+                sent += 1
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + data + b"\r\n"
 
-        return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+        return StreamingResponse(
+            gen(), media_type="multipart/x-mixed-replace; boundary=frame", headers=no_buffer_headers
+        )
+
+    @app.websocket("/ws/stream")
+    async def ws_stream(websocket: WebSocket, view: str = "overlay") -> None:
+        """Zero-backlog live stream: exactly ONE frame in flight per client.
+
+        The client sends any text message ("next") after it has displayed a frame; the server
+        then sends the newest frame (waiting for a newer one if needed). Frames produced while
+        the client is busy are simply skipped, so lag can never accumulate on slow Wi-Fi.
+        """
+        await websocket.accept()
+        last_seq = -1
+        try:
+            while True:
+                msg = await websocket.receive_text()
+                if msg.startswith("view:"):
+                    view = msg[5:] or view
+                    last_seq = -1
+                seq = await run_in_threadpool(session.wait_frame, view, last_seq, 2.0)
+                seq, data = await run_in_threadpool(session.jpeg_with_seq, view, stream_w, jpeg_q)
+                if data is None or seq == last_seq:
+                    await websocket.send_text("nofile")  # keep-alive; client re-requests
+                    continue
+                last_seq = seq
+                await websocket.send_bytes(data)
+        except WebSocketDisconnect:
+            return
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return app

@@ -36,6 +36,7 @@ class LaneDetection:
     lane_width_px: float = 0.0       # Estimated lane width near bottom of frame
     confidence: float = 0.0          # Detection confidence in [0.0, 1.0]
     detected_polarity: str = "dark_road"  # "dark_road" | "light_road"
+    surface_colored: bool = False    # light_road on a colored mat (pink/red/blue foam)
     detection_mode: str = "none"     # "dash+road" | "dash" | "boundary" | "road" | "hold" | "none"
     latency_ms: float = 0.0
 

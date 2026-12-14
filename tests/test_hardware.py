@@ -215,3 +215,133 @@ def test_mock_car_sim_source_closed_loop_bytes() -> None:
     finally:
         source.close()
         adapter.close()
+
+
+def test_starter_repo_protocol_byte_parity() -> None:
+    """Verify rc_car_adapter matches official car_control/beginner_car_control.py byte-for-byte."""
+    from car_control import beginner_car_control as starter
+
+    cfg = HardwareConfig()
+    assert cfg.car_ip == starter.CAR_IP
+    assert cfg.control_port == starter.CONTROL_PORT
+    assert cfg.rtsp_url == starter.RTSP_URL
+    assert cfg.steering_byte_offset == starter.STEERING_BYTE_OFFSET
+    assert cfg.throttle_byte_offset == starter.THROTTLE_BYTE_OFFSET
+    assert cfg.checksum_byte_offset == starter.CHECKSUM_BYTE_OFFSET
+    assert tuple(cfg.checksum_input_offsets) == tuple(starter.CHECKSUM_INPUT_OFFSETS)
+    assert cfg.steering_center_byte == starter.CENTER
+    assert cfg.steering_min_byte == starter.STEERING_MIN
+    assert cfg.steering_max_byte == starter.STEERING_MAX
+    assert cfg.throttle_stop_byte == starter.THROTTLE_STOP
+
+    for steer in (starter.STEERING_MIN, starter.CENTER, starter.STEERING_MAX, 0x60, 0xA0):
+        for throttle in (starter.THROTTLE_STOP, starter.THROTTLE_FORWARD, 0x98):
+            starter_pkt = bytes(starter.build_packet(steer, throttle))
+            adapter_pkt = build_packet(steer, throttle, cfg)
+            assert adapter_pkt == starter_pkt
+
+
+def test_unified_mode_config_and_factory(tmp_path, monkeypatch) -> None:
+    """Verify MODE=SIMULATION / REAL_CAR / MOCK_HARDWARE env overrides and backend factory."""
+    from src.config import load_config, normalize_mode
+    from src.hardware.factory import create_car_backend
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "MODE=REAL_CAR\nCAR_IP=172.16.11.9\nCONTROL_PORT=23459\nRTSP_URL=rtsp://172.16.11.9/live/ch00_1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MODE", raising=False)
+    monkeypatch.delenv("CAR_IP", raising=False)
+    monkeypatch.delenv("CONTROL_PORT", raising=False)
+    monkeypatch.delenv("RTSP_URL", raising=False)
+
+    cfg = load_config(env_path=env_file)
+    assert cfg.mode == "REAL_CAR"
+    assert cfg.hardware.car_ip == "172.16.11.9"
+    assert cfg.hardware.control_port == 23459
+    assert cfg.hardware.rtsp_url == "rtsp://172.16.11.9/live/ch00_1"
+
+    # OS environment variable overrides .env
+    monkeypatch.setenv("MODE", "SIMULATION")
+    cfg_sim = load_config(env_path=env_file)
+    assert cfg_sim.mode == "SIMULATION"
+
+    backend_sim = create_car_backend(cfg_sim, duration_sec=2.0)
+    try:
+        assert backend_sim.mode == "SIMULATION"
+        assert backend_sim.simulator is not None
+        assert backend_sim.adapter is None
+        assert backend_sim.source is backend_sim.actuator
+    finally:
+        backend_sim.close()
+
+    backend_mock = create_car_backend(cfg_sim, mode="MOCK_HARDWARE", duration_sec=2.0)
+    try:
+        assert backend_mock.mode == "MOCK_HARDWARE"
+        assert backend_mock.is_mock is True
+        assert backend_mock.adapter is not None
+    finally:
+        backend_mock.close()
+
+    with pytest.raises(ValueError):
+        normalize_mode("INVALID_MODE")
+
+
+def test_rtsp_reader_drains_buffered_packets_and_reports_freshness() -> None:
+    """Packets FFmpeg already queued (fast grab) are skipped; only the newest is decoded."""
+
+    class BurstCapture:
+        def __init__(self) -> None:
+            self.produced = 0
+            self.retrieved: list[int] = []
+            self.backlog = 6  # 6 stale packets already queued when reading starts
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, _p: int, _v: float) -> bool:
+            return True
+
+        def get(self, _p: int) -> float:
+            return 30.0
+
+        def grab(self) -> bool:
+            if self.backlog > 0:
+                self.backlog -= 1  # buffered: returns immediately
+            else:
+                time.sleep(0.03)  # live: waits for the network
+            self.produced += 1
+            return True
+
+        def retrieve(self) -> tuple[bool, np.ndarray]:
+            self.retrieved.append(self.produced)
+            return True, np.full((40, 60, 3), min(255, self.produced), dtype=np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    cap = BurstCapture()
+    src = LatestFrameRTSPSource("rtsp://mock/live", stall_timeout_sec=0.5, capture_factory=lambda _u: cap)
+    src.open()
+    try:
+        pkt = src.read()
+        assert pkt is not None
+        # The first decoded frame is the one after the whole stale backlog
+        assert cap.retrieved[0] == 7
+        assert src.stats()["drained_packets"] == 6
+        for _ in range(3):
+            assert src.read() is not None
+        st = src.stats()
+        assert 15.0 < st["capture_fps"] < 45.0
+        assert st["frame_age_ms"] < 40.0
+    finally:
+        src.close()
+
+
+def test_rtsp_low_latency_ffmpeg_options() -> None:
+    opts = LatestFrameRTSPSource.ffmpeg_options("udp")
+    for token in ("rtsp_transport;udp", "fflags;nobuffer", "flags;low_delay", "max_delay;0",
+                  "reorder_queue_size;0", "analyzeduration;0", "probesize;32768", "avioflags;direct"):
+        assert token in opts
+    assert LatestFrameRTSPSource.ffmpeg_options("tcp").startswith("rtsp_transport;tcp|")

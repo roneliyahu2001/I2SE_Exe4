@@ -25,6 +25,7 @@ without the physical car.
 from __future__ import annotations
 
 import socket
+import os
 import threading
 import time
 from collections import deque
@@ -268,6 +269,50 @@ class RCCarAdapter(CarActuator):
             pkt = self._packet
         self._transmit(pkt)
 
+    def send_manual(self, wheel: float, speed: float, reverse: bool = False) -> None:
+        """Send a manual drive command (supports forward, stop, and gentle manual reverse).
+
+        Autonomous ``send()`` remains strictly forward-only per Ex4 rules; this method is only
+        invoked by interactive manual driving (Web App / keyboard) and still enforces E-STOP,
+        steering limits, XOR checksum, and the 20 Hz heartbeat.
+        """
+        with self._lock:
+            now = time.monotonic()
+            self._last_cmd_time = now
+            self._armed = True
+            self._watchdog_tripped = False
+            if self._estop:
+                return
+            w = float(np.clip(float(wheel), 0.0, 100.0))
+            s = float(np.clip(float(speed), 0.0, 100.0))
+            steer_byte = wheel_to_steering_byte(w, self.cfg)
+            if s <= 0.0:
+                thr_byte = int(self.cfg.throttle_stop_byte)
+            elif not reverse:
+                thr_byte = speed_to_throttle_byte(s, self.cfg)
+            else:
+                stop = int(self.cfg.throttle_stop_byte)
+                max_span = max(10, int(self.cfg.throttle_max_byte) - stop)
+                min_span = max(6, int(self.cfg.throttle_min_move_byte) - stop)
+                offset = min_span + (s / 100.0) * max(0, max_span - min_span)
+                thr_byte = int(np.clip(round(stop - offset), 0x40, stop))
+
+            pkt_arr = parse_base_packet(self.cfg.base_packet_hex)
+            pkt_arr[self.cfg.steering_byte_offset] = steer_byte & 0xFF
+            pkt_arr[self.cfg.throttle_byte_offset] = thr_byte & 0xFF
+            pkt_arr[self.cfg.checksum_byte_offset] = xor_checksum(
+                pkt_arr, list(self.cfg.checksum_input_offsets)
+            )
+            pkt = bytes(pkt_arr)
+            self._last_cmd = ControlCommand(
+                wheel=w,
+                speed=s,
+                safety_stop=False,
+                reason="manual_rev" if (reverse and s > 0.0) else "manual",
+            )
+            self._packet = pkt
+        self._transmit(pkt)
+
     def stop(self) -> None:
         with self._lock:
             self._last_cmd = ControlCommand(wheel=50.0, speed=0.0, safety_stop=True, reason="stop")
@@ -406,8 +451,20 @@ class LatestFrameRTSPSource(FrameSource):
         open_timeout_ms: int = 4000,
         nominal_fps: float = 25.0,
         capture_factory: Optional[Callable[[str], cv2.VideoCapture]] = None,
+        transport: str = "udp",
+        drain_fast_grab_ms: float = 4.0,
+        max_drain: int = 8,
     ) -> None:
         self.url = url
+        self.transport = transport if transport in ("udp", "tcp") else "udp"
+        self.drain_fast_grab_sec = max(0.0, float(drain_fast_grab_ms)) / 1000.0
+        self.max_drain = max(0, int(max_drain))
+        # Freshness diagnostics
+        self._frame_t = 0.0           # monotonic time the newest frame was decoded
+        self._cap_fps_ema = 0.0
+        self._last_cap_t = 0.0
+        self._drained_total = 0
+        self._last_age_ms = 0.0
         self.stall_timeout_sec = float(stall_timeout_sec)
         self.open_timeout_ms = int(open_timeout_ms)
         self._nominal_fps = float(nominal_fps)
@@ -424,9 +481,24 @@ class LatestFrameRTSPSource(FrameSource):
         self._size = (640, 360)
         self._fps = nominal_fps
 
-    def _open_capture(self) -> cv2.VideoCapture:
+    # FFmpeg demuxer flags that disable input buffering, probing and reordering delay on the car's
+    # RTSP stream. Applied only if the user has not set OPENCV_FFMPEG_CAPTURE_OPTIONS themselves.
+    LOW_LATENCY_FFMPEG_OPTIONS = (
+        "fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0"
+        "|analyzeduration;0|probesize;32768|avioflags;direct"
+    )
+    _USER_FFMPEG_OPTIONS = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+
+    @classmethod
+    def ffmpeg_options(cls, transport: str) -> str:
+        return f"rtsp_transport;{transport}|{cls.LOW_LATENCY_FFMPEG_OPTIONS}"
+
+    def _open_capture(self, transport: Optional[str] = None) -> cv2.VideoCapture:
         if self._factory is not None:
             return self._factory(self.url)
+        if self._USER_FFMPEG_OPTIONS is None:
+            # OpenCV reads this at every FFmpeg open, so set it right before opening
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = self.ffmpeg_options(transport or self.transport)
         try:
             params = [
                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.open_timeout_ms,
@@ -440,6 +512,13 @@ class LatestFrameRTSPSource(FrameSource):
         if self._thread is not None and self._thread.is_alive():
             return
         cap = self._open_capture()
+        if (cap is None or not cap.isOpened()) and self._factory is None and self.transport == "udp":
+            # Some networks/firewalls drop RTP over UDP: retry over TCP (slightly more latency)
+            if cap is not None:
+                cap.release()
+            cap = self._open_capture("tcp")
+            if cap is not None and cap.isOpened():
+                self.transport = "tcp"
         if cap is None or not cap.isOpened():
             raise RuntimeError(f"Could not open RTSP stream: {self.url}")
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -455,19 +534,62 @@ class LatestFrameRTSPSource(FrameSource):
         self._thread = threading.Thread(target=self._reader_loop, name="rtsp-reader", daemon=True)
         self._thread.start()
 
+    def _grab_newest(self) -> tuple[bool, Optional[np.ndarray]]:
+        """Skip packets FFmpeg already had queued and decode only the newest one.
+
+        A ``grab()`` that returns faster than ``drain_fast_grab_sec`` did not wait for the network,
+        i.e. the packet was already buffered (decoder fell behind / Wi-Fi burst). Keep grabbing
+        until a grab actually waits for a fresh packet, then ``retrieve()`` just that one, so the
+        internal H.264 queue can never build up seconds of lag.
+        """
+        cap = self._cap
+        assert cap is not None
+        if not (hasattr(cap, "grab") and hasattr(cap, "retrieve")):
+            return cap.read()
+        ok = False
+        for i in range(self.max_drain + 1):
+            t0 = time.perf_counter()
+            ok = bool(cap.grab())
+            waited = time.perf_counter() - t0
+            if not ok:
+                break
+            if waited >= self.drain_fast_grab_sec:
+                break  # this packet arrived just now: it is the newest
+            if i < self.max_drain:
+                self._drained_total += 1
+        if not ok:
+            return False, None
+        return cap.retrieve()
+
     def _reader_loop(self) -> None:
         assert self._cap is not None
         while not self._stop.is_set():
-            ok, frame = self._cap.read()
+            ok, frame = self._grab_newest()
             if not ok or frame is None:
                 time.sleep(0.005)
                 continue
+            now = time.monotonic()
             with self._cond:
                 self._frame = frame
+                self._frame_t = now
+                if self._last_cap_t > 0.0:
+                    inst = 1.0 / max(1e-3, now - self._last_cap_t)
+                    self._cap_fps_ema = inst if self._cap_fps_ema <= 0 else 0.1 * inst + 0.9 * self._cap_fps_ema
+                self._last_cap_t = now
                 if self._seq == 0:
                     self._size = (frame.shape[1], frame.shape[0])
                 self._seq += 1
                 self._cond.notify_all()
+
+    def stats(self) -> dict[str, float | int | str]:
+        """Capture freshness diagnostics (for the web status panel / benchmarking)."""
+        with self._cond:
+            return {
+                "transport": self.transport,
+                "capture_fps": round(self._cap_fps_ema, 1),
+                "frame_age_ms": round(self._last_age_ms, 1),
+                "drained_packets": self._drained_total,
+            }
 
     def read(self) -> Optional[FramePacket]:
         # Allow a longer grace period for the very first frame (RTSP handshake / keyframe wait)
@@ -481,6 +603,8 @@ class LatestFrameRTSPSource(FrameSource):
                 self._cond.wait(remaining)
             frame = self._frame
             self._delivered_seq = self._seq
+            # Decode-to-consumer age of the delivered frame (how stale it is when vision gets it)
+            self._last_age_ms = (time.monotonic() - self._frame_t) * 1000.0 if self._frame_t else 0.0
         if frame is None:
             return None
         if (frame.shape[1], frame.shape[0]) != self._size:
@@ -589,7 +713,13 @@ def build_live_stack(
 ) -> tuple[FrameSource, RCCarAdapter, bool]:
     """Create (source, adapter, is_mock). Falls back to mock hardware if the car is unreachable."""
     if not mock:
-        source = LatestFrameRTSPSource(hw_cfg.rtsp_url, stall_timeout_sec=hw_cfg.watchdog_timeout_sec)
+        source = LatestFrameRTSPSource(
+            hw_cfg.rtsp_url,
+            stall_timeout_sec=hw_cfg.watchdog_timeout_sec,
+            transport=getattr(hw_cfg, "rtsp_transport", "udp"),
+            drain_fast_grab_ms=getattr(hw_cfg, "rtsp_drain_fast_grab_ms", 4.0),
+            max_drain=getattr(hw_cfg, "rtsp_max_drain", 8),
+        )
         try:
             source.open()
             adapter = RCCarAdapter(hw_cfg, mock=False)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,46 @@ import yaml
 # Resolve repository root dynamically from this file's location (src/config.py -> repo root)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "default.yaml"
+DEFAULT_ENV_PATH = REPO_ROOT / ".env"
+VALID_MODES = ("SIMULATION", "REAL_CAR", "MOCK_HARDWARE")
+
+
+def normalize_mode(mode: str | None) -> str:
+    """Normalize and validate runtime mode ('SIMULATION', 'REAL_CAR', 'MOCK_HARDWARE')."""
+    if not mode:
+        return "SIMULATION"
+    norm = str(mode).strip().upper().replace("-", "_")
+    aliases = {
+        "SIM": "SIMULATION",
+        "SIMULATOR": "SIMULATION",
+        "REAL": "REAL_CAR",
+        "CAR": "REAL_CAR",
+        "LIVE": "REAL_CAR",
+        "MOCK": "MOCK_HARDWARE",
+    }
+    norm = aliases.get(norm, norm)
+    if norm not in VALID_MODES:
+        raise ValueError(f"Invalid MODE '{mode}'. Expected one of {VALID_MODES}.")
+    return norm
+
+
+def _read_dotenv(env_path: Path) -> dict[str, str]:
+    """Parse a simple KEY=VALUE .env file without requiring third-party packages."""
+    values: dict[str, str] = {}
+    if not env_path.exists():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
 
 
 @dataclass
@@ -19,6 +60,12 @@ class VisionConfig:
     proc_height: int = 360
     roi_top_frac: float = 0.50
     roi_bottom_frac: float = 0.98
+    roi_side_margin_frac: float = 0.0  # Optional symmetric side crop before IPM
+    neutral_white_balance: bool = True  # Gray-world cast removal on the cropped BEV road
+    opencv_threads: int = 1  # cv2.setNumThreads for the vision hot path (0 = OpenCV default)
+    colored_surface: bool = True  # Auto-detect colored mats (pink/red/blue) with black markings
+    colored_surface_min_chroma: float = 20.0  # Lab chroma of the road zone that marks a colored mat
+    colored_surface_hysteresis: float = 6.0  # Exit colored-mat mode below min_chroma - hysteresis
     polarity_mode: str = "auto"  # "auto" | "dark_road" | "light_road"
     auto_light_road_v_thresh: int = 135
     road_max_saturation: int = 75
@@ -49,13 +96,27 @@ class ControlConfig:
     max_integral: float = 0.25
     max_wheel_delta_per_step: float = 14.0
     wheel_ema_alpha: float = 0.58
-    speed_min_cruise: float = 24.0
+    speed_min_cruise: float = 20.0
     speed_max_straight: float = 84.0
     curvature_slowdown_gain: float = 75.0
     steering_slowdown_gain: float = 1.60
     min_confidence_to_drive: float = 0.22
     low_confidence_crawl_speed: float = 18.0
     lost_lane_stop_frames: int = 10
+    # Proactive braking on the far-field bearing (turn seen at the lookahead before steering builds)
+    heading_slowdown_gain: float = 22.0
+    # Asymmetric speed filter: brake fast, accelerate gradually (speed % per frame @ 30 fps)
+    speed_brake_alpha: float = 0.85
+    speed_accel_per_step: float = 2.2
+    # Turn memory / commitment across blurred, glared or lost frames
+    turn_memory_enabled: bool = True
+    turn_confirm_frames: int = 4        # consecutive confident same-direction turn frames to latch
+    turn_threshold_wheel: float = 9.0   # |wheel - 50| that counts as a turn
+    turn_release_wheel: float = 5.0     # |wheel - 50| that counts as a confirmed straight exit
+    turn_release_frames: int = 2        # confident straight frames needed to release the latch
+    turn_hold_frames: int = 15          # max frames the latch survives without a confident frame
+    turn_memory_conf: float = 0.45      # frames below this (or bev_hold/none) are "bad"
+    turn_hold_speed: float = 26.0       # speed cap while steering on memory
 
 
 @dataclass
@@ -88,8 +149,13 @@ class HardwareConfig:
     steering_trim: float = 0.0
     throttle_stop_byte: int = 128
     throttle_min_move_byte: int = 134
-    throttle_max_byte: int = 168
+    throttle_max_byte: int = 154
     pulse_test_duration_sec: float = 0.35
+    # Live camera latency: RTSP transport ("udp" with automatic TCP retry, or "tcp") and the
+    # stale-packet drain (a grab() returning faster than this was already buffered -> skip it)
+    rtsp_transport: str = "udp"
+    rtsp_drain_fast_grab_ms: float = 4.0
+    rtsp_max_drain: int = 8
 
 
 @dataclass
@@ -116,11 +182,13 @@ class WebConfig:
     host: str = "0.0.0.0"
     port: int = 8000
     stream_fps: int = 25
-    jpeg_quality: int = 80
+    jpeg_quality: int = 65
+    stream_width: int = 640
 
 
 @dataclass
 class AppConfig:
+    mode: str = "SIMULATION"
     vision: VisionConfig = field(default_factory=VisionConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
@@ -137,16 +205,37 @@ def _populate_dataclass(cls: type, data: dict[str, Any] | None) -> Any:
     return cls(**filtered)
 
 
-def load_config(path: str | Path | None = None) -> AppConfig:
-    """Load configuration from YAML, falling back to default.yaml."""
+def _apply_env_overrides(cfg: AppConfig, env_path: Path | None = None) -> AppConfig:
+    """Overlay .env file values and OS environment variables (OS env wins over .env)."""
+    dotenv_vals = _read_dotenv(env_path or DEFAULT_ENV_PATH)
+
+    def get_env(name: str) -> str | None:
+        return os.environ.get(name, dotenv_vals.get(name))
+
+    if (mode_val := get_env("MODE")) is not None:
+        cfg.mode = normalize_mode(mode_val)
+    if (car_ip := get_env("CAR_IP")) is not None and car_ip.strip():
+        cfg.hardware.car_ip = car_ip.strip()
+    if (ctrl_port := get_env("CONTROL_PORT")) is not None and ctrl_port.strip():
+        cfg.hardware.control_port = int(ctrl_port.strip())
+    if (rtsp_url := get_env("RTSP_URL")) is not None and rtsp_url.strip():
+        cfg.hardware.rtsp_url = rtsp_url.strip()
+    if (sim_track := get_env("SIM_TRACK")) is not None and sim_track.strip():
+        cfg.simulator.default_track = sim_track.strip()
+    return cfg
+
+
+def load_config(path: str | Path | None = None, env_path: Path | None = None) -> AppConfig:
+    """Load configuration from YAML, then apply .env and OS environment overrides."""
     cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
     if not cfg_path.is_absolute():
         cfg_path = REPO_ROOT / cfg_path
     if not cfg_path.exists():
-        return AppConfig()
+        return _apply_env_overrides(AppConfig(), env_path=env_path)
     with cfg_path.open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
-    return AppConfig(
+    cfg = AppConfig(
+        mode=normalize_mode(raw.get("mode", "SIMULATION")),
         vision=_populate_dataclass(VisionConfig, raw.get("vision")),
         control=_populate_dataclass(ControlConfig, raw.get("control")),
         recording=_populate_dataclass(RecordingConfig, raw.get("recording")),
@@ -154,6 +243,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         simulator=_populate_dataclass(SimulatorConfig, raw.get("simulator")),
         web=_populate_dataclass(WebConfig, raw.get("web")),
     )
+    return _apply_env_overrides(cfg, env_path=env_path)
 
 
 def resolve_repo_path(path: str | Path) -> Path:

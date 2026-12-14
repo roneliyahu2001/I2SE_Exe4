@@ -29,6 +29,37 @@ from src.config import VisionConfig
 from src.interfaces import LaneDetection, LaneDetector
 
 
+_HAS_STACK_BLUR = hasattr(cv2, "stackBlur")
+
+
+def _local_background(gray: np.ndarray) -> np.ndarray:
+    """Smooth local-luminance background for top-hat / black-hat lane contrast.
+
+    ``cv2.stackBlur(25)`` matches ``GaussianBlur(35x35, sigma~5.9)`` within ~0.8 gray levels on
+    average while running ~8x faster on the 240x240 BEV (falls back to the Gaussian if absent).
+    """
+    if _HAS_STACK_BLUR:
+        return cv2.stackBlur(gray, (25, 25))
+    return cv2.GaussianBlur(gray, (35, 35), 0)
+
+
+def _ge(img: np.ndarray, c: float) -> np.ndarray:
+    """uint8 mask (0/255) of ``img >= c`` via a single SIMD ``cv2.threshold`` pass."""
+    return cv2.threshold(img, math.ceil(c) - 1, 255, cv2.THRESH_BINARY)[1]
+
+
+def _le(img: np.ndarray, c: float) -> np.ndarray:
+    """uint8 mask (0/255) of ``img <= c``."""
+    return cv2.threshold(img, math.floor(c), 255, cv2.THRESH_BINARY_INV)[1]
+
+
+def _and(*masks: np.ndarray) -> np.ndarray:
+    out = masks[0]
+    for m in masks[1:]:
+        out = cv2.bitwise_and(out, m)
+    return out
+
+
 @dataclass
 class _BEVWindowSample:
     y_bev: float
@@ -50,6 +81,11 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         self.cfg = config or VisionConfig()
         self._proc_w = int(self.cfg.proc_width)
         self._proc_h = int(self.cfg.proc_height)
+        # OpenCV's default worker pool (one thread per core) costs more in fork/join overhead
+        # than it saves on 240x240 BEV images: a small pool cuts mean latency ~35% on 16 cores.
+        n_threads = int(getattr(self.cfg, "opencv_threads", 0) or 0)
+        if n_threads > 0 and cv2.getNumThreads() != n_threads:
+            cv2.setNumThreads(n_threads)
 
         # Precompute IPM homography (FPV near/mid-field trapezoid <-> 240x240 top-down BEV)
         # Strictly crops below the ~52% camera horizon (starts at y = 0.56*H) to reject
@@ -57,6 +93,17 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         self._M, self._M_inv, self._bev_fov_mask = self._build_ipm_matrices(
             self._proc_w, self._proc_h
         )
+
+        # Early ROI band (proc-resolution rows/cols) actually needed by the IPM trapezoid. Only this
+        # band of the incoming frame is ever resized/warped: the ceiling, walls and classroom clutter
+        # above the horizon are never touched (no full-frame resize, no frame.copy()).
+        self._band_rows, self._band_cols = self._compute_roi_band(self._proc_w, self._proc_h)
+        self._band_cache: dict[tuple[int, int], tuple[tuple[int, int, int, int], tuple[int, int], np.ndarray]] = {}
+        self._wb_gains = np.ones(3, dtype=np.float32)
+        self._wb_seeded = False
+        # Colored-mat surface model (e.g. pink/red/blue foam mats with black borders & dashes)
+        self._surf_lab: Optional[np.ndarray] = None
+        self._surf_colored: bool = False
 
         # Persistent stateful tracker (Kalman filter on BEV curve state [c0, c1, c2])
         self._ema_v_med: Optional[float] = None
@@ -79,6 +126,81 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         self._ema_lat = 0.0
         self._ema_head = 0.0
         self._ema_curv = 0.0
+        self._wb_gains = np.ones(3, dtype=np.float32)
+        self._wb_seeded = False
+        self._surf_lab = None
+        self._surf_colored = False
+
+    def _compute_roi_band(self, w: int, h: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        """Rows/cols (proc resolution) covering the IPM trapezoid plus a 2px interpolation guard."""
+        y_top = float(np.clip(max(self.cfg.roi_top_frac + 0.06, 0.56), 0.52, 0.68) * h)
+        y_bot = float(np.clip(self.cfg.roi_bottom_frac, 0.90, 1.0) * h)
+        r0 = max(0, int(math.floor(y_top)) - 2)
+        r1 = min(h, int(math.ceil(y_bot)) + 2)
+        side = float(np.clip(getattr(self.cfg, "roi_side_margin_frac", 0.0), 0.0, 0.15))
+        c0 = max(0, int(math.floor(side * w)))
+        c1 = min(w, w - c0)
+        return (r0, r1), (c0, c1)
+
+    def _band_mapping(
+        self, orig_w: int, orig_h: int
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int], np.ndarray]:
+        """Cached (orig crop box, resized band size, band->BEV homography) for an input frame size."""
+        key = (orig_w, orig_h)
+        cached = self._band_cache.get(key)
+        if cached is not None:
+            return cached
+        pw, ph = self._proc_w, self._proc_h
+        (r0, r1), (c0, c1) = self._band_rows, self._band_cols
+        ky, kx = orig_h / float(ph), orig_w / float(pw)
+        oy0, oy1 = int(math.floor(r0 * ky)), min(orig_h, int(math.ceil(r1 * ky)))
+        ox0, ox1 = int(math.floor(c0 * kx)), min(orig_w, int(math.ceil(c1 * kx)))
+        bh = max(2, int(round((oy1 - oy0) / ky)))
+        bw = max(2, int(round((ox1 - ox0) / kx)))
+        # Exact pixel-center mapping: band pixel (b) -> original pixel -> proc pixel (p)
+        ay = ((oy1 - oy0) / float(bh)) / ky
+        ax = ((ox1 - ox0) / float(bw)) / kx
+        ty = (oy0 + 0.5 * (oy1 - oy0) / float(bh)) / ky - 0.5
+        tx = (ox0 + 0.5 * (ox1 - ox0) / float(bw)) / kx - 0.5
+        T = np.array([[ax, 0.0, tx], [0.0, ay, ty], [0.0, 0.0, 1.0]], dtype=np.float64)
+        M_band = (self._M.astype(np.float64) @ T).astype(np.float64)
+        entry = ((oy0, oy1, ox0, ox1), (bw, bh), M_band)
+        self._band_cache[key] = entry
+        return entry
+
+    def _neutralize_color_cast(self, bev: np.ndarray) -> np.ndarray:
+        """Gray-world white balance on near-neutral road pixels of the cropped BEV.
+
+        Removes ambient color tint (warm classroom lights, blue daylight, camera AWB drift) so the
+        luminance/chroma thresholds see a neutral surface. Gains are EMA-smoothed and bounded,
+        costing ~0.1 ms on the 240x240 BEV.
+        """
+        patch = bev[110:235:2, 45:195:2].reshape(-1, 3).astype(np.float32)
+        if patch.size == 0:
+            return bev
+        mx = patch.max(axis=1)
+        mn = patch.min(axis=1)
+        # BRIGHT near-neutral references only (the white board itself), selected by RELATIVE chroma
+        # so a strongly tinted board still counts while turf, sand, curbs and barriers do not.
+        # Correction is applied only when such a surface DOMINATES the near field (>= 25%): on dark
+        # mats the few white dashes/curbs are too sparse for a reliable estimate, and correcting
+        # by dark asphalt would push white dashes into high chroma, so gains relax back to 1.
+        bright_neutral = ((mx - mn) <= 0.36 * mx + 6.0) & (mx >= 110.0)
+        sel = patch[bright_neutral]
+        if sel.shape[0] >= 0.25 * patch.shape[0]:
+            means = sel.mean(axis=0)
+            gains = np.clip(float(means.mean()) / np.maximum(means, 1.0), 0.75, 1.33).astype(np.float32)
+            if not self._wb_seeded:
+                self._wb_gains = gains
+                self._wb_seeded = True
+            else:
+                self._wb_gains = 0.25 * gains + 0.75 * self._wb_gains
+        else:
+            self._wb_gains = 0.25 * np.ones(3, dtype=np.float32) + 0.75 * self._wb_gains
+        g = self._wb_gains
+        if float(np.max(np.abs(g - 1.0))) < 0.02:
+            return bev
+        return cv2.transform(bev, np.diag(g).astype(np.float32))
 
     def _build_ipm_matrices(
         self, w: int, h: int
@@ -119,30 +241,52 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         orig_h, orig_w = frame.shape[:2]
         pw, ph = self._proc_w, self._proc_h
 
-        if orig_w != pw or orig_h != ph:
-            small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_LINEAR)
-        else:
-            small = frame
-
-        # 1. Warp strictly near/mid-field drivable road into 240x240 top-down Bird's-Eye View
+        # 1. Aggressive early ROI crop: slice (zero-copy view) only the near/mid-field road band
+        #    below the horizon, resize just that band, then warp it into the 240x240 BEV.
+        (oy0, oy1, ox0, ox1), (bw, bh), M_band = self._band_mapping(orig_w, orig_h)
+        band = frame[oy0:oy1, ox0:ox1]
+        if band.shape[1] != bw or band.shape[0] != bh:
+            band = cv2.resize(band, (bw, bh), interpolation=cv2.INTER_LINEAR)
         bev = cv2.warpPerspective(
-            small,
-            self._M,
+            band,
+            M_band,
             (self.BEV_W, self.BEV_H),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=(0, 0, 0),
         )
+        # Colored-mat surface model is measured on the RAW BEV (before cast removal, which would
+        # otherwise wash the mat's own color out); white balance is only for neutral boards.
+        surface_colored = False
+        if getattr(self.cfg, "colored_surface", True) and self.cfg.polarity_mode != "dark_road":
+            surface_colored = self._update_surface_model(bev)
+        if getattr(self.cfg, "neutral_white_balance", True) and not surface_colored:
+            bev = self._neutralize_color_cast(bev)
 
+        # Neutral luminance channel (lighting-invariant contrast is taken against a local
+        # background inside the segmenters: white top-hat on dark mats / black-hat on boards)
         gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
-        val = np.max(bev, axis=2)
-        min_ch = np.min(bev, axis=2)
+        b_ch, g_ch, r_ch = cv2.split(bev)
+        val = cv2.max(cv2.max(b_ch, g_ch), r_ch)
+        min_ch = cv2.min(cv2.min(b_ch, g_ch), r_ch)
         # RGB absolute chroma (max - min) stays tiny on low-light charcoal asphalt even when HSV S spikes!
-        chroma = (val.astype(np.int16) - min_ch.astype(np.int16)).astype(np.uint8)
+        chroma = cv2.subtract(val, min_ch)
         gray_blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
         # 2. Polarity auto-detection in BEV near-field
         polarity, v_med = self._determine_polarity(val, chroma)
+
+        # 2b. Colored mat (pink/red/blue foam with black borders + dashes): the road itself is
+        #     saturated, so the neutral-chroma surface tests would classify it as a barrier wall.
+        #     Learn the surface color under the bumper and segment it as a light road whose board
+        #     mask is "same color as the surface" instead of "neutral white".
+        board_override: Optional[np.ndarray] = None
+        if surface_colored:
+            polarity = "light_road"
+            y0, y1 = self._SURF_ROWS
+            x0, x1 = self._SURF_COLS
+            v_med = float(np.median(gray[y0:y1, x0:x1]))
+            board_override = self._colored_surface_mask(bev)
 
         # 3. Barrier-bounded ego drivable corridor + validated dash mask in BEV
         anchor_x = float(self._kf_state[0]) if self._kf_state is not None else (self.BEV_W * 0.5)
@@ -154,7 +298,7 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             )
         else:
             ego_corridor, dash_mask, dash_centroids = self._segment_light_road_bev(
-                gray_blur, val, chroma, v_med, anchor_x
+                gray_blur, val, chroma, v_med, anchor_x, board_override
             )
 
         # 4. Unified continuous centerline likelihood map:
@@ -186,8 +330,11 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         else:
             self._lost_count += 1
             if self._kf_state is not None and self._lost_count <= self.cfg.hold_frames_on_loss:
-                # Coast smoothly with gentle curvature decay toward straight
-                self._kf_state[2] *= 0.90
+                # Coast on the tracked curve. During the first few lost frames (blur / glare in the
+                # middle of a turn) keep heading & curvature intact so the turn is completed; only
+                # longer losses decay gently toward straight.
+                if self._lost_count > 3:
+                    self._kf_state[2] *= 0.90
                 state = self._kf_state.copy()
                 decay = max(0.15, 1.0 - self._lost_count / (self.cfg.hold_frames_on_loss + 1.0))
                 confidence = 0.28 * decay
@@ -286,6 +433,7 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             lane_width_px=lane_width_px,
             confidence=float(np.clip(confidence, 0.0, 1.0)),
             detected_polarity=polarity,
+            surface_colored=surface_colored,
             detection_mode=mode,
             latency_ms=latency_ms,
         )
@@ -299,8 +447,16 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         patch_v = val[110:235, 45:195]
         patch_c = chroma[110:235, 45:195]
         patch_f = self._bev_fov_mask[110:235, 45:195]
-        neutral = patch_v[(patch_c <= 48) & (patch_f > 0)]
-        v_med = float(np.median(neutral)) if neutral.size >= 80 else float(np.median(patch_v))
+        in_fov = patch_f > 0
+        neutral = patch_v[(patch_c <= 48) & in_fov]
+        n_fov = int(np.count_nonzero(in_fov))
+        if neutral.size >= 80 and neutral.size >= 0.35 * n_fov:
+            v_med = float(np.median(neutral))
+        else:
+            # Neutral pixels are a minority: the road itself is colored and the neutral pixels
+            # are just its dark markings. Measuring only them (v_med ~40) would call a bright
+            # colored mat with black dashes a dark road; use the whole road's brightness instead.
+            v_med = float(np.median(patch_v[in_fov])) if n_fov >= 80 else float(np.median(patch_v))
 
         if self._ema_v_med is None:
             self._ema_v_med = v_med
@@ -321,6 +477,61 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
 
         return self._last_polarity, self._ema_v_med
 
+    # Near/mid-field road zone in BEV used as the road-surface color reference. Wide enough that
+    # a thick black dash under the bumper is a small minority; dark strokes are excluded anyway.
+    _SURF_ROWS = (150, 236)
+    _SURF_COLS = (60, 180)
+
+    def _update_surface_model(self, bev: np.ndarray) -> bool:
+        """EMA Lab color of the surface right under the bumper; True while it is a colored mat.
+
+        Measured with this sampler (EMA): neutral surfaces (charcoal asphalt, white foam board,
+        gray floor, both reference videos) peak at Lab chroma 17.4; the real pink mat never
+        drops below ~30 while on the mat. Entry 20 / exit 14 separates them with margin.
+        """
+        y0, y1 = self._SURF_ROWS
+        x0, x1 = self._SURF_COLS
+        lab_img = cv2.cvtColor(bev[y0:y1:2, x0:x1:2], cv2.COLOR_BGR2LAB)
+        lab = lab_img.reshape(-1, 3)
+        # Drop black dashes/borders (and the black out-of-FOV border): keep pixels brighter than
+        # 60% of the 75th luminance percentile, so markings never bias the surface estimate.
+        l_img = lab_img[:, :, 0]
+        l_vals = lab[:, 0]
+        l_thr = max(30.0, 0.6 * float(np.percentile(l_vals, 75)))
+        bright = l_img >= l_thr
+        # The bright pixels only describe the ROAD when they are the majority of the zone AND of
+        # the bumper footprint (the car sits on the road). On a dark mat the bright minority is
+        # grass / sand / curbs at the lane edges and must never be learned as the surface.
+        core = bright[25:, 18:42]  # BEV rows ~200-236, cols ~96-144 (sub-sampled grid)
+        if bright.mean() >= 0.5 and core.mean() >= 0.5:
+            med = np.median(lab[bright.reshape(-1)], axis=0).astype(np.float32)
+            self._surf_lab = med if self._surf_lab is None else 0.3 * med + 0.7 * self._surf_lab
+        elif self._surf_lab is not None:
+            # Not a bright road surface: relax the chromaticity toward neutral so the latch releases
+            neutral = np.array([self._surf_lab[0], 128.0, 128.0], dtype=np.float32)
+            self._surf_lab = 0.7 * self._surf_lab + 0.3 * neutral
+        else:
+            return self._surf_colored
+
+        L, a, b = (float(v) for v in self._surf_lab)
+        c = math.hypot(a - 128.0, b - 128.0)
+        c_on = float(getattr(self.cfg, "colored_surface_min_chroma", 20.0))
+        if not self._surf_colored and c >= c_on and L >= 70.0:
+            self._surf_colored = True
+        elif self._surf_colored and (c < c_on - float(getattr(self.cfg, "colored_surface_hysteresis", 6.0)) or L < 55.0):
+            self._surf_colored = False
+        return self._surf_colored
+
+    def _colored_surface_mask(self, bev: np.ndarray) -> np.ndarray:
+        """Pixels whose Lab chromaticity matches the learned colored-mat surface (lighting-robust)."""
+        lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        L_ref, a_ref, b_ref = (float(v) for v in self._surf_lab)
+        c_ref = math.hypot(a_ref - 128.0, b_ref - 128.0)
+        dist = cv2.add(cv2.absdiff(a_ch, int(round(a_ref))), cv2.absdiff(b_ch, int(round(b_ref))))
+        tol = max(12.0, 0.6 * c_ref)
+        return _and(_le(dist, tol), _ge(l_ch, 0.45 * L_ref), self._bev_fov_mask)
+
     def _segment_dark_road_bev(
         self,
         gray_blur: np.ndarray,
@@ -331,30 +542,29 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
     ) -> tuple[np.ndarray, np.ndarray, list[tuple[float, float]]]:
         """Segment barrier-bounded ego asphalt and neutral-white asphalt-flanked dashes in BEV."""
         # 1. Colored barriers (red curbs, yellow/tan tire walls, green grass, blue borders)
-        color_barrier = ((chroma >= 44) & (val >= 54) & (self._bev_fov_mask > 0)).astype(
-            np.uint8
-        ) * 255
+        fov = self._bev_fov_mask
+        color_barrier = _and(_ge(chroma, 44), _ge(val, 54), fov)
         near_color = cv2.dilate(
             color_barrier, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         )
 
         # 2. Local contrast neutral-white markings
-        local_bg = cv2.GaussianBlur(gray_blur, (35, 35), 0)
+        local_bg = _local_background(gray_blur)
         contrast = cv2.subtract(gray_blur, local_bg)
-        white_raw = (
-            (contrast >= max(16, self.cfg.dash_contrast_thresh - 4))
-            & (chroma <= 42)
-            & (gray_blur >= max(86, int(v_med + 25)))
-            & (color_barrier == 0)
-            & (self._bev_fov_mask > 0)
-        ).astype(np.uint8) * 255
+        white_raw = _and(
+            _ge(contrast, max(16, self.cfg.dash_contrast_thresh - 4)),
+            _le(chroma, 42),
+            _ge(gray_blur, max(86, int(v_med + 25))),
+            cv2.bitwise_not(color_barrier),
+            fov,
+        )
         white_raw = cv2.morphologyEx(
             white_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         )
 
         # 3. Classify white blobs into white_curb_wall vs. candidate centerline dashes
         n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(white_raw, connectivity=8)
-        white_curb_wall = np.zeros_like(white_raw)
+        curb_lut = np.zeros(max(1, n_lbl), dtype=np.uint8)
         cand_blobs: list[tuple[int, int, int, int, int, float, float]] = []  # lbl, x, y, w, h, cx, cy
 
         for lbl in range(1, n_lbl):
@@ -369,14 +579,19 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
                 continue
 
             # Any long continuous white strip OR white block touching a red/yellow/green barrier is a CURB!
-            comp_mask = labels == lbl
-            touches_color = float(np.mean(near_color[comp_mask] > 0)) > 0.20
             diag = math.hypot(bw, bh)
-            is_curb = touches_color or bw > 40 or bh > 72 or diag > 74 or area > 1600
+            is_curb = bw > 40 or bh > 72 or diag > 74 or area > 1600
+            if not is_curb:
+                comp_mask = labels[y : y + bh, x : x + bw] == lbl  # bbox-local (no full-frame scan)
+                touches_color = (
+                    np.count_nonzero(near_color[y : y + bh, x : x + bw][comp_mask]) > 0.20 * area
+                )
+                is_curb = touches_color
             if is_curb:
-                white_curb_wall[comp_mask] = 255
+                curb_lut[lbl] = 255
             else:
                 cand_blobs.append((lbl, x, y, bw, bh, cx, cy))
+        white_curb_wall = curb_lut[labels]
 
         # 4. Watertight hard walls & flood-filled ego asphalt corridor
         # Separate true_walls (real curbs/barriers) from FOV border so sharp corner exits stay open!
@@ -387,14 +602,14 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         hard_walls = cv2.bitwise_or(true_walls, cv2.bitwise_not(self._bev_fov_mask))
 
         asphalt_v_hi = max(112.0, min(155.0, v_med + 58.0))
-        is_asphalt = (chroma <= 48) & (val <= asphalt_v_hi)
-        is_dash_px = (white_raw > 0) & (white_curb_wall == 0)
-        drivable = ((is_asphalt | is_dash_px) & (hard_walls == 0)).astype(np.uint8) * 255
+        is_asphalt = _and(_le(chroma, 48), _le(val, asphalt_v_hi))
+        is_dash_px = cv2.bitwise_and(white_raw, cv2.bitwise_not(white_curb_wall))
+        drivable = cv2.bitwise_and(cv2.bitwise_or(is_asphalt, is_dash_px), cv2.bitwise_not(hard_walls))
 
         ego_corridor = self._flood_select_ego_corridor(drivable, anchor_x, color_barrier)
 
         # 5. Validate centerline dashes: strictly inside ego_corridor, asphalt-flanked, not checkered
-        dash_mask = np.zeros_like(white_raw)
+        dash_lut = np.zeros(max(1, n_lbl), dtype=np.uint8)
         dash_centroids: list[tuple[float, float]] = []
         valid_blobs: list[tuple[int, int, int, int, int, float, float]] = []
         asphalt_flank_v = max(100.0, min(145.0, v_med + 46.0))
@@ -416,7 +631,11 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
                 fv = val[y : y + bh, fx0:fx1]
                 fc = chroma[y : y + bh, fx0:fx1]
                 fw = hard_walls[y : y + bh, fx0:fx1]
-                if float(np.mean((fv <= asphalt_flank_v) & (fc <= 50))) < 0.45 or float(np.mean(fw > 0)) > 0.40:
+                n_px = fv.size
+                if (
+                    np.count_nonzero((fv <= asphalt_flank_v) & (fc <= 50)) < 0.45 * n_px
+                    or np.count_nonzero(fw) > 0.40 * n_px
+                ):
                     flank_ok = False
                     break
             if flank_ok:
@@ -428,9 +647,10 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             same_row = [b for b in valid_blobs if abs(b[6] - cy) <= 12.0]
             if len(same_row) >= 4:
                 continue
-            dash_mask[labels == lbl] = 255
+            dash_lut[lbl] = 255
             dash_centroids.append((cx, cy))
 
+        dash_mask = dash_lut[labels]
         return ego_corridor, dash_mask, dash_centroids
 
     def _segment_light_road_bev(
@@ -440,13 +660,22 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         chroma: np.ndarray,
         v_med: float,
         anchor_x: float,
+        board_override: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray, list[tuple[float, float]]]:
         """Segment barrier-bounded ego lane inside white foam board + black centerline dashes in BEV."""
-        # 1. White foam board surface mask (eliminates dark glossy classroom floor, chairs, shoes)
-        v_lo = max(96.0, min(155.0, v_med - 54.0))
-        board_raw = ((chroma <= 50) & (val >= v_lo) & (self._bev_fov_mask > 0)).astype(np.uint8) * 255
+        # 1. White foam board surface mask (eliminates dark glossy classroom floor, chairs, shoes);
+        #    a colored mat supplies its own same-color surface mask instead.
+        if board_override is not None:
+            # Same-color mask already excludes the black borders: close only speckle so the thin
+            # solid borders stay watertight walls (dashes become interior holes, refilled below).
+            board_raw = board_override
+            close_k = 3
+        else:
+            v_lo = max(96.0, min(155.0, v_med - 54.0))
+            board_raw = _and(_le(chroma, 50), _ge(val, v_lo), self._bev_fov_mask)
+            close_k = 15
         board_closed = cv2.morphologyEx(
-            board_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+            board_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
         )
         board_mask = self._flood_select_ego_corridor(board_closed, anchor_x, None)
 
@@ -456,21 +685,28 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
         )
         if np.count_nonzero(inner_board) < 0.05 * self.BEV_W * self.BEV_H:
             inner_board = board_mask
+        if board_override is not None:
+            # Colored mat: search strokes anywhere on/next to the mat so the solid borders are seen
+            # full-length (and classified as walls) instead of clipped into dash-sized fragments.
+            inner_board = cv2.bitwise_and(
+                cv2.dilate(board_closed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))),
+                self._bev_fov_mask,
+            )
 
-        local_bg = cv2.GaussianBlur(gray_blur, (35, 35), 0)
+        local_bg = _local_background(gray_blur)
         contrast = cv2.subtract(local_bg, gray_blur)
-        dark_raw = (
-            (contrast >= max(15, self.cfg.dash_contrast_thresh - 5))
-            & (gray_blur <= min(172, int(v_med - 18)))
-            & (inner_board > 0)
-        ).astype(np.uint8) * 255
+        dark_raw = _and(
+            _ge(contrast, max(15, self.cfg.dash_contrast_thresh - 5)),
+            _le(gray_blur, min(172, int(v_med - 18))),
+            inner_board,
+        )
         dark_raw = cv2.morphologyEx(
             dark_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         )
 
         # 3. Separate long continuous solid black outer lane borders from compact centerline dashes in BEV
         n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(dark_raw, connectivity=8)
-        border_wall = np.zeros_like(dark_raw)
+        border_lut = np.zeros(max(1, n_lbl), dtype=np.uint8)
         cand_blobs: list[tuple[int, float, float]] = []
 
         for lbl in range(1, n_lbl):
@@ -486,18 +722,37 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             fill_ratio = area / max(1.0, float(bw * bh))
             # In 240x240 BEV, solid outer lane lines span long arcs (diag > 62 or bh > 66 or bw > 44)
             # while discrete centerline dashes are compact strokes (~6-22px wide, 15-50px tall)
-            is_solid_border = (
-                (diag > 62.0 and fill_ratio < 0.50)
-                or (bh > 68 and bw > 14)
-                or (bw > 44 and fill_ratio < 0.50)
-                or area > 1600
-            )
+            if board_override is not None:
+                # Colored mat (real course): borders are long (>90 px) or very sparse in their
+                # bbox (slanted/curved thin line, fill 0.06-0.09 measured). The thick near dash
+                # under the bumper is up to ~75 px long with fill >= 0.4 and must stay a dash,
+                # otherwise it walls off half the lane.
+                is_solid_border = max(bw, bh) > 90 or area > 1600 or (diag > 62.0 and fill_ratio < 0.25)
+            else:
+                is_solid_border = (
+                    (diag > 62.0 and fill_ratio < 0.50)
+                    or (bh > 68 and bw > 14)
+                    or (bw > 44 and fill_ratio < 0.50)
+                    or area > 1600
+                )
             if is_solid_border:
-                border_wall[labels == lbl] = 255
+                border_lut[lbl] = 255
             else:
                 cand_blobs.append((lbl, cx, cy))
+        if board_override is not None and int(np.count_nonzero(border_lut)) >= 3:
+            cand_blobs.extend(self._demote_flanked_centerline(labels, stats, centroids, border_lut))
+        border_wall = border_lut[labels]
+        if board_override is not None and border_lut.any():
+            border_wall = self._extend_borders_upward(border_wall, labels, stats, border_lut)
 
         # 4. Barrier-bounded ego lane flood-fill: solid black outer lane borders form watertight walls!
+        if board_override is not None and cand_blobs:
+            # A thick dash right under the bumper touches the BEV bottom edge, so hole-filling
+            # never closes it: it would split the lane and the car would track one half of it.
+            # Dash-shaped strokes are road (the centerline), so they join the drivable surface.
+            cand_lut = np.zeros(max(1, n_lbl), dtype=np.uint8)
+            cand_lut[[lbl for lbl, _, _ in cand_blobs]] = 255
+            board_mask = cv2.bitwise_or(board_mask, cand_lut[labels])
         if np.count_nonzero(border_wall) > 0:
             walls = cv2.dilate(
                 border_wall, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -512,16 +767,82 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             ego_corridor = board_mask
 
         # 5. Keep ONLY discrete black dashes strictly inside the barrier-bounded ego_corridor
-        dash_mask = np.zeros_like(dark_raw)
+        dash_lut = np.zeros(max(1, n_lbl), dtype=np.uint8)
         dash_centroids: list[tuple[float, float]] = []
         for lbl, cx, cy in cand_blobs:
             cxi = int(np.clip(round(cx), 0, self.BEV_W - 1))
             cyi = int(np.clip(round(cy), 0, self.BEV_H - 1))
             if ego_corridor[cyi, cxi] > 0 and border_wall[cyi, cxi] == 0:
-                dash_mask[labels == lbl] = 255
+                dash_lut[lbl] = 255
                 dash_centroids.append((cx, cy))
 
+        dash_mask = dash_lut[labels]
         return ego_corridor, dash_mask, dash_centroids
+
+    @staticmethod
+    def _demote_flanked_centerline(
+        labels: np.ndarray, stats: np.ndarray, centroids: np.ndarray, border_lut: np.ndarray
+    ) -> list[tuple[int, float, float]]:
+        """A long dark stroke with solid borders on BOTH sides is the (merged) centerline.
+
+        On the real course the thick near dash under the bumper often merges with the next dash
+        into one stroke long enough to look like a border. Walled off, it splits the lane and
+        the car tracks one half of it. Strokes flanked left AND right (on shared rows) by other
+        border strokes are returned to the dash candidates and removed from ``border_lut``.
+        """
+        rows_x: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for lbl in np.flatnonzero(border_lut):
+            x, y, bw, bh = (int(v) for v in stats[lbl, :4])
+            sub = labels[y : y + bh, x : x + bw] == lbl
+            cnt = sub.sum(axis=1)
+            ok = cnt > 0
+            mean_x = (sub * np.arange(x, x + bw)).sum(axis=1)[ok] / cnt[ok]
+            rows_x[int(lbl)] = (np.arange(y, y + bh)[ok], mean_x)
+
+        demoted: list[tuple[int, float, float]] = []
+        for lbl, (ys, xs) in rows_x.items():
+            left = right = False
+            for other, (oys, oxs) in rows_x.items():
+                if other == lbl:
+                    continue
+                common, ia, ib = np.intersect1d(ys, oys, return_indices=True)
+                if common.size < 10:
+                    continue
+                gap = float(np.median(oxs[ib] - xs[ia]))
+                if gap <= -14.0:
+                    left = True
+                elif gap >= 14.0:
+                    right = True
+            if left and right:
+                border_lut[lbl] = 0
+                demoted.append((lbl, float(centroids[lbl, 0]), float(centroids[lbl, 1])))
+        return demoted
+
+    @staticmethod
+    def _extend_borders_upward(
+        border_wall: np.ndarray, labels: np.ndarray, stats: np.ndarray, border_lut: np.ndarray
+    ) -> np.ndarray:
+        """Continue each solid border along its far-end direction (<= 60 px) to the BEV top.
+
+        Thin black borders fade out in the far field, which would let the ego lane flood-fill
+        leak over the top into the neighbouring lane of a looped track.
+        """
+        out = border_wall.copy()
+        for lbl in np.flatnonzero(border_lut):
+            x, y, bw, bh = (int(v) for v in stats[lbl, :4])
+            if bh < 40 or y <= 2:
+                continue
+            sub = labels[y : y + min(bh, 30), x : x + bw] == lbl
+            ys, xs = np.nonzero(sub)
+            if ys.size < 8 or np.ptp(ys) < 8:
+                continue
+            slope, x_mid = np.polyfit(ys.astype(np.float64), xs.astype(np.float64), 1)
+            y_top = y
+            x_top = x + x_mid  # fitted x at the component's top row
+            ext = min(60, y_top)
+            x_end = x_top - slope * ext
+            cv2.line(out, (int(round(x_top)), y_top), (int(round(x_end)), y_top - ext), 255, 3)
+        return out
 
     def _flood_select_ego_corridor(
         self,
@@ -559,11 +880,12 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             else:
                 seed_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
 
-        ego = (labels == seed_label).astype(np.uint8) * 255
+        ego = cv2.compare(labels, seed_label, cv2.CMP_EQ)
 
         # Fill ONLY small interior dash holes (never crossing outer barrier walls!)
         inv = cv2.bitwise_not(ego)
         nh, hlbl, hst, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+        fill_lut = np.zeros(max(1, nh), dtype=np.uint8)
         for i in range(1, nh):
             x, y, bw, bh, area = (
                 hst[i, cv2.CC_STAT_LEFT],
@@ -574,8 +896,14 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             )
             touches_edge = (x == 0) or (y == 0) or (x + bw >= self.BEV_W) or (y + bh >= self.BEV_H)
             if not touches_edge and area < int(0.03 * self.BEV_W * self.BEV_H):
-                if color_barrier is None or float(np.mean(color_barrier[hlbl == i] > 0)) < 0.25:
-                    ego[hlbl == i] = 255
+                if color_barrier is None:
+                    fill_lut[i] = 255
+                else:
+                    sub = hlbl[y : y + bh, x : x + bw] == i
+                    if np.count_nonzero(color_barrier[y : y + bh, x : x + bw][sub]) < 0.25 * area:
+                        fill_lut[i] = 255
+        if nh > 1 and fill_lut.any():
+            ego = cv2.bitwise_or(ego, fill_lut[hlbl])
 
         return ego
 
@@ -825,10 +1153,13 @@ class PolarityAdaptiveLaneDetector(LaneDetector):
             return []
         pts = bev_pts.reshape(-1, 1, 2).astype(np.float32)
         fpv = cv2.perspectiveTransform(pts, self._M_inv).reshape(-1, 2)
-        out: list[tuple[int, int]] = []
-        for x, y in fpv:
-            if -0.1 * self._proc_w <= x <= 1.1 * self._proc_w and 0.40 * self._proc_h <= y <= 1.05 * self._proc_h:
-                ox = int(np.clip(round(float(x) * sx), 0, orig_w - 1))
-                oy = int(np.clip(round(float(y) * sy), 0, orig_h - 1))
-                out.append((ox, oy))
-        return out
+        x, y = fpv[:, 0], fpv[:, 1]
+        keep = (
+            (x >= -0.1 * self._proc_w) & (x <= 1.1 * self._proc_w)
+            & (y >= 0.40 * self._proc_h) & (y <= 1.05 * self._proc_h)
+        )
+        if not np.any(keep):
+            return []
+        ox = np.clip(np.rint(x[keep] * sx), 0, orig_w - 1).astype(np.int32)
+        oy = np.clip(np.rint(y[keep] * sy), 0, orig_h - 1).astype(np.int32)
+        return list(zip(ox.tolist(), oy.tolist()))

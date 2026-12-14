@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from dataclasses import dataclass, field
@@ -68,6 +69,7 @@ class AutonomousPipeline:
         output_dir: Optional[Path] = None,
         on_frame: Optional[FrameCallback] = None,
         stop_event: Optional[threading.Event] = None,
+        async_render: bool = True,
     ) -> None:
         self.source = source
         self.detector = detector
@@ -80,6 +82,32 @@ class AutonomousPipeline:
         self.output_dir = output_dir
         self.on_frame = on_frame
         self.stop_event = stop_event
+        # Overlay rendering, MP4 encoding and web preview run on a worker thread so the hot
+        # path is strictly read -> detect -> compute -> actuator.send (no visualization work).
+        self.async_render = bool(async_render)
+
+    def _render_and_emit(
+        self,
+        recorder: Optional[RaceRecorder],
+        packet: FramePacket,
+        detection: LaneDetection,
+        command: ControlCommand,
+        fps_display: float,
+    ) -> None:
+        overlay_frame = render_hud_overlay(
+            frame=packet.frame,
+            detection=detection,
+            command=command,
+            fps_actual=min(999.9, fps_display),
+            elapsed_sec=packet.timestamp_sec,
+            lap_count=packet.lap_count,
+            mode_label=self.mode_label,
+            config=self.config.recording,
+        )
+        if recorder is not None:
+            recorder.write(packet, overlay_frame, command)
+        if self.on_frame is not None:
+            self.on_frame(packet, overlay_frame, detection, command)
 
     def run(self, max_duration_sec: Optional[float] = None) -> PipelineSummary:
         self.detector.reset()
@@ -101,6 +129,12 @@ class AutonomousPipeline:
         t_wall_start = time.perf_counter()
         fps_smooth = self.source.fps
 
+        # Bounded queue: the recorder must receive EVERY frame (frame-synchronized bundle), so a
+        # full queue applies backpressure instead of dropping. Commands are already sent by then.
+        render_q: "queue.Queue[Optional[tuple]]" = queue.Queue(maxsize=6)
+        worker_error: list[BaseException] = []
+        worker: Optional[threading.Thread] = None
+
         try:
             if self.record:
                 recorder = RaceRecorder(
@@ -112,6 +146,24 @@ class AutonomousPipeline:
                 )
 
             dt = 1.0 / max(1.0, self.source.fps)
+
+            if self.async_render:
+                rec_ref = recorder
+
+                def _worker() -> None:
+                    while True:
+                        item = render_q.get()
+                        if item is None:
+                            return
+                        if worker_error:
+                            continue  # drain after failure so the producer never deadlocks
+                        try:
+                            self._render_and_emit(rec_ref, *item)
+                        except BaseException as exc:  # noqa: BLE001
+                            worker_error.append(exc)
+
+                worker = threading.Thread(target=_worker, name="pipeline-render", daemon=True)
+                worker.start()
 
             while True:
                 if self.stop_event is not None and self.stop_event.is_set():
@@ -127,7 +179,7 @@ class AutonomousPipeline:
                 t_core0 = time.perf_counter()
                 detection = self.detector.detect(packet.frame)
                 command = self.controller.compute(detection, dt)
-                self.actuator.send(command)
+                self.actuator.send(command)  # actuate FIRST, before any HUD/encoding work
                 t_core1 = time.perf_counter()
 
                 core_ms = (t_core1 - t_core0) * 1000.0
@@ -146,28 +198,23 @@ class AutonomousPipeline:
                 inst_fps = 1000.0 / max(0.5, core_ms)
                 fps_smooth = 0.2 * inst_fps + 0.8 * fps_smooth
 
-                overlay_frame = render_hud_overlay(
-                    frame=packet.frame,
-                    detection=detection,
-                    command=command,
-                    fps_actual=min(999.9, fps_smooth),
-                    elapsed_sec=packet.timestamp_sec,
-                    lap_count=packet.lap_count,
-                    mode_label=self.mode_label,
-                    config=self.config.recording,
-                )
-
-                if recorder is not None:
-                    recorder.write(packet, overlay_frame, command)
-
-                if self.on_frame is not None:
-                    self.on_frame(packet, overlay_frame, detection, command)
+                if worker is not None:
+                    if worker_error:
+                        raise worker_error[0]
+                    render_q.put((packet, detection, command, fps_smooth))
+                else:
+                    self._render_and_emit(recorder, packet, detection, command, fps_smooth)
 
         finally:
             self.actuator.stop()
+            if worker is not None:
+                render_q.put(None)
+                worker.join()
             self.source.close()
             if recorder is not None:
                 rec_meta = recorder.close()
+        if worker_error:
+            raise worker_error[0]
 
         total_wall = max(1e-6, time.perf_counter() - t_wall_start)
         n = len(wheels)
@@ -215,4 +262,8 @@ class AutonomousPipeline:
             laps_completed=laps_completed,
             lane_violations=lane_violations,
             recording=rec_meta,
+            extra={
+                "mean_core_ms": float(np.mean(core_times_ms)) if core_times_ms else 0.0,
+                "p95_core_ms": float(np.percentile(core_times_ms, 95)) if core_times_ms else 0.0,
+            },
         )

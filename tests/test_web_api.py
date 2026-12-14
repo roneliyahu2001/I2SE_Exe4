@@ -144,3 +144,160 @@ def test_web_app_endpoints_modes_estop_calibration_and_zip(tmp_path: Path) -> No
                 "sample_bundle/overlay.mp4",
                 "sample_bundle/telemetry.csv",
             }
+
+
+def _make_app(tmp_path: Path):
+    temp_cfg_path = tmp_path / "default.yaml"
+    shutil.copy2(DEFAULT_CONFIG_PATH, temp_cfg_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_config(temp_cfg_path)
+    return create_app(cfg=cfg, config_path=temp_cfg_path, runs_root=runs_dir)
+
+
+def test_manual_drive_is_physical_car_only(tmp_path: Path) -> None:
+    """Simulator / video modes must refuse manual driving (manual is for the real car only)."""
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        for mode in ("sim", "video"):
+            assert client.post("/api/mode", json={"mode": mode}).status_code == 200
+            r = client.post("/api/manual/start")
+            assert r.status_code == 400
+            assert "physical car" in r.json()["detail"]
+            assert client.get("/api/status").json()["manual_active"] is False
+        # Driving commands are rejected unless a live car feed session is active
+        r_ctrl = client.post("/api/manual/control", json={"wheel": 60.0, "speed": 30.0})
+        assert r_ctrl.status_code == 409
+
+
+def test_live_car_unreachable_reports_clear_error_without_sim_fallback(tmp_path: Path, monkeypatch) -> None:
+    import web.server as server_mod
+
+    monkeypatch.setattr(
+        server_mod,
+        "check_car_reachable",
+        lambda hw, timeout_sec=1.2: (False, f"Car not reachable at {hw.car_ip} — check Wi-Fi connection"),
+    )
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "live", "mock": False}).status_code == 200
+        r = client.post("/api/manual/start")
+        assert r.status_code == 503
+        assert "Car not reachable at 172.16.11.1" in r.json()["detail"]
+        st = client.get("/api/status").json()
+        assert st["manual_active"] is False
+        assert st["running"] is False
+        assert st["hardware"] is None  # no silent mock / simulator adapter was created
+
+        chk = client.get("/api/car/check").json()
+        assert chk["reachable"] is False and chk["car_ip"] == "172.16.11.1"
+
+        # Autonomous race in live mode must not silently fall back to the simulator either
+        assert client.post("/api/race/start", json={"duration": 1.0, "record": False}).status_code == 200
+        deadline = time.monotonic() + 5.0
+        st = client.get("/api/status").json()
+        while st["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+            st = client.get("/api/status").json()
+        assert st["running"] is False
+        assert "Car not reachable" in (st["last_error"] or "")
+        assert st["last_summary"] is None
+
+
+def test_live_car_feed_and_manual_control_via_mock_hardware(tmp_path: Path) -> None:
+    """Bench test of the physical-car live feed path using explicit mock hardware (UDP byte path)."""
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "live", "mock": True}).status_code == 200
+        r_start = client.post("/api/manual/start")
+        assert r_start.status_code == 200
+        assert r_start.json()["manual_active"] is True
+
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if client.get("/api/status").json()["telemetry"]["frame"] > 0:
+                break
+            time.sleep(0.05)
+
+        r_ctrl = client.post("/api/manual/control", json={"wheel": 78.0, "speed": 60.0, "reverse": False})
+        assert r_ctrl.status_code == 200
+        body = r_ctrl.json()
+        assert body["telemetry"]["wheel"] == 78.0
+        assert body["telemetry"]["speed"] == 60.0
+        assert body["hardware"]["mock"] is True
+        assert body["car"]["live_is_mock"] is True
+
+        for view in ("overlay", "original"):
+            r_snap = client.get(f"/api/snapshot.jpg?view={view}")
+            assert r_snap.status_code == 200
+
+        # E-STOP during manual drive latches and ends the live session
+        r_es = client.post("/api/estop")
+        assert r_es.status_code == 200
+        assert r_es.json()["estop_latched"] is True
+        assert client.post("/api/manual/control", json={"wheel": 50.0, "speed": 40.0}).status_code == 409
+        client.post("/api/estop/clear")
+
+        r_stop = client.post("/api/manual/stop")
+        assert r_stop.status_code == 200
+        assert r_stop.json()["manual_active"] is False
+
+
+def _push_frame(session, idx: int, value: int) -> None:
+    frame = np.full((180, 320, 3), value, dtype=np.uint8)
+    pkt = FramePacket(frame=frame, frame_index=idx, timestamp_sec=idx / 25.0, fps=25.0)
+    session._on_frame(pkt, frame.copy(), LaneDetection(confidence=0.9), ControlCommand(wheel=50.0, speed=0.0))
+
+
+def test_low_latency_websocket_stream_sends_only_newest_frame(tmp_path: Path) -> None:
+    """/ws/stream: one frame in flight; frames produced while the client is busy are skipped."""
+    import cv2
+
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        _push_frame(session, 0, 40)
+        with client.websocket_connect("/ws/stream?view=original") as ws:
+            ws.send_text("next")
+            first = cv2.imdecode(np.frombuffer(ws.receive_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            assert abs(int(first[0, 0, 0]) - 40) <= 3
+            # Client is "busy": 5 frames arrive meanwhile; the next ACK must get ONLY the newest
+            for i, v in enumerate((60, 80, 100, 120, 200), start=1):
+                _push_frame(session, i, v)
+            ws.send_text("next")
+            newest = cv2.imdecode(np.frombuffer(ws.receive_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            assert abs(int(newest[0, 0, 0]) - 200) <= 3
+
+            # Next request blocks until a NEW frame lands, then is delivered without polling delay
+            def later() -> None:
+                time.sleep(0.15)
+                _push_frame(session, 6, 10)
+
+            import threading
+
+            th = threading.Thread(target=later)
+            t0 = time.perf_counter()
+            th.start()
+            ws.send_text("next")
+            fresh = cv2.imdecode(np.frombuffer(ws.receive_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            waited = time.perf_counter() - t0
+            th.join()
+            assert abs(int(fresh[0, 0, 0]) - 10) <= 3
+            assert 0.1 <= waited < 0.6
+
+
+def test_mjpeg_stream_no_buffer_headers_and_condition_wakeup(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        _push_frame(session, 0, 90)
+        r = client.get("/stream.mjpg?view=overlay&max_frames=1")
+        assert r.status_code == 200
+        assert "no-store" in r.headers["cache-control"]
+        assert r.headers["pragma"] == "no-cache"
+        assert r.headers["x-accel-buffering"] == "no"
+        assert r.content.startswith(b"--frame") and b"\xff\xd8" in r.content
+        # The JPEG for a frame is encoded once and shared by every viewer
+        seq1, a = session.jpeg_with_seq("overlay", 640, 65)
+        seq2, b = session.jpeg_with_seq("overlay", 640, 65)
+        assert seq1 == seq2 and a is b
