@@ -30,45 +30,84 @@ function msg(text, isErr = false) {
 }
 
 // Live stream: WebSocket with exactly ONE frame in flight. The next frame is requested only
-// after the previous one is decoded and on screen, and the server always answers with the
-// NEWEST frame, so a slow phone / Wi-Fi link skips frames instead of building seconds of lag.
-// Falls back to MJPEG if WebSockets are unavailable.
-let ws = null, wsView = null, wsUrl = null, wsFails = 0;
+// after the previous one is decoded and drawn, and the server always answers with the NEWEST
+// frame, so a slow phone / Wi-Fi link skips frames instead of building seconds of lag.
+// Frames are decoded off the main thread with createImageBitmap() and drawn straight onto a
+// <canvas>: no <img> src swap, no object-URL churn / GC pauses, no layout reflow per frame.
+// Falls back to an <img> (object URL, then MJPEG) when canvas/ImageBitmap/WebSocket are missing.
+const CAN_BITMAP = typeof createImageBitmap === "function" && !!document.createElement("canvas").getContext;
 
-function setStream() {
-  const img = $("stream");
-  if (!("WebSocket" in window) || wsFails >= 3) {
-    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-    img.src = `/stream.mjpg?view=${view}&t=${Date.now()}`;
-    return;
-  }
-  if (ws && ws.readyState <= 1 && wsView === view) return;
-  if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} }
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const sock = new WebSocket(`${proto}://${location.host}/ws/stream?view=${view}`);
-  sock.binaryType = "blob";
-  ws = sock; wsView = view;
-  let gotFrame = false;
-  sock.onopen = () => sock.send("next");
-  sock.onmessage = (ev) => {
-    if (typeof ev.data === "string") { if (sock === ws) sock.send("next"); return; }
-    gotFrame = true; wsFails = 0;
-    const url = URL.createObjectURL(ev.data);
-    img.onload = img.onerror = () => {
-      URL.revokeObjectURL(url);
-      if (sock === ws && sock.readyState === 1) sock.send("next");  // ACK -> next newest frame
-    };
-    if (wsUrl) URL.revokeObjectURL(wsUrl);
-    wsUrl = url;
+function makeStreamPlayer({ canvas, img, viewFn, onFrame, mjpeg = true }) {
+  let ws = null, wsView = null, objUrl = null, fails = 0, enabled = true, retry = null;
+  const ctx = canvas ? canvas.getContext("2d", { alpha: false, desynchronized: true }) : null;
+  const useCanvas = CAN_BITMAP && !!ctx;
+  if (canvas) canvas.hidden = !useCanvas;
+  if (img) img.hidden = useCanvas;
+
+  function draw(blob, done) {
+    if (useCanvas) {
+      createImageBitmap(blob).then((bmp) => {
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+          canvas.width = bmp.width; canvas.height = bmp.height;  // resize only when it changes
+        }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close && bmp.close();
+        done();
+      }, done);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    img.onload = img.onerror = () => { URL.revokeObjectURL(url); done(); };
+    if (objUrl) URL.revokeObjectURL(objUrl);
+    objUrl = url;
     img.src = url;
-  };
-  sock.onclose = () => {
-    if (sock !== ws) return;
-    ws = null;
-    if (!gotFrame) wsFails += 1;
-    setTimeout(setStream, 600);  // reconnect (server restart, Wi-Fi blip)
+  }
+
+  function close() {
+    if (retry) { clearTimeout(retry); retry = null; }
+    if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} ws = null; }
+  }
+
+  function connect() {
+    if (!enabled) { close(); return; }
+    const view = viewFn();
+    if (!("WebSocket" in window) || fails >= 3) {
+      close();
+      if (mjpeg && img) { img.hidden = false; if (canvas) canvas.hidden = true;
+        img.src = `/stream.mjpg?view=${view}&t=${Date.now()}`; }
+      return;
+    }
+    if (ws && ws.readyState <= 1 && wsView === view) return;
+    close();
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const sock = new WebSocket(`${proto}://${location.host}/ws/stream?view=${view}`);
+    sock.binaryType = "blob";
+    ws = sock; wsView = view;
+    let gotFrame = false;
+    const ack = () => { if (sock === ws && sock.readyState === 1) sock.send("next"); };
+    sock.onopen = () => sock.send("next");
+    sock.onmessage = (ev) => {
+      if (typeof ev.data === "string") { ack(); return; }
+      gotFrame = true; fails = 0;
+      draw(ev.data, () => { if (onFrame) onFrame(); ack(); });  // ACK -> next newest frame
+    };
+    sock.onclose = () => {
+      if (sock !== ws) return;
+      ws = null;
+      if (!gotFrame) fails += 1;
+      if (enabled) retry = setTimeout(connect, 600);  // reconnect (server restart, Wi-Fi blip)
+    };
+  }
+
+  return {
+    connect,
+    setEnabled(on) { enabled = !!on; if (enabled) connect(); else { close(); if (img) img.removeAttribute("src"); } },
+    get enabled() { return enabled; },
   };
 }
+
+const mainPlayer = makeStreamPlayer({ canvas: $("streamCanvas"), img: $("stream"), viewFn: () => view });
+function setStream() { mainPlayer.connect(); }
 
 function fill(select, items, current) {
   select.innerHTML = "";
@@ -96,7 +135,36 @@ async function loadOptions() {
   $("trimOut").textContent = Number(cal.steering_trim).toFixed(1);
   $("roiChk").checked = cal.show_roi_frame !== false;
   if (st.autonomous_speed) showSpeed(st.autonomous_speed, true);
+  if (st.throttle_range) showThrottle(st.throttle_range);
+  if (st.autonomy) $("stackSel").value = st.autonomy.stack;
 }
+
+// ---- CV debug mini-screen: off = socket closed and nothing rendered on the server ----
+const cvPlayer = makeStreamPlayer({ canvas: $("cvCanvas"), img: $("cvImg"), viewFn: () => "cv_debug" });
+$("cvChk").addEventListener("change", (e) => {
+  $("cvWrap").hidden = !e.target.checked;
+  cvPlayer.setEnabled(e.target.checked);
+});
+$("stackSel").addEventListener("change", async (e) => {
+  try { await api("/api/autonomy", "POST", { stack: e.target.value }); msg(`Autonomous driver: ${e.target.value}`); }
+  catch (err) { msg(err.message, true); }
+  const st = await api("/api/status");
+  $("stackSel").value = st.autonomy.stack;
+  showSpeed(st.autonomous_speed, true);
+});
+
+// ---- live throttle byte window ----
+function showThrottle(t) {
+  $("thrMin").textContent = t.min_hex; $("thrMax").textContent = t.max_hex;
+  $("cal_throttle_min_move_byte").value = t.min_byte;  // keep the calibration form in step
+  $("cal_throttle_max_byte").value = t.max_byte;
+}
+for (const b of document.querySelectorAll("[data-thr]")) b.addEventListener("click", async () => {
+  try {
+    showThrottle(await api("/api/throttle", "POST", { [`${b.dataset.thr}_delta`]: parseInt(b.dataset.step, 10) }));
+    showSpeed(await api("/api/autonomous/speed"), true);
+  } catch (e) { msg(e.message, true); }
+});
 
 // ---- autonomous speed dial (live) ----
 let spdDragging = false;
@@ -287,6 +355,7 @@ function calPayload() {
     steering_trim: parseFloat($("cal_steering_trim").value),
     throttle_min_move_byte: parseInt($("cal_throttle_min_move_byte").value, 10),
     throttle_max_byte: parseInt($("cal_throttle_max_byte").value, 10),
+    reverse_recovery_enabled: $("cal_reverse_recovery_enabled").checked,
   };
 }
 

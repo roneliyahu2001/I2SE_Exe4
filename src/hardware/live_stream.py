@@ -60,7 +60,6 @@ class _LatestFrameSource(FrameSource):
     backend = "base"
     STARTUP_SKIP_S = 0.4   # ignore the initial burst of frames the server had buffered
     FPS_WINDOW_S = 0.8     # steady-state stream FPS measurement window
-    POLL_S = 0.002
 
     def __init__(
         self,
@@ -80,7 +79,10 @@ class _LatestFrameSource(FrameSource):
         self._fps = float(nominal_fps)
         self._size: tuple[int, int] = (640, 360)
 
+        # One lock + condition: _publish() notifies, so read_frame() wakes ~0 ms after a frame
+        # lands (a time.sleep() poll costs up to 15.6 ms on Windows' default timer).
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._ended = threading.Event()  # reader thread finished (EOF / process died / closed)
         self._frame: Optional[np.ndarray] = None
@@ -117,6 +119,18 @@ class _LatestFrameSource(FrameSource):
                 if self._min_lag_s is None or lag < self._min_lag_s:
                     self._min_lag_s = lag
                 self._buffer_lag_ms = (lag - self._min_lag_s) * 1000.0
+            self._cond.notify_all()
+
+    def _mark_ended(self) -> None:
+        """Reader finished (EOF / process died / closed): wake any waiting read_frame()."""
+        self._ended.set()
+        with self._cond:
+            self._cond.notify_all()
+
+    def _request_stop(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
 
     def _update_fps(self, now: float) -> None:
         if self._first_arrival is None:
@@ -137,21 +151,21 @@ class _LatestFrameSource(FrameSource):
     def read_frame(self, timeout_s: float = 5.0) -> Optional[FramePacket]:
         """Newest frame not yet returned (waits up to ``timeout_s``); ``None`` on stall/end."""
         deadline = clock() + max(0.0, float(timeout_s))
-        while True:
-            with self._lock:
-                if self._frame_id != self._last_returned_id and self._frame is not None:
-                    frame = self._frame
-                    arrival = self._arrival
-                    self._last_returned_id = self._frame_id
-                    break
-            if self._stop.is_set() or self._ended.is_set() or clock() >= deadline:
-                return None
-            time.sleep(self.POLL_S)
-        now = clock()
-        age = max(0.0, now - arrival)
-        with self._lock:
+        with self._cond:
+            while not (self._frame_id != self._last_returned_id and self._frame is not None):
+                if self._stop.is_set() or self._ended.is_set():
+                    return None
+                remaining = deadline - clock()
+                if remaining <= 0.0:
+                    return None
+                self._cond.wait(remaining)  # notified by _publish() / _mark_ended() / close()
+            frame = self._frame
+            arrival = self._arrival
+            self._last_returned_id = self._frame_id
+            now = clock()
+            age = max(0.0, now - arrival)
             self._frame_age_s = age
-        if (frame.shape[1], frame.shape[0]) != self._size:
+        if (frame.shape[1], frame.shape[0]) != self._size:  # no-op resize skipped
             frame = cv2.resize(frame, self._size)
         pkt = FramePacket(
             frame=frame,
@@ -245,10 +259,13 @@ class FFmpegPipeVideoSource(_LatestFrameSource):
         cmd = [ffmpeg_exe, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]
         if is_network_url(url):
             cmd += [
-                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-fflags", "nobuffer", "-flags", "low_delay", "-flags2", "fast",
+                "-threads", "1",  # one decoder thread: no H.264 frame-threading delay
                 "-probesize", "32", "-analyzeduration", "0",
-                "-avioflags", "direct",
+                "-avioflags", "direct", "-max_delay", "0",
             ]
+            if url.lower().startswith(("rtsp://", "rtsps://")):
+                cmd += ["-reorder_queue_size", "0"]  # RTSP demuxer option (rejected elsewhere)
             if transport in ("udp", "tcp") and url.lower().startswith(("rtsp://", "rtsps://")):
                 cmd += ["-rtsp_transport", transport]  # 'auto': ffmpeg tries UDP, then TCP
         else:
@@ -342,10 +359,10 @@ class FFmpegPipeVideoSource(_LatestFrameSource):
         except (OSError, ValueError):
             pass
         finally:
-            self._ended.set()
+            self._mark_ended()
 
     def close(self) -> None:
-        self._stop.set()
+        self._request_stop()
         proc, self._proc = self._proc, None
         if proc is not None:
             # Kill FIRST: that is what unblocks a readinto() waiting on a dead stream
@@ -370,7 +387,7 @@ class FFmpegPipeVideoSource(_LatestFrameSource):
             if th is not None and th is not threading.current_thread():
                 th.join(timeout=1.0)
         self._stdout_thread = self._stderr_thread = None
-        self._ended.set()
+        self._mark_ended()
 
 
 # ----------------------------------------------------------------------
@@ -485,10 +502,10 @@ class LiveStreamVideoSource(_LatestFrameSource):
                 cap.release()
             except cv2.error:
                 pass
-            self._ended.set()
+            self._mark_ended()
 
     def close(self) -> None:
-        self._stop.set()
+        self._request_stop()
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.5)

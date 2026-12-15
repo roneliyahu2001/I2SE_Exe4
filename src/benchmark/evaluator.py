@@ -52,10 +52,10 @@ def _mpl():
 
 def _video_worker(args: tuple[str, Optional[str]]) -> dict[str, Any]:
     video_rel, config_path = args
-    from src.control.controller import AutonomousController
+    from src.control.controller import build_controller
     from src.pipeline import AutonomousPipeline
     from src.video_source import NoOpActuator, VideoFileSource
-    from src.vision.lane_detector import PolarityAdaptiveLaneDetector
+    from src.vision.corridor_tracker import build_lane_detector
 
     cfg = load_config(config_path)
     trace: dict[str, list[float]] = {"t": [], "wheel": [], "speed": [], "conf": []}
@@ -68,8 +68,8 @@ def _video_worker(args: tuple[str, Optional[str]]) -> dict[str, Any]:
 
     vp = resolve_repo_path(video_rel)
     pipe = AutonomousPipeline(
-        source=VideoFileSource(vp), detector=PolarityAdaptiveLaneDetector(cfg.vision),
-        controller=AutonomousController(cfg.control), actuator=NoOpActuator(), config=cfg,
+        source=VideoFileSource(vp), detector=build_lane_detector(cfg.vision, live=True),
+        controller=build_controller(cfg.control, live=True), actuator=NoOpActuator(), config=cfg,
         mode_label="BENCH", record=False, run_name=f"bench_{vp.stem}", on_frame=on_frame,
     )
     s = pipe.run()
@@ -96,10 +96,10 @@ def _video_worker(args: tuple[str, Optional[str]]) -> dict[str, Any]:
 
 def _sim_worker(args: tuple[str, float, int, Optional[str]]) -> dict[str, Any]:
     track_rel, duration, seed, config_path = args
-    from src.control.controller import AutonomousController
+    from src.control.controller import build_controller
     from src.pipeline import AutonomousPipeline
     from src.sim.simulator import FPVSimulator
-    from src.vision.lane_detector import PolarityAdaptiveLaneDetector
+    from src.vision.corridor_tracker import build_lane_detector
 
     cfg = load_config(config_path)
     sim = FPVSimulator(str(resolve_repo_path(track_rel)), config=cfg.simulator, duration_sec=duration, seed=seed)
@@ -114,8 +114,8 @@ def _sim_worker(args: tuple[str, float, int, Optional[str]]) -> dict[str, Any]:
         trace["laps"].append(pkt.lap_count)
 
     pipe = AutonomousPipeline(
-        source=sim, detector=PolarityAdaptiveLaneDetector(cfg.vision),
-        controller=AutonomousController(cfg.control), actuator=sim, config=cfg,
+        source=sim, detector=build_lane_detector(cfg.vision),
+        controller=build_controller(cfg.control), actuator=sim, config=cfg,
         mode_label="BENCH", record=False, run_name="bench_sim", on_frame=on_frame,
     )
     s = pipe.run()

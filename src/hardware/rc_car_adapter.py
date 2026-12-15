@@ -10,7 +10,8 @@ Protocol summary (see docs/SRS.md, Phase 0 discovery):
     * ``packet[14]`` XOR checksum of ``packet[9] ^ packet[10] ^ packet[11]``
 
 Safety layers:
-1. Forward-only clamping: throttle byte is always within ``[throttle_stop_byte, throttle_max_byte]``.
+1. Forward-only clamping: throttle byte is always within ``[throttle_stop_byte, throttle_max_byte]``
+   (the only autonomous exception is the opt-in, time-limited ``control.reverse_recovery_enabled``).
 2. Watchdog: if no fresh command arrives for ``watchdog_timeout_sec`` (frame stall, crashed
    pipeline, frozen UI) the heartbeat automatically falls back to stop + center.
 3. E-STOP: latched; immediately sends a 10x repeated stop+center burst spread over 0.5 s and
@@ -45,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 STOP_BURST_COUNT = 10
 STOP_BURST_DURATION_SEC = 0.5
+REVERSE_FLOOR_BYTE = 0x6C  # lowest byte the OPTIONAL lost-lane reverse recovery may ever send
 
 
 # ----------------------------------------------------------------------
@@ -76,6 +78,10 @@ def wheel_to_steering_byte(wheel: float, cfg: HardwareConfig) -> int:
         byte = center + (w - 50.0) / 50.0 * (float(cfg.steering_max_byte) - center)
     else:
         byte = center - (50.0 - w) / 50.0 * (center - float(cfg.steering_min_byte))
+    # Servo dead-zone: any real steering request (>= 0.5 %) jumps past the servo's deadband
+    dz = float(np.clip(getattr(cfg, "steer_deadzone", 0), 0, 32))
+    if dz > 0.0 and abs(w - 50.0) >= 0.5:
+        byte += dz if w > 50.0 else -dz
     lo = min(cfg.steering_min_byte, cfg.steering_max_byte)
     hi = max(cfg.steering_min_byte, cfg.steering_max_byte)
     return int(np.clip(round(byte), lo, hi))
@@ -93,11 +99,44 @@ def speed_to_throttle_byte(speed: float, cfg: HardwareConfig) -> int:
     return int(np.clip(round(byte), stop, t_max))
 
 
-def build_packet(steering_byte: int, throttle_byte: int, cfg: HardwareConfig) -> bytes:
+def steer_boost_byte(wheel: float, speed: float, cfg: HardwareConfig) -> int:
+    """Extra throttle bytes against full-lock steering friction: ``steer_throttle_boost`` at full
+    lock, proportional to ``|wheel - 50| / 50``; only while driving forward (0 at standstill)."""
+    if float(speed) <= 0.0:
+        return 0
+    boost = float(np.clip(getattr(cfg, "steer_throttle_boost", 0), 0, 0x20))
+    return int(round(boost * min(1.0, abs(float(wheel) - 50.0) / 50.0)))
+
+
+def validate_throttle_range(min_byte: int, max_byte: int, cfg: HardwareConfig) -> tuple[int, int]:
+    """Strict forward-only throttle range check: ``0x80 <= min <= max <= 0xFF``."""
+    lo, hi = int(min_byte), int(max_byte)
+    stop = int(cfg.throttle_stop_byte)
+    if not (stop <= lo <= 0xFF) or not (stop <= hi <= 0xFF):
+        raise ValueError(f"throttle bytes must be within 0x{stop:02X}..0xFF, got 0x{lo:02X}..0x{hi:02X}")
+    if lo > hi:
+        raise ValueError(f"throttle min 0x{lo:02X} must not exceed max 0x{hi:02X}")
+    return lo, hi
+
+
+def reverse_to_throttle_byte(speed: float, cfg: HardwareConfig) -> int:
+    """Gentle reverse (``speed`` % magnitude) for the opt-in recovery: starts at the mirrored
+    break-away offset like manual reverse, never below ``REVERSE_FLOOR_BYTE``."""
+    s = float(np.clip(abs(float(speed)), 0.0, 100.0))
+    stop = int(cfg.throttle_stop_byte)
+    if s <= 0.0:
+        return stop
+    lo = max(6, int(cfg.throttle_min_move_byte) - stop)
+    hi = max(lo, int(cfg.throttle_max_byte) - stop)
+    return int(np.clip(round(stop - (lo + s / 100.0 * (hi - lo))), REVERSE_FLOOR_BYTE, stop))
+
+
+def build_packet(steering_byte: int, throttle_byte: int, cfg: HardwareConfig, allow_reverse: bool = False) -> bytes:
     pkt = parse_base_packet(cfg.base_packet_hex)
     pkt[cfg.steering_byte_offset] = int(steering_byte) & 0xFF
     # Forward-only guard at the byte level as well (defence in depth)
-    pkt[cfg.throttle_byte_offset] = max(int(cfg.throttle_stop_byte), int(throttle_byte)) & 0xFF
+    floor = REVERSE_FLOOR_BYTE if allow_reverse is True else int(cfg.throttle_stop_byte)
+    pkt[cfg.throttle_byte_offset] = max(floor, int(throttle_byte)) & 0xFF
     pkt[cfg.checksum_byte_offset] = xor_checksum(pkt, list(cfg.checksum_input_offsets))
     return bytes(pkt)
 
@@ -108,7 +147,13 @@ def stop_packet(cfg: HardwareConfig) -> bytes:
 
 def command_to_packet(command: ControlCommand, cfg: HardwareConfig) -> bytes:
     c = command.clamped()
-    return build_packet(wheel_to_steering_byte(c.wheel, cfg), speed_to_throttle_byte(c.speed, cfg), cfg)
+    if c.allow_reverse and c.speed < 0.0 and not c.safety_stop:
+        thr = reverse_to_throttle_byte(c.speed, cfg)
+        return build_packet(wheel_to_steering_byte(c.wheel, cfg), thr, cfg, allow_reverse=True)
+    thr = speed_to_throttle_byte(c.speed, cfg)
+    if not c.safety_stop:
+        thr = min(0xFF, thr + steer_boost_byte(c.wheel, c.speed, cfg))
+    return build_packet(wheel_to_steering_byte(c.wheel, cfg), thr, cfg)
 
 
 def decode_packet(packet: bytes, cfg: HardwareConfig) -> tuple[float, float, bool]:
@@ -125,6 +170,8 @@ def decode_packet(packet: bytes, cfg: HardwareConfig) -> tuple[float, float, boo
     if thr <= cfg.throttle_stop_byte:
         speed = 0.0
     else:
+        # the steering boost only cancels cornering friction: it is not extra speed
+        thr -= steer_boost_byte(wheel, 1.0, cfg)
         speed = (float(thr) - t_min) / max(1.0, t_max - t_min) * 100.0
     return float(np.clip(wheel, 0.0, 100.0)), float(np.clip(speed, 0.0, 100.0)), bool(ok)
 
@@ -355,6 +402,17 @@ class RCCarAdapter(CarActuator):
         return self._estop
 
     # -- race-day calibration -------------------------------------------
+    def set_throttle_range(self, min_byte: int, max_byte: int) -> tuple[int, int]:
+        """Live (thread-safe) throttle range change; takes effect on the next packet, no restart."""
+        lo, hi = validate_throttle_range(min_byte, max_byte, self.cfg)
+        with self._lock:
+            self.cfg.throttle_min_move_byte, self.cfg.throttle_max_byte = lo, hi
+            if not self._estop and not self._last_cmd.safety_stop and self._last_cmd.reason != "manual_rev":
+                self._packet = command_to_packet(self._last_cmd, self.cfg)
+                if self._armed:
+                    self._send_if_changed_locked()
+        return lo, hi
+
     def update_calibration(self, **kwargs: object) -> None:
         with self._lock:
             for key, value in kwargs.items():

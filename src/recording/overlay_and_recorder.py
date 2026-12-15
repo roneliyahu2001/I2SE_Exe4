@@ -316,7 +316,7 @@ def render_hud_overlay(
     )
     sp_bar_w = int(round(150 * scale))
     cv2.rectangle(out, (sp_x, bar_y), (sp_x + sp_bar_w, bar_y + bar_h), (55, 62, 74), -1)
-    sp_fill_w = int(round((speed / 100.0) * sp_bar_w))
+    sp_fill_w = int(round((max(0.0, speed) / 100.0) * sp_bar_w))
     cv2.rectangle(out, (sp_x, bar_y + 2), (sp_x + sp_fill_w, bar_y + bar_h - 2), sp_col, -1)
 
     # Compact status line under bars

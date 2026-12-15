@@ -26,7 +26,8 @@
     <!-- 2. Camera / stream -->
     <section class="card stream-card">
       <div class="stream-wrap">
-        <img id="stream" alt="Live FPV stream" />
+        <canvas id="streamCanvas" aria-label="Live FPV stream"></canvas>
+        <img id="stream" alt="Live FPV stream" hidden />
         <div id="noframe" class="noframe"></div>
         <div class="stream-chip" id="streamChip">—</div>
       </div>
@@ -102,6 +103,22 @@
         </div>
       </section>
 
+      <section class="card side-card" id="cvCard">
+        <div class="card-head"><h2>CV Vision View</h2>
+          <label class="check inline"><input type="checkbox" id="cvChk" /> On</label></div>
+        <div id="cvWrap" class="cv-wrap" hidden>
+          <canvas id="cvCanvas" width="320" height="160" aria-label="What the computer sees"></canvas>
+          <img id="cvImg" alt="What the computer sees" hidden />
+        </div>
+        <label class="cv-driver">Autonomous driver
+          <select id="stackSel">
+            <option value="classic">Classic (proven)</option>
+            <option value="racing">Racing (experimental)</option>
+            <option value="custom" disabled>Custom (config file)</option>
+          </select>
+        </label>
+      </section>
+
       <section class="card side-card" id="speedDial">
         <div class="card-head"><h2>Drive Speed</h2><b class="sd-pct"><span id="spdScale">100</span>%</b></div>
         <div class="sd-row">
@@ -116,6 +133,14 @@
           <button class="btn preset" data-preset="turbo">Turbo <small>100%</small></button>
         </div>
         <small class="muted">Top <b id="spdTop">–</b>% · throttle ≤ <b id="spdByte">–</b> · applies live on the next frame · keys <kbd>-</kbd><kbd>+</kbd> / <kbd>[</kbd><kbd>]</kbd></small>
+        <div class="thr-row"><span>Throttle min</span>
+          <button class="btn sd-btn" data-thr="min" data-step="-2" aria-label="Lower throttle min">−</button>
+          <b id="thrMin" class="mono">–</b>
+          <button class="btn sd-btn" data-thr="min" data-step="2" aria-label="Raise throttle min">+</button></div>
+        <div class="thr-row"><span>Throttle max</span>
+          <button class="btn sd-btn" data-thr="max" data-step="-2" aria-label="Lower throttle max">−</button>
+          <b id="thrMax" class="mono">–</b>
+          <button class="btn sd-btn" data-thr="max" data-step="2" aria-label="Raise throttle max">+</button></div>
       </section>
     </aside>
 
@@ -193,6 +218,7 @@
         <label>Throttle min move (byte) <input type="number" id="cal_throttle_min_move_byte" min="128" max="255" /></label>
         <label>Throttle max (byte) <input type="number" id="cal_throttle_max_byte" min="128" max="255" /></label>
       </div>
+      <label class="check"><input type="checkbox" id="cal_reverse_recovery_enabled" /> Reverse recovery on lane loss (optional / keep OFF for official forward-only grading). Racing driver only; not saved.</label>
       <div class="row">
         <button class="btn" data-pulse="left">⟲ Test Left</button>
         <button class="btn" data-pulse="right">Test Right ⟳</button>

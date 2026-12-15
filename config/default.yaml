@@ -6,6 +6,9 @@
 mode: "SIMULATION"
 
 vision:
+  # "bev" = 640x360 bird's-eye detector (default, proven); "corridor" = EXPERIMENTAL perspective
+  # 3-line tracker at 320 px (2-4 ms). The CV Vision View always shows the corridor tracker.
+  detector: "bev"
   # Working resolution for real-time vision (keeps CPU FPS well above 30 FPS even on 1080p inputs)
   proc_width: 640
   proc_height: 360
@@ -48,6 +51,14 @@ vision:
   hold_frames_on_loss: 6            # Coast gracefully using last track for N frames if temporarily occluded
 
 control:
+  # "classic" = BEV-heading PD controller: clean on every simulated track, also with ~230 ms delay.
+  # "racing"  = RacingController (needs vision.detector: "corridor"): faster and more robust to delay,
+  #             not yet driven on the real car. See docs/AGENTS.md section 13.
+  controller: "classic"
+  r_max_speed: 60.0                 # top speed of "racing"; 75 is faster but fails some delayed hairpins
+  # OPTIONAL: after a lane-lost stop, reverse gently for at most 0.7 s, once, to get back on the mat.
+  # Keep false for official grading: autonomous driving is then strictly forward-only.
+  reverse_recovery_enabled: false
   # Control convention (assignment hard constraint):
   #   wheel: 0..100 (50 = straight, <50 = left, >50 = right)
   #   speed: 0..100 (forward only, never reverse)
@@ -125,8 +136,11 @@ hardware:
   invert_steering: false            # Flip if a particular car steers opposite to expected
   steering_trim: 0.0                # Fine wheel % trim (-15..+15) to make car track straight at 50%
   throttle_stop_byte: 128           # 0x80
-  throttle_min_move_byte: 134       # 0x86 (minimum pulse to overcome static friction)
-  throttle_max_byte: 160            # 0x9A: safe, controllable ceiling for the indoor mat (tune in Web UI Calibration)
+  # Safe indoor throttle window (0x94..0x98); step it up live in the web sidebar (0x96 -> 0x98 -> 0x9A -> ...)
+  throttle_min_move_byte: 200       # 0x94: slowest byte that reliably overcomes static friction
+  throttle_max_byte: 200            # 0x98: raise towards 0xA0+ only once verified on the mat
+  steer_throttle_boost: 4           # +bytes at full steering lock (friction compensation, 0..0x20)
+  steer_deadzone: 0                 # servo deadband compensation in bytes (0 = off)
   # Live camera decoding (see src/hardware/live_stream.py). "auto" = bundled ffmpeg raw pipe with
   # nobuffer/low_delay/probesize 32 (no H.264 frame threading), falling back to OpenCV with a single
   # decoder thread. Transport "auto" lets ffmpeg try UDP first, then TCP.

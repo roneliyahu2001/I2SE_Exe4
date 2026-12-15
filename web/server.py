@@ -28,13 +28,20 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src.config import DEFAULT_CONFIG_PATH, AppConfig, HardwareConfig, load_config, resolve_repo_path
-from src.control.controller import AutonomousController
-from src.hardware.rc_car_adapter import MockTransport, RCCarAdapter, build_live_stack, speed_to_throttle_byte
+from src.control.controller import build_controller
+from src.hardware.rc_car_adapter import (
+    MockTransport,
+    RCCarAdapter,
+    build_live_stack,
+    speed_to_throttle_byte,
+    validate_throttle_range,
+)
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 from src.pipeline import AutonomousPipeline
 from src.sim.simulator import FPVSimulator
 from src.video_source import NoOpActuator, RealtimePacer, VideoFileSource
-from src.vision.lane_detector import PolarityAdaptiveLaneDetector
+from src.vision.corridor_tracker import build_lane_detector
+from web.cv_view import CvDebugWorker
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MODES = ("video", "sim", "live")
@@ -47,9 +54,16 @@ CALIBRATION_KEYS = {
     # Live: the race pipeline / controller read these from the shared config every frame
     "autonomous_speed_scale": ("control", float),
     "show_roi_frame": ("recording", bool),
+    "reverse_recovery_enabled": ("control", bool),
 }
+# Session-only: "Save Config" never writes these, so a saved file cannot switch reversing on later
+UNSAVED_CALIBRATION_KEYS = ("reverse_recovery_enabled",)
 SPEED_SCALE_RANGE = (0.0, 100.0)  # GUI drive-speed slider range (%)
 SPEED_PRESETS = {"slow": 40.0, "normal": 65.0, "fast": 85.0, "turbo": 100.0}
+# Driving stacks selectable in the sidebar: name -> (vision.detector, control.controller)
+AUTONOMY_STACKS = {"classic": ("bev", "classic"), "racing": ("corridor", "racing")}
+VIEWS = ("overlay", "original", "cv_debug")
+CV_DEBUG_QUALITY = 60
 TELEMETRY_PUSH_HZ = 15.0  # /ws/telemetry push rate (sidebar gauges)
 
 
@@ -95,12 +109,24 @@ class CalibrationRequest(BaseModel):
     throttle_max_byte: Optional[int] = None
     autonomous_speed_scale: Optional[float] = None
     show_roi_frame: Optional[bool] = None
+    reverse_recovery_enabled: Optional[bool] = None  # opt-in; OFF = strictly forward-only
 
 
 class SpeedScaleRequest(BaseModel):
     preset: Optional[str] = None
     scale: Optional[float] = None  # absolute percent
     delta: Optional[float] = None  # relative step (the -/+ buttons)
+
+
+class ThrottleRangeRequest(BaseModel):
+    min_byte: Optional[int] = None
+    max_byte: Optional[int] = None
+    min_delta: int = 0  # relative nudges (the -/+ buttons)
+    max_delta: int = 0
+
+
+class AutonomyRequest(BaseModel):
+    stack: str
 
 
 class RoiRequest(BaseModel):
@@ -159,11 +185,15 @@ class RaceSession:
         # Per-view frame sequence + condition so streams wake up the instant a frame lands
         # (no sleep polling) and each frame is JPEG-encoded once, shared by all viewers.
         self.frame_cond = threading.Condition(self.lock)
-        self._view_seq: dict[str, int] = {"overlay": 0, "original": 0}
+        self._view_seq: dict[str, int] = {v: 0 for v in VIEWS}
         self._jpeg_cache: dict[tuple[str, int, int], tuple[int, bytes]] = {}
         self._live_source: Any = None
         self.latest_overlay: Optional[np.ndarray] = None
         self.latest_original: Optional[np.ndarray] = None
+        self.latest_cv_debug: Optional[np.ndarray] = None
+        self._detector: Any = None  # detector of the running race / manual feed
+        self._real_camera = False
+        self.cv_view = CvDebugWorker(cfg.vision, self._publish_cv_debug)
         self.telemetry: dict[str, Any] = self._blank_telemetry()
         self.last_recording: Optional[str] = None
         self.last_error: Optional[str] = None
@@ -203,6 +233,7 @@ class RaceSession:
     # -- frame callback ----------------------------------------------------
     def _on_frame(self, pkt: FramePacket, overlay: np.ndarray, det: LaneDetection, cmd: ControlCommand) -> None:
         now = time.perf_counter()
+        self.cv_view.submit(pkt.frame, self._detector, self._real_camera)  # no-op without a viewer
         with self.lock:
             prev = self.telemetry.get("_t", now)
             inst = 1.0 / max(1e-3, now - prev) if now > prev else 0.0
@@ -229,6 +260,12 @@ class RaceSession:
                 "reason": cmd.reason, "best_lap": best, "last_lap": last, "_lap_start": lap_start, "_t": now,
             }
 
+    def _publish_cv_debug(self, image: np.ndarray) -> None:
+        with self.lock:
+            self.latest_cv_debug = image
+            self._view_seq["cv_debug"] += 1
+            self.frame_cond.notify_all()
+
     def _publish_raw(self, frame: np.ndarray) -> None:
         """Publish the raw camera frame immediately (before vision / HUD) for the Raw view."""
         with self.lock:
@@ -238,7 +275,7 @@ class RaceSession:
 
     def wait_frame(self, view: str, last_seq: int, timeout: float = 1.0) -> int:
         """Block until the view's frame sequence passes ``last_seq`` (or timeout); return it."""
-        key = "original" if view == "original" else "overlay"
+        key = view if view in VIEWS else "overlay"
         with self.frame_cond:
             self.frame_cond.wait_for(
                 lambda: self._view_seq[key] != last_seq or self.shutdown_event.is_set(), timeout=timeout
@@ -249,6 +286,7 @@ class RaceSession:
         """Wake and end all streams now (safe to call from a signal handler, idempotent)."""
         self.shutdown_event.set()
         self.stop_event.set()
+        self.cv_view.close()
         with self.frame_cond:
             self.frame_cond.notify_all()
 
@@ -369,8 +407,14 @@ class RaceSession:
         """Speed dial state: scale %, effective top speed %, and the throttle byte it maps to."""
         c, hw = self.cfg.control, self.cfg.hardware
         scale = float(np.clip(c.autonomous_speed_scale, 0.0, 100.0))
-        top = float(c.speed_max_straight) * scale / 100.0
-        corner = float(c.speed_min_cruise) * scale / 100.0
+        if c.controller == "classic":
+            vmax, vmin = float(c.speed_max_straight), float(c.speed_min_cruise)
+        else:
+            live = self.mode == "live" and not self.mock
+            vmax = float(c.live_r_max_speed if live and c.live_r_max_speed is not None else c.r_max_speed)
+            vmin = float(c.live_r_min_speed if live and c.live_r_min_speed is not None else c.r_min_speed)
+        top = vmax * scale / 100.0
+        corner = vmin * scale / 100.0
         return {
             "scale": round(scale, 1),
             "range": list(SPEED_SCALE_RANGE),
@@ -398,6 +442,40 @@ class RaceSession:
             self.cfg.control.autonomous_speed_scale = float(np.clip(cur, *SPEED_SCALE_RANGE))
             return self.autonomous_speed()
 
+    def throttle_range(self) -> dict[str, Any]:
+        hw = self.cfg.hardware
+        lo, hi = int(hw.throttle_min_move_byte), int(hw.throttle_max_byte)
+        return {"min_byte": lo, "max_byte": hi, "min_hex": f"0x{lo:02X}", "max_hex": f"0x{hi:02X}"}
+
+    def set_throttle_range(self, req: ThrottleRangeRequest) -> dict[str, Any]:
+        """Live throttle window: applies to the next packet of a running race, no restart."""
+        with self.lock:
+            hw = self.cfg.hardware
+            lo = (hw.throttle_min_move_byte if req.min_byte is None else req.min_byte) + req.min_delta
+            hi = (hw.throttle_max_byte if req.max_byte is None else req.max_byte) + req.max_delta
+            try:
+                if self.adapter is not None:
+                    self.adapter.set_throttle_range(lo, hi)
+                lo, hi = validate_throttle_range(lo, hi, hw)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            hw.throttle_min_move_byte, hw.throttle_max_byte = lo, hi
+            return self.throttle_range()
+
+    def autonomy(self) -> dict[str, Any]:
+        pair = (self.cfg.vision.detector, self.cfg.control.controller)
+        name = next((k for k, v in AUTONOMY_STACKS.items() if v == pair), "custom")
+        return {"stack": name, "detector": pair[0], "controller": pair[1], "stacks": list(AUTONOMY_STACKS)}
+
+    def set_autonomy(self, stack: str) -> dict[str, Any]:
+        if stack not in AUTONOMY_STACKS:
+            raise HTTPException(400, f"stack must be one of {sorted(AUTONOMY_STACKS)}")
+        with self.lock:
+            if self.running:
+                raise HTTPException(409, "Stop the car before switching the autonomy stack")
+            self.cfg.vision.detector, self.cfg.control.controller = AUTONOMY_STACKS[stack]
+            return self.autonomy()
+
     def set_show_roi(self, show: bool) -> dict[str, Any]:
         with self.lock:
             self.cfg.recording.show_roi_frame = bool(show)
@@ -406,8 +484,11 @@ class RaceSession:
     # -- pipeline thread -----------------------------------------------------
     def _run_race(self, req: StartRequest) -> None:
         cfg = self.cfg
-        detector = PolarityAdaptiveLaneDetector(cfg.vision)
-        controller = AutonomousController(cfg.control)
+        # real-car camera preset for real footage / the physical car; mock + sim use the sim camera
+        real = self.mode == "video" or (self.mode == "live" and not self.mock)
+        detector = build_lane_detector(cfg.vision, live=real)
+        controller = build_controller(cfg.control, live=real)
+        self._detector, self._real_camera = detector, real
         adapter_for_race: Optional[RCCarAdapter] = None
         try:
             if self.mode == "video":
@@ -541,7 +622,8 @@ class RaceSession:
         from src.recording.overlay_and_recorder import render_hud_overlay
 
         cfg = self.cfg
-        detector = PolarityAdaptiveLaneDetector(cfg.vision)
+        detector = build_lane_detector(cfg.vision, live=not self.mock)
+        self._detector, self._real_camera = detector, not self.mock
         adapter_for_manual: Optional[RCCarAdapter] = None
         source = None
         try:
@@ -650,6 +732,8 @@ class RaceSession:
                 },
                 "calibration": self.calibration(),
                 "autonomous_speed": self.autonomous_speed(),
+                "throttle_range": self.throttle_range(),
+                "autonomy": self.autonomy(),
                 "live": self.live_telemetry(),
             }
 
@@ -734,9 +818,9 @@ class RaceSession:
 
     def jpeg_with_seq(self, view: str = "overlay", width: int = 640, quality: int = 80) -> tuple[int, Optional[bytes]]:
         """Newest frame of ``view`` as JPEG, encoded at most once per frame (shared by all viewers)."""
-        key = "original" if view == "original" else "overlay"
+        key = view if view in VIEWS else "overlay"
         with self.lock:
-            frame = self.latest_original if key == "original" else self.latest_overlay
+            frame = {"original": self.latest_original, "cv_debug": self.latest_cv_debug}.get(key, self.latest_overlay)
             seq = self._view_seq[key]
             cached = self._jpeg_cache.get((key, int(width), int(quality)))
         if frame is None:
@@ -943,7 +1027,7 @@ def create_app(
 
     @app.post("/api/config/save")
     def save_cal() -> dict[str, Any]:
-        values = session.calibration()
+        values = {k: v for k, v in session.calibration().items() if k not in UNSAVED_CALIBRATION_KEYS}
         save_calibration_to_yaml(app.state.config_path, values)
         return {"saved": True, "path": str(app.state.config_path), "values": values}
 
@@ -954,6 +1038,14 @@ def create_app(
     @app.post("/api/autonomous/speed")
     def set_auto_speed(req: SpeedScaleRequest) -> dict[str, Any]:
         return session.set_autonomous_speed(req)
+
+    @app.post("/api/throttle")
+    def set_throttle(req: ThrottleRangeRequest) -> dict[str, Any]:
+        return session.set_throttle_range(req)
+
+    @app.post("/api/autonomy")
+    def set_autonomy(req: AutonomyRequest) -> dict[str, Any]:
+        return session.set_autonomy(req.stack)
 
     @app.post("/api/view/roi")
     def set_roi(req: RoiRequest) -> dict[str, Any]:
@@ -999,6 +1091,9 @@ def create_app(
     jpeg_q = int(getattr(cfg.web, "jpeg_quality", 65))
     stream_w = int(getattr(cfg.web, "stream_width", 640))
 
+    def quality_of(view: str) -> int:
+        return CV_DEBUG_QUALITY if view == "cv_debug" else jpeg_q
+
     @app.get("/stream.mjpg")
     def stream(view: str = "overlay", max_frames: int = 0) -> StreamingResponse:
         # Legacy / fallback MJPEG: wakes on the frame condition (no sleep polling). Browsers can
@@ -1007,6 +1102,15 @@ def create_app(
 
         def gen() -> Iterator[bytes]:
             sent, last_seq, last_t = 0, -1, 0.0
+            if view == "cv_debug":
+                session.cv_view.subscribe()
+            try:
+                yield from frames(sent, last_seq, last_t)
+            finally:
+                if view == "cv_debug":
+                    session.cv_view.unsubscribe()
+
+        def frames(sent: int, last_seq: int, last_t: float) -> Iterator[bytes]:
             while (max_frames <= 0 or sent < max_frames) and not session.shutdown_event.is_set():
                 seq = session.wait_frame(view, last_seq, timeout=1.0)
                 if session.shutdown_event.is_set():
@@ -1017,7 +1121,7 @@ def create_app(
                 dt = time.perf_counter() - last_t
                 if dt < min_period:
                     time.sleep(min_period - dt)
-                seq, data = session.jpeg_with_seq(view, stream_w, jpeg_q)
+                seq, data = session.jpeg_with_seq(view, stream_w, quality_of(view))
                 if data is None:
                     continue
                 last_seq, last_t = seq, time.perf_counter()
@@ -1038,6 +1142,7 @@ def create_app(
         """
         await websocket.accept()
         last_seq = -1
+        watching_cv = False  # the CV debug view is rendered only while somebody watches it
         try:
             while not session.shutdown_event.is_set():
                 try:
@@ -1048,17 +1153,24 @@ def create_app(
                 if msg.startswith("view:"):
                     view = msg[5:] or view
                     last_seq = -1
+                if (view == "cv_debug") != watching_cv:
+                    watching_cv = not watching_cv
+                    (session.cv_view.subscribe if watching_cv else session.cv_view.unsubscribe)()
                 seq = await run_in_threadpool(session.wait_frame, view, last_seq, 2.0)
                 if session.shutdown_event.is_set():
                     break
-                seq, data = await run_in_threadpool(session.jpeg_with_seq, view, stream_w, jpeg_q)
+                seq, data = await run_in_threadpool(session.jpeg_with_seq, view, stream_w, quality_of(view))
                 if data is None or seq == last_seq:
+                    last_seq = seq  # nothing to show yet: the next request waits instead of spinning
                     await websocket.send_text("nofile")  # keep-alive; client re-requests
                     continue
                 last_seq = seq
                 await websocket.send_bytes(data)
         except WebSocketDisconnect:
             return
+        finally:
+            if watching_cv:
+                session.cv_view.unsubscribe()
         try:
             await websocket.close(code=1001)  # going away: server shutting down
         except Exception:  # noqa: BLE001 - client may already be gone

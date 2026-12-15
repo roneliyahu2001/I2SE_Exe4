@@ -356,3 +356,134 @@ From the latest physical-car run (`runs/20261214_183628_web_live_car/original.mp
          - **Animated SVG Steering Wheel** rotating smoothly in real time to match `wheel` (`0%` = full left, `50%` = straight, `100%` = full right) with live `Wheel: XX.X%` readout (and hex byte `0x..` when on live car).
          - **Circular SVG Speed Gauge** showing live `XX% SPEED` and `Speed: XX.X%` (and hex throttle byte `0x..`).
        - **Live Drive Speed Control:** interactive **Drive Speed slider** + `-` / `+` buttons and 1-click speed presets (**Slow 40%**, **Normal 65%**, **Fast 85%**, **Turbo 100%**) that update `control.autonomous_speed_scale` (and/or live throttle cap) immediately on the running controller without restarting the race.
+
+---
+
+## 11. Master Performance & Autonomy Upgrade Plan (Inspired by `last-ex` — Max Laps/Min, Sub-230 ms Latency & Mini CV Debug View)
+
+> **Current Measured Baseline (2026-12-15):** Physical glass-to-glass latency is down to **~250 ms** (Section 10 `FFmpegPipeVideoSource` + immediate UDP + right-side telemetry sidebar implemented). Target is to push glass-to-glass latency **≤ 229 ms**, eliminate off-mat false driving & corner run-outs, maximize clean laps/min on the real car, and add a live **"What the Computer Sees" CV Debug Mini-Screen** on the right sidebar.
+
+### Key Gaps Remaining vs. Field-Proven `last-ex` Architecture
+1. **Latency (~250 ms → ≤ 225 ms target):**
+   - `src/hardware/live_stream.py`: `_LatestFrameSource.read_frame()` polls with `time.sleep(0.002)` (on Windows default 15.6 ms timer granularity this adds **~8–15 ms average wakeup lag**). Replace polling with a `threading.Condition` notified inside `_publish()` for ~0 ms wakeup.
+   - `FFmpegPipeVideoSource.build_command()`: add explicit `-threads 1` and `-flags2 fast` + `-max_delay 0 -reorder_queue_size 0` to eliminate any residual decode buffering; avoid redundant `cv2.resize()` in `read_frame()` when dimensions match.
+   - Vision hot path (`640×360` BEV IPM + `stackBlur` + flood-fill takes ~9–11 ms) → moving to a `320 px` perspective ROI corridor detector cuts vision to **~2–3 ms** (saving another **~7–8 ms**).
+   - Browser video rendering (`web/static/app.js`): render `/ws/stream` binary JPEG frames onto a `<canvas>` via `createImageBitmap(blob)` (zero `<img>` layout/reflow or `URL.revokeObjectURL` pauses) and ensure the live-feed preview can optionally publish raw/overlay with zero extra buffer hops.
+2. **Vision (`src/vision/`): Direct Perspective 3-Line Corridor Tracker & Strict Off-Mat Rejection:**
+   - Replace/upgrade BEV on sheet tracks (`white_board`, `pink_mat` / `light` & `pink` themes) with a fast `320 px` perspective **Three-Line Corridor Tracker** (`extract_thin_lines` black-hat `11×11`, `sheet_fraction=0.55`, `corridor_max_line_density=0.15`):
+     - **Strict Off-Mat & Hand Rejection:** require minimum sheet coverage (`light >= 0.45`, `pink >= 0.10`), relative brightness floor (`V >= 0.75 * p90` on white mats to reject light-grey floors), and **hue IQR spread `<= 14.0`** on pink mats (immediately rejects hands/skin in front of the lens and bare grey floors—fixes the Section 9 off-mat driving bug).
+     - **Pink White/Black Ink Support:** hue-wrapping sheet mask (`H in 140..179 or 0..8, S >= 50, V >= 60`) + line-contrast image `min(brightness, chroma)` where `chroma = S * V / (V + 60)`.
+     - **Depth-Scaled Blob Classification:** classify connected components into `DASH` / `SOLID` / `AMBIGUOUS` (`dash_len = 4.0 + 0.0055 * depth^2`), demote edge-cut dashes on pink, and enforce **perpendicular sheet-on-both-sides** for dashes.
+     - **Online Linear Half-Width Learning (`hl(y) = pl*y + ql`, `hr(y) = pr*y + qr`):** learned only on straight stretches (`RMSE <= 4.0 px`) with full sheet coverage, plus dash-vs-border bias interpolation in dash gaps.
+     - **Early Corner Border Sweeps (`curvature`):** detect when a tracked border turns sideways (`L`-shape blob or faint black-hat ridge traced column-by-column; reject `T`-junctions; require sheet above & below), rate by **inner-apex depth ratio (`apex_ratio`)**, protect straights with an **inner-wall guard** (cap `0.35` while inner wall runs past `q = 0.6`), and release + hold for **180° hairpins** (outer apex `>= 0.7`, inner tip `<= 0.5`, lookahead `>= 0.3`, hold up to 20 frames with early settle exit).
+     - **Innovation-Gated `SignalFilter`:** damps 1-frame spikes (`0.2x`) until confirmed within 2 frames; fast attack / slow release on `curvature`.
+     - **Dark-Mat Path:** HSV navy mask + `2.3x` relative dash brightness + 28 scanlines + 2D dash chaining + 25-frame on-mat-only `auto` theme voting.
+3. **High-Speed Delay-Tolerant Control & Non-Stalling Actuation (`src/control/`, `src/hardware/`):**
+   - **Actuator (`src/hardware/rc_car_adapter.py`):**
+     - Add **`steer_throttle_boost`** (default `+4` bytes at full lock, scaled by `|wheel - 50| / 50`, clamped `<= 0xFF`) so the 1:64 car never stalls under full-lock steering friction in tight corners.
+     - Add **`steer_deadzone`** byte compensation (jump past servo deadband on any `|wheel - 50| >= 0.5%`) and live thread-safe `set_throttle_range(min_byte, max_byte)` from the Web UI without restarting.
+   - **Controller (`src/control/controller.py`):**
+     - Separate **Simulator** vs **Real-Car Live** (and **Tight-Track / Pink**) presets tuned for 200–250 ms real delay.
+     - **Progressive P gain** (`kp * e * (1 + 0.7 * |e|)`), **median-of-3 glitch filter**, low-pass & capped **D term (`±30%`)**, and **zoned integral anti-windup** (`ki` integrates only on straights `|e| <= 0.25` to cancel car pull; bleeds off with `0.5 s` time constant in corners).
+     - **Curvature Feed-Forward & Turn Commit:** signals `< 0.4` only slow the car (no inner-wall hugging); `>= 0.4` commits with `1.6×` floor and `2000 %/s` slew rate (full lock in ~50 ms).
+     - **Corner Lock (Tight Hairpins):** latch full steering lock when `|lookahead| >= 0.45` for 2 frames + recent curvature cue `>= 0.15` within `0.6 s`; release cleanly when `lookahead * dir < 0.40` (or opposite S-bend) for instant straightaway exit acceleration.
+     - **Max-Laps Speed Schedule ("Slow In, Carry Momentum, Fast Out"):** pre-curve braking on `max(|lookahead|, |lookahead - offset|, |curvature|)` (`0.25 -> 0.60`), **no `0x80` entry-coast / no pulse throttle**, continuous powered cornering via `min_throttle + steer_throttle_boost`, fast exit ramp on confirmed straights, `0.4 s` dropout ride-out, and `start_confirm_frames = 3` after stop.
+4. **Offline Sim-to-Real Verification (`src/benchmark/real_car_check.py`):**
+   - Add a `RealCarEmulator` wrapper around the simulator actuator modelling real-car imperfections (**6–8 frames / 200–260 ms delay**, `±10%` steering pull, `20%` steering deadband, real throttle byte mapping, and `steering_load = 9` bytes of full-lock friction) so speed/gain upgrades are stress-tested for **max laps + 0 violations** before running on the real car.
+5. **Mini "What the Computer Sees" CV Debug Screen in Right Sidebar (`src/vision/`, `src/pipeline.py`, `web/`):**
+   - Add a compact, toggleable **CV Vision Mini-Screen** (`320×160` aspect-matched ROI/processed frame) in the right-side sidebar (`web/static/index.html` `.col-side`) showing exactly how the algorithm sees the track in real time:
+     - Rejected background (dark slate) vs detected road/sheet mask (tinted overlay).
+     - Color-coded classified lines: **Yellow** = accepted `DASH` blobs + dash chain, **Cyan** = tracked `LEFT` solid border, **Lime Green** = tracked `RIGHT` solid border, **Grey** = `AMBIGUOUS`/ignored blobs.
+     - **Magenta/Red** = active border-sweep (`L`-turn / faint ridge) + inner-apex depth line (`q`) & inner-wall guard line.
+     - Fitted centerline trace, near/lookahead target dots, and a 1-line debug header (`THEME | DASHES | CURV [COMMIT/LOCK/GUARD] | HUE-IQR | VIS ms`).
+   - **Zero Control-Path Overhead:** generate the debug image ONLY on the async post-processing thread (only when a CV debug viewer is connected / toggled ON, throttled to ~12–15 Hz JPEG Q60) via `/ws/stream?view=cv_debug` using the same single-frame-in-flight ACK protocol.
+
+---
+
+## 12. Section 11 status (2026-12-15, dev-ran): implemented, verified offline only, NOT driven on the car
+
+**Default driver is still the old stack.** `vision.detector: "bev"` + `control.controller: "classic"`. The new stack
+(`"corridor"` + `"racing"`) is selectable in the sidebar ("Autonomous driver") or in `config/default.yaml`.
+It is not the default because it lost the robustness comparison. 40 s simulator runs; a run is clean with no
+violation and no stall:
+
+| Stack | delay 1 frame | delay 7 frames (~230 ms) |
+|---|---|---|
+| bev + classic | 36/36 (3 tracks x 3 themes x 4 seeds) | 18/18 |
+| corridor + classic | 16/18 | 10/18 |
+| corridor + racing, Section 11 gains | hairpin 15/24 | 0/18 (speed 75 %) |
+| corridor + racing, `live_r_*` gains, 30-50 % speed | - | 17/18 (oval, s_curve; hairpin not run) |
+
+`real_car_check` (deadband, throttle bytes, 30 s): bev + classic 12/18 clean, corridor + racing 14/18. Both fail on the hairpin.
+When it stays on track, the new stack is faster in the simulator (3 laps against about 2 in 60 s on oval / s_curve, 1-frame delay).
+
+### Where things are
+- `src/vision/corridor_tracker.py`, `src/vision/cv_debug.py`: tracker and mini-screen renderer.
+- `RacingController` in `src/control/controller.py`; `live_r_*` config keys override `r_*` on the real car.
+- `src/benchmark/real_car_check.py`: `python -m src.benchmark.real_car_check --stack classic|racing --delays 0 6 8`.
+  Its car constants (break-away byte 0x8A, top speed at 0xA8) are assumptions. Measure them on the car.
+- `web/cv_view.py`: worker thread, alive only while the CV view is open. If the classic stack drives, it runs the corridor
+  tracker in SHADOW on the same frames. Use this to judge the new tracker on the real car before letting it drive.
+- Adapter: `steer_throttle_boost`, `steer_deadzone`, `set_throttle_range`; API `POST /api/throttle`, `POST /api/autonomy`.
+
+### Deviations from Section 11, with reasons
+- Live camera geometry was measured on our recordings: horizon 0.517, width slope 4.0, dash term 0.0095 (plan: 0.555 / 2.4 / 0.0055).
+- `-reorder_queue_size 0` is passed for `rtsp://` inputs only; ffmpeg refuses it elsewhere.
+- Extra "lane evidence" gate: tracking starts only on dashes or on both borders (a bare floor has edges too).
+
+### Known problems / next steps
+1. Hairpin, s = 6.0-6.5 m: the two legs nearly touch and the corridor trace hops to the neighbouring leg (the near offset jumps by
+   0.7 in 2 frames while the car is centred). The outcome flips with small speed or seed changes: never judge a fix on one run.
+2. Glass-to-glass latency has not been re-measured after the Condition / ffmpeg / canvas changes.
+3. The default throttle window is now 0x94..0x98 (5 byte values). Widen it live with the sidebar nudges, then Save Config.
+
+## 13. Forensic fix port from `last-ex` (2026-12-16, dev-ran): verified offline only, NOT driven on the car
+
+**Attribution.** The trace core (`src/vision/corridor_trace.py`), the cue logic and the steering law of `RacingController`
+are adapted from https://github.com/ilaigoren/last-ex (author: ilaigoren; no licence file). Check that the course rules
+allow this before submitting.
+
+**The default is still bev + classic.** The rule for switching was zero violations in every check; the racing stack has two
+left (emulator, dark hairpin, 8-frame delay). Select it in the sidebar ("Autonomous driver") or in `config/default.yaml`.
+
+Replaces the racing numbers and "known problem 1" of section 12. Clean = no violation and no stop.
+
+| Simulator | delay 1 frame | delay 7 frames (~230 ms) |
+|---|---|---|
+| racing, before | hairpin 15/24 | 0/18 (speed 75 %) |
+| racing, now (`r_max_speed: 60`, 4 seeds, 40 s) | 36/36 | 36/36 |
+| racing at 75 (3 seeds, 30 s; before the last hairpin fixes) | 27/27 | 26/27 |
+| classic (3 seeds, 30 s) | 27/27 | 27/27 |
+
+Distance in the same 30 s runs, racing at 60 and 75 mixed vs classic: 14.1 m vs 8.1 m (7 frames), 16.1 m vs 10.2 m (1 frame).
+
+| `real_car_check`, 40 s, 18 runs per cell | delay 0 | 6 | 8 | total clean | laps |
+|---|---|---|---|---|---|
+| classic | 16 | 14 | 6 | 36/54 | 40 |
+| racing | 18 | 18 | 16 | 52/54 | 54 |
+
+(seeds 42, 1, 2.) The checker now also fails a car that stands still for more than 1.5 s after moving off; before, a permanent
+stop counted as clean.
+
+Recordings: run `20261215_205047` has 0 detections on its 56 off-mat frames. Steering there passes 60 % at frame 15 (before: 17),
+but it is weaker than the old code on frames 17-18 (69 / 73 % against 73 / 84 %), full lock still comes at frame 19 in both,
+and the car leaves the mat at frame 21. The first usable cue is ~280 ms before the edge,
+about one loop delay, so at that speed steering alone cannot save the corner: drive slower. Vision: 2.1-4.4 ms mean per recording
+on an idle PC at 720p (target was < 4 ms).
+
+### What changed
+- Steering math on the signed -100..+100 scale, full-size D term, `_held_curvature`, veto, no crippled `live_r_*` overrides.
+- Trace: continues last frame's line per row; first line outward is the border; a lone solid line in a bend is the OUTER border;
+  a fork of two borders is not a dash; blurred dashes are added at 10 % contrast.
+- Cue: blob and faint sweeps. The inner-wall guard ignores rows where the border must be out of view. The "sheet on both sides"
+  test is skipped on the dark mat (a kerb lies outside its border).
+- Path: dash-to-dash chain and arc length along it instead of a quadratic fit.
+- `control.reverse_recovery_enabled` (default false): one attempt after a lane-lost stop, at most 0.7 s, byte >= 0x6C. The web
+  toggle is for the session only; "Save Config" never writes it. With it off, no packet can go below 0x80.
+
+### Known problems
+1. `throttle_min_move_byte` / `throttle_max_byte` are both 200 (0xC8) in `config/default.yaml`: every forward command drives at the
+   same speed, so slowing for corners has no effect. The emulator results above use 0x94..0x98.
+2. Dark hairpin at 8 frames delay: the lock comes slightly late and the car crosses the limit by about 1 mm.
+3. A car parked facing the gap between two track sections (no dashes ahead) is now reported as "no lane" and will not start.
+4. Reverse recovery is tested at packet level only, never on the car.
