@@ -6,11 +6,11 @@ import argparse
 from pathlib import Path
 
 from src.config import AppConfig, load_config, resolve_repo_path
-from src.control.controller import AutonomousController
+from src.control.controller import build_controller
 from src.pipeline import AutonomousPipeline, PipelineSummary
 from src.sim.simulator import FPVSimulator, SimMetrics
 from src.video_source import NoOpActuator, VideoFileSource
-from src.vision.lane_detector import PolarityAdaptiveLaneDetector
+from src.vision.corridor_tracker import build_lane_detector
 
 
 def run_video_file(
@@ -21,8 +21,8 @@ def run_video_file(
     record: bool = True,
 ) -> PipelineSummary:
     source = VideoFileSource(video_path, max_frames=max_frames)
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    detector = build_lane_detector(cfg.vision, live=True)  # real FPV footage: real-car camera preset
+    controller = build_controller(cfg.control, live=True)
     actuator = NoOpActuator()
 
     pipeline = AutonomousPipeline(
@@ -56,8 +56,8 @@ def run_simulation(
         theme_override=theme_override,
         seed=seed,
     )
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    detector = build_lane_detector(cfg.vision)
+    controller = build_controller(cfg.control)
 
     pipeline = AutonomousPipeline(
         source=sim,
@@ -103,8 +103,8 @@ def run_live_car(
         mock_track=mock_track,
         mock_theme=mock_theme,
     )
-    detector = PolarityAdaptiveLaneDetector(cfg.vision)
-    controller = AutonomousController(cfg.control)
+    detector = build_lane_detector(cfg.vision, live=not is_mock)
+    controller = build_controller(cfg.control, live=not is_mock)
     mode_label = "LIVE:MOCK" if is_mock else "LIVE:CAR"
     run_name = "live_mock" if is_mock else "live_car"
 
@@ -127,6 +127,63 @@ def run_live_car(
         raise
     finally:
         adapter.close()
+
+
+def run_unified(
+    cfg: AppConfig,
+    mode: str | None = None,
+    track_path: Path | None = None,
+    theme_override: str | None = None,
+    duration_sec: float = 60.0,
+    seed: int = 1234,
+    allow_fallback: bool = False,
+    output_dir: Path | None = None,
+    record: bool = True,
+) -> tuple[PipelineSummary, SimMetrics | None]:
+    """Run the unified autonomous pipeline in MODE=SIMULATION, REAL_CAR, or MOCK_HARDWARE."""
+    from src.hardware.factory import create_car_backend
+
+    backend = create_car_backend(
+        cfg=cfg,
+        mode=mode,
+        track_path=track_path,
+        theme_override=theme_override,
+        duration_sec=duration_sec,
+        seed=seed,
+        allow_fallback=allow_fallback,
+    )
+    real = backend.mode_label == "LIVE:CAR"
+    detector = build_lane_detector(cfg.vision, live=real)
+    controller = build_controller(cfg.control, live=real)
+    pipeline = AutonomousPipeline(
+        source=backend.source,
+        detector=detector,
+        controller=controller,
+        actuator=backend.actuator,
+        config=cfg,
+        mode_label=backend.mode_label,
+        record=record,
+        run_name=backend.run_name,
+        output_dir=output_dir,
+    )
+    try:
+        summary = pipeline.run(max_duration_sec=duration_sec)
+        sim_metrics: SimMetrics | None = None
+        if backend.simulator is not None:
+            sim_metrics = backend.simulator.get_metrics()
+            summary.laps_completed = sim_metrics.laps_completed
+            summary.lane_violations = sim_metrics.lane_violations
+            summary.extra["lane_stay_pct"] = sim_metrics.lane_stay_pct
+            summary.extra["cte_rmse_m"] = sim_metrics.cte_rmse_m
+            summary.extra["max_abs_cte_m"] = sim_metrics.max_abs_cte_m
+            summary.extra["total_distance_m"] = sim_metrics.total_distance_m
+        return summary, sim_metrics
+    except KeyboardInterrupt:
+        print(f"\n[{backend.mode.lower()}] Ctrl-C received — triggering E-STOP...")
+        backend.emergency_stop()
+        raise
+    finally:
+        backend.close()
 
 
 def _print_summary(title: str, s: PipelineSummary, sim_m: SimMetrics | None = None) -> None:
@@ -172,6 +229,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # unified run subcommand (MODE=SIMULATION | REAL_CAR | MOCK_HARDWARE)
+    p_run = sub.add_parser(
+        "run",
+        help="Run unified autonomous pipeline driven by MODE (SIMULATION | REAL_CAR | MOCK_HARDWARE)",
+    )
+    p_run.add_argument(
+        "--mode",
+        type=str,
+        default=None,
+        help="Override MODE env/config: SIMULATION, REAL_CAR, or MOCK_HARDWARE",
+    )
+    p_run.add_argument("--track", type=str, default=None, help="Track YAML for SIMULATION/MOCK_HARDWARE")
+    p_run.add_argument("--theme", choices=["dark_mat", "white_board", "pink_mat"], default=None)
+    p_run.add_argument("--polarity", choices=["auto", "dark_road", "light_road"], default=None)
+    p_run.add_argument("--duration", type=float, default=60.0, help="Race duration in seconds (default: 60)")
+    p_run.add_argument("--seed", type=int, default=1234, help="Simulator random seed")
+    p_run.add_argument(
+        "--allow-fallback",
+        action="store_true",
+        help="In REAL_CAR mode, fall back to MOCK_HARDWARE if the car is unreachable",
+    )
+    p_run.add_argument("--output-dir", type=str, default=None, help="Optional explicit output directory")
+    p_run.add_argument("--no-record", action="store_true", help="Skip writing MP4/CSV outputs")
+
+    # manual starter subcommand (naomital/my-car-control keyboard controller)
+    sub.add_parser(
+        "manual",
+        help="Launch official starter manual keyboard controller (car_control/beginner_car_control.py)",
+    )
+
     # video subcommand (Phase 2)
     p_vid = sub.add_parser("video", help="Run vision + control + yellow overlay on FPV video(s)")
     p_vid.add_argument("--input", type=str, default=None, help="Path to a single input MP4 video")
@@ -190,7 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to track YAML config (default: config/tracks/oval.yaml)",
     )
     p_sim.add_argument("--all-tracks", action="store_true", help="Run all tracks in config/tracks/")
-    p_sim.add_argument("--theme", choices=["dark_mat", "white_board"], default=None)
+    p_sim.add_argument("--theme", choices=["dark_mat", "white_board", "pink_mat"], default=None)
     p_sim.add_argument("--duration", type=float, default=60.0, help="Race duration in seconds (default: 60)")
     p_sim.add_argument("--seed", type=int, default=1234, help="Random seed for camera/lighting realism")
     p_sim.add_argument("--output-dir", type=str, default=None, help="Optional explicit output directory")
@@ -205,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--duration", type=float, default=60.0, help="Race duration in seconds (default: 60)")
     p_live.add_argument("--polarity", choices=["auto", "dark_road", "light_road"], default=None)
     p_live.add_argument("--track", type=str, default="config/tracks/oval.yaml", help="Track for mock hardware mode")
-    p_live.add_argument("--theme", choices=["dark_mat", "white_board"], default=None)
+    p_live.add_argument("--theme", choices=["dark_mat", "white_board", "pink_mat"], default=None)
     p_live.add_argument("--output-dir", type=str, default=None, help="Optional explicit output directory")
     p_live.add_argument("--no-record", action="store_true", help="Skip writing MP4/CSV outputs")
 
@@ -237,6 +324,33 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
+
+    if args.command == "run":
+        if args.polarity:
+            cfg.vision.polarity_mode = args.polarity
+        tp = resolve_repo_path(args.track) if args.track else None
+        out_dir = Path(args.output_dir) if args.output_dir else None
+        summary, sim_m = run_unified(
+            cfg=cfg,
+            mode=args.mode,
+            track_path=tp,
+            theme_override=args.theme,
+            duration_sec=args.duration,
+            seed=args.seed,
+            allow_fallback=args.allow_fallback,
+            output_dir=out_dir,
+            record=not args.no_record,
+        )
+        _print_summary(summary.mode, summary, sim_m)
+        if sim_m is not None:
+            return 0 if (sim_m.laps_completed >= 1 and sim_m.lane_violations == 0) else 1
+        return 0
+
+    if args.command == "manual":
+        from car_control.beginner_car_control import main as manual_main
+
+        manual_main()
+        return 0
 
     if args.command == "video":
         if args.polarity:

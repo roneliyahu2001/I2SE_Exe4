@@ -22,7 +22,7 @@ A production-clean, real-time autonomous driving framework for mini Wi-Fi FPV RC
 | **Real FPV Videos (`8` classroom clips, both track styles)** | **106.2 – 183.6 FPS** core throughput, **99.7% – 100.0%** valid detection | ≥ 30 FPS real-time + yellow centerline |
 | **Closed-Loop 60 s Simulator Races (`oval`, `s_curve`, `hairpin`)** | **2 – 3 full laps** per 60 s (`175 – 197 FPS`), **1.6 – 2.7 cm** CTE RMSE | ≥ 1 lap in < 60 s |
 | **Out-of-Lane Violations (all 3 simulator tracks)** | **0 violations** (`100.0%` lane stay) | 0 lane departures |
-| **Automated Test Suite (`pytest -v`)** | **26 / 26 passing** (vision, control, recorder, sim E2E, UDP hardware, web API) | Full verification |
+| **Automated Test Suite (`pytest -v`)** | **56 / 56 passing** (vision + latency, control, recorder + async pipeline, sim E2E, starter UDP protocol parity, MODE factory, web API + physical-car live feed) | Full verification |
 
 ### Dual-Surface Visual Proof (12-Frame Evenly-Spaced Overlay Contact Sheets)
 
@@ -117,11 +117,53 @@ python3 -m src.cli sim --track config/tracks/oval.yaml --duration 60
 python3 -m src.cli sim --all-tracks --duration 60
 ```
 
-### 4. Launch the Smartphone App (Local Wi-Fi + ASCII QR Code)
+### 4. Unified `MODE` Switching (`SIMULATION` vs `REAL_CAR`)
+Copy `.env.example` to `.env` (or pass `--mode` / set `MODE` in your shell) to run the exact same autonomous pipeline against either the 3D simulator or the physical Wi-Fi FPV car:
+
+```bash
+cp .env.example .env
+```
+
+- **Run in Simulation (`MODE=SIMULATION` — default, no hardware required):**
+  ```bash
+  # Linux / macOS:
+  MODE=SIMULATION python3 -m src.cli run --duration 60
+
+  # Windows (PowerShell):
+  $env:MODE="SIMULATION"; python -m src.cli run --duration 60
+  ```
+- **Run on the Physical Wi-Fi RC Car (`MODE=REAL_CAR`):**
+  1. Power on the FPV RC car and connect your computer to the car's Wi-Fi network (e.g. `FPV-XXXX`).
+  2. *(Optional sanity check)* Open `rtsp://172.16.11.1/live/ch00_1` in VLC (`Media > Open Network Stream`) or test manual keyboard driving with the official starter script:
+     ```bash
+     python3 car_control/beginner_car_control.py
+     # or: python3 -m src.cli manual
+     ```
+  3. Launch autonomous driving on the real car:
+     ```bash
+     # Linux / macOS:
+     MODE=REAL_CAR python3 -m src.cli run --duration 60
+
+     # Windows (PowerShell):
+     $env:MODE="REAL_CAR"; python -m src.cli run --duration 60
+     ```
+  *(You can also override `CAR_IP`, `CONTROL_PORT`, and `RTSP_URL` in `.env` or `config/default.yaml`, or use `MODE=MOCK_HARDWARE` to exercise the full 16-byte UDP/XOR packet layer offline against the simulator.)*
+
+<table>
+  <tr>
+    <td align="center"><strong>Car Box</strong><br><img src="assets/fpv_car_box.jpg" alt="FPV Car packaging" width="260"></td>
+    <td align="center"><strong>Physical Wi-Fi FPV Car</strong><br><img src="assets/fpv_car_toy.jpg" alt="FPV Car with roof camera" width="260"></td>
+  </tr>
+</table>
+
+### 5. Launch the Smartphone App (Local Wi-Fi + ASCII QR Code)
 ```bash
 python3 -m src.cli web
+# Starts in Simulation by default; set MODE=REAL_CAR to start directly in Live Car mode
 ```
 Scan the **ASCII QR code** printed in your terminal with any smartphone on the same Wi-Fi network to view the live FPV overlay, switch between `Video Replay` / `FPV Simulator` / `Live RC Car`, run race-day steering/throttle pulse tests, trigger the giant red **E-STOP**, or download recorded race `.zip` bundles in one tap.
+
+**Physical car on the track:** select **Live RC Car** → the app probes the car (`172.16.11.1`) and shows *"Car not reachable … check Wi-Fi connection"* if the laptop is not on the car's Wi-Fi (it never silently swaps in the simulator). **Start Live Feed** shows the real RTSP camera with a **Vision Overlay / Raw Camera** toggle so you can verify the yellow centerline on the actual track, drive manually (WASD / arrows / D-pad, speed slider, E-STOP), then press **Start Autonomous Race**. Manual driving exists only for the physical car; the *Bench options → Mock hardware* checkbox is an explicit, clearly labelled bench-test path.
 
 ---
 
@@ -129,10 +171,12 @@ Scan the **ASCII QR code** printed in your terminal with any smartphone on the s
 
 | Mode | Command | Description |
 | :--- | :--- | :--- |
+| **Unified `MODE` Run** | `MODE=SIMULATION\|REAL_CAR python3 -m src.cli run` | Single entry point driven by `MODE` (`.env`, OS env, `config/default.yaml`, or `--mode`), routing the identical autonomy pipeline to either the simulator or the physical car. |
+| **Manual Starter Control** | `python3 car_control/beginner_car_control.py` *(or `python3 -m src.cli manual`)* | Official starter keyboard driver from `naomital/my-car-control` (`A/D` steer, `C` center, `W/S` drive, `SPACE` stop, `X` full stop, `Q/ESC` quit) for quick Wi-Fi & hardware verification. |
 | **Video Replay** | `python3 -m src.cli video --input <path.mp4>` | Runs real-time lane detection, control calculation, yellow centerline HUD, and synchronized bundle recording on recorded FPV footage. Add `--batch` to process all videos in `data/raw_videos/`. |
 | **FPV Simulation** | `python3 -m src.cli sim --track <track.yaml> --duration 60` | Runs the strict vision-only closed-loop controller inside the low-angle FPV 3D simulator, counting completed laps and lane violations. |
 | **Live RC Car** | `python3 -m src.cli live --real` *(or `--mock` offline)* | Connects to the physical car's RTSP stream (`172.16.11.1`) and UDP control port (`23458`) with a 20 Hz heartbeat, 0.5 s frame-stall watchdog, and auto-fallback to byte-level mock hardware when offline. |
-| **Web App** | `python3 -m src.cli web` | Starts the FastAPI mobile-first controller, live MJPEG stream, race-day calibration panel, giant red E-STOP, and `.zip` bundle downloader (with terminal LAN URL + ASCII QR code). |
+| **Web App** | `python3 -m src.cli web` | Starts the FastAPI mobile-first controller: autonomous Simulator / Video races, **physical-car live feed + manual drive** (Live RC Car only), race-day calibration, giant red E-STOP, and `.zip` bundle downloader (with terminal LAN URL + ASCII QR code). |
 | **Auto-Tuner** | `python3 -m src.cli tune` | Bounded two-stage coordinate search (`10–12` candidates screened across 3 tracks, top-1 validated on full 60 s races subject to 0 lane violations). Add `--apply` to persist improved gains. |
 | **Benchmark** | `python3 -m src.cli benchmark` | Evaluates FPS, latency, valid-detection %, steering smoothness, laps, and CTE across all 8 real videos and 3 simulator tracks, generating charts in `docs/assets/` and [`docs/RESULTS.md`](docs/RESULTS.md). |
 
@@ -150,6 +194,7 @@ Every recorded run (Video, Simulation, Live Car, or Web App) creates a directory
 
 ## Engineering Documentation
 
+- [AI Agent Handoff & Master To-Do Roadmap (`docs/AGENTS.md`)](docs/AGENTS.md)
 - [Software Requirements Specification (`docs/SRS.md`)](docs/SRS.md)
 - [Technical Review of FPV/RC Simulators (`docs/SIMULATION_REVIEW.md`)](docs/SIMULATION_REVIEW.md)
 - [Testing & Verification Strategy (`docs/TESTING_STRATEGY.md`)](docs/TESTING_STRATEGY.md)

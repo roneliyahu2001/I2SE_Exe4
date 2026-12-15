@@ -48,12 +48,18 @@ class TrackModel:
         dash_width_m: float = 0.018,
         start_s_m: float = 0.30,
         margin_m: float = 0.70,
+        texture_supersample: float = 2.0,
     ) -> None:
         self.name = name
         self.theme = theme
         self.lane_width_m = float(lane_width_m)
         self.lane_half_width_m = 0.5 * self.lane_width_m
-        self.ppm = int(pixels_per_meter)
+        # Texture is rendered supersampled (default 2x) so the low 5.5 cm FPV camera sees crisp
+        # near-field markings; the renderer's mip-LOD pyramid keeps the far field alias-free.
+        self.base_ppm = int(pixels_per_meter)
+        self.ppm = max(1, int(round(self.base_ppm * float(texture_supersample))))
+        # Plain floor colour visible beyond the printed mat / foam board (renderer border value)
+        self.floor_color_bgr: tuple[int, int, int] = (88, 94, 100) if theme == "dark_mat" else (72, 88, 106)
         self.dash_length_m = float(dash_length_m)
         self.dash_gap_m = float(dash_gap_m)
         self.dash_width_m = float(dash_width_m)
@@ -184,113 +190,163 @@ class TrackModel:
     def _render_texture(self) -> np.ndarray:
         if self.theme == "white_board":
             return self._render_white_board_texture()
+        if self.theme == "pink_mat":
+            # Real classroom course: saturated pink foam mat, black borders & black dashes
+            return self._render_white_board_texture(board_tint_bgr=(0.56, 0.43, 1.0))
         return self._render_dark_mat_texture()
 
-    def _render_dark_mat_texture(self) -> np.ndarray:
-        """Render dark printed race mat with white dashes, curbs, barriers & checkered finish."""
-        rng = np.random.default_rng(42)
-        tex = np.zeros((self.tex_h, self.tex_w, 3), dtype=np.uint8)
+    def _fractal_noise(
+        self, rng: np.random.Generator, cells_m: tuple[float, ...], amps: tuple[float, ...],
+        aspect: float = 1.0,
+    ) -> np.ndarray:
+        """Spatially-correlated (value-noise) texture in grey levels: sum of bicubic octaves."""
+        out = np.zeros((self.tex_h, self.tex_w), dtype=np.float32)
+        for cell_m, amp in zip(cells_m, amps):
+            gw = max(2, int(self.world_w_m / cell_m))
+            gh = max(2, int(self.world_h_m / (cell_m * aspect)))
+            grid = rng.normal(0.0, 1.0, size=(gh, gw)).astype(np.float32)
+            out += amp * cv2.resize(grid, (self.tex_w, self.tex_h), interpolation=cv2.INTER_CUBIC)
+        return out
 
-        # Warm sand/tan mat base with subtle green infield islands (like demo1 / 20261108 videos)
-        tex[:, :] = (82, 165, 205)  # Tan/sand BGR
-        # Add lush green patches around track edges
-        yy, xx = np.mgrid[0 : self.tex_h, 0 : self.tex_w]
-        green_zone = ((np.sin(xx / 130.0) * np.cos(yy / 130.0)) > -0.15)
-        tex[green_zone] = (46, 138, 62)
-
-        # Compute outer and inner curb / asphalt ribbons
-        left_curb = self.centerline_m - self.right_normals * (self.lane_half_width_m + 0.024)
-        right_curb = self.centerline_m + self.right_normals * (self.lane_half_width_m + 0.024)
-        left_edge = self.centerline_m - self.right_normals * self.lane_half_width_m
-        right_edge = self.centerline_m + self.right_normals * self.lane_half_width_m
-
-        # Draw red/white alternating curbs along both track edges
-        curb_stride = max(4, int(round(0.055 / 0.005)))
+    def _offset_band_quads(
+        self, tex: np.ndarray, off_in: float, off_out: float, stride: int, colors: tuple[tuple[int, int, int], ...]
+    ) -> None:
+        """Fill alternating-colour quads in a ribbon between two lateral offsets on both sides."""
         n = len(self.centerline_m)
-        for i in range(0, n, curb_stride):
-            j = (i + curb_stride) % n
-            col = (42, 42, 210) if ((i // curb_stride) % 2 == 0) else (232, 232, 232)
-            # Left curb quad
-            quad_l = self._to_px(
-                np.array([left_curb[i], left_curb[j], left_edge[j], left_edge[i]])
-            )
-            cv2.fillConvexPoly(tex, quad_l, col, cv2.LINE_AA)
-            # Right curb quad
-            quad_r = self._to_px(
-                np.array([right_edge[i], right_edge[j], right_curb[j], right_curb[i]])
-            )
-            cv2.fillConvexPoly(tex, quad_r, col, cv2.LINE_AA)
+        for sign in (-1.0, 1.0):
+            a = self.centerline_m + sign * self.right_normals * off_in
+            b = self.centerline_m + sign * self.right_normals * off_out
+            for k, i in enumerate(range(0, n, stride)):
+                j = (i + stride) % n
+                quad = self._to_px(np.array([a[i], a[j], b[j], b[i]]))
+                cv2.fillConvexPoly(tex, quad, colors[k % len(colors)], cv2.LINE_AA)
 
-        # Draw dark charcoal asphalt road surface
-        # Fill in overlapping quads along spline (handles concave S-curves & hairpins cleanly!)
-        step = 3
-        asphalt_col = (56, 54, 52)
+    def _render_dark_mat_texture(self) -> np.ndarray:
+        """Printed race mat: mowed turf, sand runoff, yellow/black barriers, curbs, grainy asphalt."""
+        rng = np.random.default_rng(42)
+        hw = self.lane_half_width_m
+
+        # 1. Infield turf with mowed stripes (period 0.30 m) + soft mottling
+        yy, xx = np.mgrid[0 : self.tex_h, 0 : self.tex_w].astype(np.float32)
+        stripe = np.sin((xx + yy) * (2.0 * math.pi / (0.30 * self.ppm * math.sqrt(2.0)))) * 7.0
+        mottle = self._fractal_noise(rng, (0.12, 0.04), (4.0, 2.0))
+        shade = stripe + mottle
+        base = np.array([44.0, 122.0, 52.0], dtype=np.float32)
+        tex = np.clip(base[None, None, :] + shade[:, :, None] * np.array([0.6, 1.0, 0.7], dtype=np.float32), 0, 255).astype(np.uint8)
+        del yy, xx, stripe, mottle, shade
+
+        n = len(self.centerline_m)
+        step = 2
+        # 2. Yellow/black trackside barrier ribbon (outermost), then sand runoff over it
+        self._offset_band_quads(
+            tex, hw + 0.078, hw + 0.098, max(4, int(round(0.05 / 0.005))),
+            ((0, 196, 236), (34, 34, 36)),
+        )
+        left_runoff = self.centerline_m - self.right_normals * (hw + 0.078)
+        right_runoff = self.centerline_m + self.right_normals * (hw + 0.078)
+        runoff_col = (116, 166, 196)
         for i in range(0, n, step):
             j = (i + step) % n
-            quad = self._to_px(
-                np.array([left_edge[i], right_edge[i], right_edge[j], left_edge[j]])
-            )
-            cv2.fillConvexPoly(tex, quad, asphalt_col)
+            quad = self._to_px(np.array([left_runoff[i], right_runoff[i], right_runoff[j], left_runoff[j]]))
+            cv2.fillConvexPoly(tex, quad, runoff_col, cv2.LINE_AA)
 
-        # Subtle asphalt surface grain so it isn't flat synthetic color
-        grain = rng.integers(-6, 7, size=(self.tex_h, self.tex_w, 1), dtype=np.int16)
-        tex = np.clip(tex.astype(np.int16) + grain, 0, 255).astype(np.uint8)
-
-        # Draw checkered start/finish line around s = 0
-        self._draw_checkered_finish(tex, s_center=0.0)
-
-        # Draw bright white dashed centerline (skipping right on top of checkered start/finish)
-        self._draw_centerline_dashes(
-            tex,
-            dash_color=(236, 236, 236),
-            skip_near_start_m=0.14,
+        # 3. Red/white racing curbs
+        self._offset_band_quads(
+            tex, hw, hw + 0.024, max(4, int(round(0.055 / 0.005))),
+            ((44, 48, 214), (236, 238, 240)),
         )
 
-        # Slight anti-aliasing blur matching real camera optical softness
-        tex = cv2.GaussianBlur(tex, (3, 3), 0.6)
-        return tex
+        # 4. Charcoal asphalt ribbon
+        left_edge = self.centerline_m - self.right_normals * hw
+        right_edge = self.centerline_m + self.right_normals * hw
+        asphalt_col = (54, 54, 56)
+        road_mask = np.zeros((self.tex_h, self.tex_w), dtype=np.uint8)
+        for i in range(0, n, step):
+            j = (i + step) % n
+            quad = self._to_px(np.array([left_edge[i], right_edge[i], right_edge[j], left_edge[j]]))
+            cv2.fillConvexPoly(tex, quad, asphalt_col, cv2.LINE_AA)
+            cv2.fillConvexPoly(road_mask, quad, 255)
 
-    def _render_white_board_texture(self) -> np.ndarray:
-        """Render white marker board on darker classroom floor with black borders & black dashes."""
+        # 5. Correlated grain everywhere (aggregate-like on asphalt, weave on sand/turf), no static
+        grain = self._fractal_noise(rng, (0.05, 0.012, 0.004), (1.6, 1.8, 1.4))
+        grain += (road_mask > 0).astype(np.float32) * self._fractal_noise(rng, (0.0025,), (2.2,))
+        tex = np.clip(tex.astype(np.float32) + grain[:, :, None], 0, 255).astype(np.uint8)
+        del grain, road_mask
+
+        # 6. Thin white shoulder lines, checkered start/finish, curved white dashes
+        edge_thick = max(2, int(round(0.0055 * self.ppm)))
+        cv2.polylines(tex, [self._to_px(left_edge)], True, (214, 218, 222), edge_thick, cv2.LINE_AA)
+        cv2.polylines(tex, [self._to_px(right_edge)], True, (214, 218, 222), edge_thick, cv2.LINE_AA)
+        self._draw_checkered_finish(tex, s_center=0.0)
+        self._draw_centerline_dashes(tex, dash_color=(240, 242, 244), skip_near_start_m=0.14)
+
+        # Gentle optical softness (~1.2 mm) so edges are anti-aliased but still crisp
+        return cv2.GaussianBlur(tex, (0, 0), 0.0012 * self.ppm)
+
+    def _render_wood_floor(self, rng: np.random.Generator) -> np.ndarray:
+        """Grey-brown laminate classroom floor: staggered planks, per-plank tint, long grain."""
+        plank_w = 0.14 * self.ppm
+        plank_l = 1.10 * self.ppm
+        yy, xx = np.mgrid[0 : self.tex_h, 0 : self.tex_w].astype(np.float32)
+        row = np.floor(yy / plank_w)
+        stagger = (row * 0.37 % 1.0) * plank_l
+        col = np.floor((xx + stagger) / plank_l)
+        plank_id = (row * 131 + col * 17).astype(np.int64) % 97
+        tint = (np.sin(plank_id * 12.9898) * 43758.5453) % 1.0  # deterministic per-plank hash
+        lum = 92.0 + (tint - 0.5) * 16.0
+        grain = self._fractal_noise(rng, (0.30, 0.06), (3.0, 2.5), aspect=0.08)
+        lum = lum + grain
+        # Dark seams along plank edges and end joints
+        seam = (np.mod(yy, plank_w) < max(1.0, 0.0025 * self.ppm)) | (
+            np.mod(xx + stagger, plank_l) < max(1.0, 0.0025 * self.ppm)
+        )
+        lum = np.where(seam, lum - 22.0, lum)
+        tex = np.stack([lum * 0.80, lum * 0.94, lum * 1.12], axis=-1)
+        return np.clip(tex, 0, 255).astype(np.uint8)
+
+    def _render_white_board_texture(
+        self, board_tint_bgr: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    ) -> np.ndarray:
+        """Foam board (white, or tinted e.g. pink) over a laminate classroom floor; black borders & dashes."""
         rng = np.random.default_rng(108)
-        tex = np.zeros((self.tex_h, self.tex_w, 3), dtype=np.uint8)
+        tex = self._render_wood_floor(rng)
 
-        # Darker grey-brown glossy classroom floor surround (like Ex4_FPV/4-8.mp4)
-        tex[:, :] = (82, 88, 96)
-
-        # Bright off-white foam board rectangle encompassing track with realistic margin
-        pad_px = int(0.18 * self.ppm)
         pts_px = self._to_px(self.centerline_m)
         rad_px = int((self.lane_half_width_m + 0.08) * self.ppm)
-        bx0 = max(pad_px // 2, int(np.min(pts_px[:, 0]) - rad_px))
-        by0 = max(pad_px // 2, int(np.min(pts_px[:, 1]) - rad_px))
-        bx1 = min(self.tex_w - pad_px // 2, int(np.max(pts_px[:, 0]) + rad_px))
-        by1 = min(self.tex_h - pad_px // 2, int(np.max(pts_px[:, 1]) + rad_px))
+        pad_px = int(0.09 * self.ppm)
+        bx0 = max(pad_px, int(np.min(pts_px[:, 0]) - rad_px))
+        by0 = max(pad_px, int(np.min(pts_px[:, 1]) - rad_px))
+        bx1 = min(self.tex_w - pad_px, int(np.max(pts_px[:, 0]) + rad_px))
+        by1 = min(self.tex_h - pad_px, int(np.max(pts_px[:, 1]) + rad_px))
 
-        # Slight illumination gradient across the white foam board
-        board_h = max(1, by1 - by0)
-        board_w = max(1, bx1 - bx0)
-        gy, gx = np.mgrid[0:board_h, 0:board_w]
-        grad = (196.0 + 16.0 * (gx / board_w) - 10.0 * (gy / board_h)).astype(np.float32)
-        board = np.stack([grad - 2, grad, grad + 1], axis=-1)
-        noise = rng.normal(0.0, 2.2, size=(board_h, board_w, 1))
-        tex[by0:by1, bx0:bx1] = np.clip(board + noise, 0, 255).astype(np.uint8)
+        # Soft contact shadow under the board edge
+        shadow = np.zeros((self.tex_h, self.tex_w), dtype=np.float32)
+        sh = int(0.012 * self.ppm)
+        cv2.rectangle(shadow, (bx0 - sh, by0 - sh), (bx1 + sh, by1 + sh), 1.0, -1)
+        shadow = cv2.GaussianBlur(shadow, (0, 0), 0.008 * self.ppm)
+        tex = (tex.astype(np.float32) * (1.0 - 0.35 * shadow[:, :, None])).astype(np.uint8)
 
-        # Thin subtle board edge shadow
-        cv2.rectangle(tex, (bx0, by0), (bx1, by1), (135, 138, 140), 3)
+        # Foam board: gentle illumination gradient + paper-like micro texture
+        board_h, board_w = max(1, by1 - by0), max(1, bx1 - bx0)
+        gy, gx = np.mgrid[0:board_h, 0:board_w].astype(np.float32)
+        grad = 200.0 + 14.0 * (gx / board_w) - 10.0 * (gy / board_h)
+        micro = self._fractal_noise(rng, (0.08, 0.01), (1.6, 1.2))[by0:by1, bx0:bx1]
+        lum = grad + micro
+        tb, tg, tr = board_tint_bgr
+        board = np.stack([(lum - 3.0) * tb, lum * tg, (lum + 1.0) * tr], axis=-1)
+        tex[by0:by1, bx0:bx1] = np.clip(board, 0, 255).astype(np.uint8)
+        # Thin light-grey foam edge
+        cv2.rectangle(tex, (bx0, by0), (bx1 - 1, by1 - 1), (168, 172, 175), max(2, int(0.004 * self.ppm)), cv2.LINE_AA)
 
-        # Draw solid black left & right lane boundaries
+        # Solid black outer lane borders (marker tape) + black dashed centerline
         left_edge = self.centerline_m - self.right_normals * self.lane_half_width_m
         right_edge = self.centerline_m + self.right_normals * self.lane_half_width_m
         border_thick = max(3, int(round(0.013 * self.ppm)))
-        cv2.polylines(tex, [self._to_px(left_edge)], True, (24, 24, 26), border_thick, cv2.LINE_AA)
-        cv2.polylines(tex, [self._to_px(right_edge)], True, (24, 24, 26), border_thick, cv2.LINE_AA)
+        cv2.polylines(tex, [self._to_px(left_edge)], True, (26, 26, 28), border_thick, cv2.LINE_AA)
+        cv2.polylines(tex, [self._to_px(right_edge)], True, (26, 26, 28), border_thick, cv2.LINE_AA)
+        self._draw_centerline_dashes(tex, dash_color=(26, 26, 28), skip_near_start_m=0.0)
 
-        # Draw black dashed centerline
-        self._draw_centerline_dashes(tex, dash_color=(24, 24, 26), skip_near_start_m=0.0)
-
-        tex = cv2.GaussianBlur(tex, (3, 3), 0.6)
-        return tex
+        return cv2.GaussianBlur(tex, (0, 0), 0.0012 * self.ppm)
 
     def _draw_centerline_dashes(
         self,
@@ -300,27 +356,30 @@ class TrackModel:
     ) -> None:
         cycle = self.dash_length_m + self.dash_gap_m
         half_w = 0.5 * self.dash_width_m
+        n = len(self.centerline_m)
         s = 0.0
         while s < self.total_length_m:
             s_end = s + self.dash_length_m
-            # Skip checkered finish zone on dark_mat
             dist_start = min(s, self.total_length_m - s)
             if dist_start >= skip_near_start_m:
-                i0 = int(np.searchsorted(self.arc_s_m, s % self.total_length_m)) % len(self.centerline_m)
-                i1 = int(np.searchsorted(self.arc_s_m, s_end % self.total_length_m)) % len(self.centerline_m)
-                if i0 != i1:
-                    p0, n0 = self.centerline_m[i0], self.right_normals[i0]
-                    p1, n1 = self.centerline_m[i1], self.right_normals[i1]
-                    quad = self._to_px(
-                        np.array([p0 - n0 * half_w, p0 + n0 * half_w, p1 + n1 * half_w, p1 - n1 * half_w])
-                    )
-                    cv2.fillConvexPoly(tex, quad, dash_color, cv2.LINE_AA)
+                # Subdivide each dash into 3 curved sub-segments so dashes bend smoothly on hairpins
+                sub_s = np.linspace(s, s_end, 4)
+                for k in range(3):
+                    i0 = int(np.searchsorted(self.arc_s_m, sub_s[k] % self.total_length_m)) % n
+                    i1 = int(np.searchsorted(self.arc_s_m, sub_s[k + 1] % self.total_length_m)) % n
+                    if i0 != i1:
+                        p0, n0 = self.centerline_m[i0], self.right_normals[i0]
+                        p1, n1 = self.centerline_m[i1], self.right_normals[i1]
+                        quad = self._to_px(
+                            np.array([p0 - n0 * half_w, p0 + n0 * half_w, p1 + n1 * half_w, p1 - n1 * half_w])
+                        )
+                        cv2.fillConvexPoly(tex, quad, dash_color, cv2.LINE_AA)
             s += cycle
 
     def _draw_checkered_finish(self, tex: np.ndarray, s_center: float = 0.0) -> None:
-        n_rows = 2
+        n_rows = 3
         n_cols = 8
-        row_len = 0.035
+        row_len = 0.028
         col_w = self.lane_width_m / n_cols
         for r in range(n_rows):
             s0 = (s_center + (r - n_rows / 2.0) * row_len) % self.total_length_m
@@ -336,7 +395,7 @@ class TrackModel:
                 quad = self._to_px(
                     np.array([p0 + n0 * lat0, p0 + n0 * lat1, p1 + n1 * lat1, p1 + n1 * lat0])
                 )
-                cv2.fillConvexPoly(tex, quad, col)
+                cv2.fillConvexPoly(tex, quad, col, cv2.LINE_AA)
 
 
 def load_track(path: str | Path, theme_override: Optional[str] = None) -> TrackModel:
@@ -355,4 +414,5 @@ def load_track(path: str | Path, theme_override: Optional[str] = None) -> TrackM
         dash_gap_m=float(raw.get("dash_gap_m", 0.075)),
         dash_width_m=float(raw.get("dash_width_m", 0.018)),
         start_s_m=float(raw.get("start_s_m", 0.30)),
+        texture_supersample=float(raw.get("texture_supersample", 2.0)),
     )

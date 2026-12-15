@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
+import cv2
 import numpy as np
 import pytest
 
@@ -169,7 +170,7 @@ def test_latest_frame_rtsp_source_drops_stale_frames_and_detects_stall() -> None
     fake = FakeCapture()
     src = LatestFrameRTSPSource(
         "rtsp://mock/live",
-        stall_timeout_sec=0.12,
+        stall_timeout_s=0.12,
         capture_factory=lambda _url: fake,
     )
     src.open()
@@ -215,3 +216,136 @@ def test_mock_car_sim_source_closed_loop_bytes() -> None:
     finally:
         source.close()
         adapter.close()
+
+
+def test_starter_repo_protocol_byte_parity() -> None:
+    """Verify rc_car_adapter matches official car_control/beginner_car_control.py byte-for-byte."""
+    from car_control import beginner_car_control as starter
+
+    cfg = HardwareConfig()
+    assert cfg.car_ip == starter.CAR_IP
+    assert cfg.control_port == starter.CONTROL_PORT
+    assert cfg.rtsp_url == starter.RTSP_URL
+    assert cfg.steering_byte_offset == starter.STEERING_BYTE_OFFSET
+    assert cfg.throttle_byte_offset == starter.THROTTLE_BYTE_OFFSET
+    assert cfg.checksum_byte_offset == starter.CHECKSUM_BYTE_OFFSET
+    assert tuple(cfg.checksum_input_offsets) == tuple(starter.CHECKSUM_INPUT_OFFSETS)
+    assert cfg.steering_center_byte == starter.CENTER
+    assert cfg.steering_min_byte == starter.STEERING_MIN
+    assert cfg.steering_max_byte == starter.STEERING_MAX
+    assert cfg.throttle_stop_byte == starter.THROTTLE_STOP
+
+    for steer in (starter.STEERING_MIN, starter.CENTER, starter.STEERING_MAX, 0x60, 0xA0):
+        for throttle in (starter.THROTTLE_STOP, starter.THROTTLE_FORWARD, 0x98):
+            starter_pkt = bytes(starter.build_packet(steer, throttle))
+            adapter_pkt = build_packet(steer, throttle, cfg)
+            assert adapter_pkt == starter_pkt
+
+
+def test_unified_mode_config_and_factory(tmp_path, monkeypatch) -> None:
+    """Verify MODE=SIMULATION / REAL_CAR / MOCK_HARDWARE env overrides and backend factory."""
+    from src.config import load_config, normalize_mode
+    from src.hardware.factory import create_car_backend
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "MODE=REAL_CAR\nCAR_IP=172.16.11.9\nCONTROL_PORT=23459\nRTSP_URL=rtsp://172.16.11.9/live/ch00_1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MODE", raising=False)
+    monkeypatch.delenv("CAR_IP", raising=False)
+    monkeypatch.delenv("CONTROL_PORT", raising=False)
+    monkeypatch.delenv("RTSP_URL", raising=False)
+
+    cfg = load_config(env_path=env_file)
+    assert cfg.mode == "REAL_CAR"
+    assert cfg.hardware.car_ip == "172.16.11.9"
+    assert cfg.hardware.control_port == 23459
+    assert cfg.hardware.rtsp_url == "rtsp://172.16.11.9/live/ch00_1"
+
+    # OS environment variable overrides .env
+    monkeypatch.setenv("MODE", "SIMULATION")
+    cfg_sim = load_config(env_path=env_file)
+    assert cfg_sim.mode == "SIMULATION"
+
+    backend_sim = create_car_backend(cfg_sim, duration_sec=2.0)
+    try:
+        assert backend_sim.mode == "SIMULATION"
+        assert backend_sim.simulator is not None
+        assert backend_sim.adapter is None
+        assert backend_sim.source is backend_sim.actuator
+    finally:
+        backend_sim.close()
+
+    backend_mock = create_car_backend(cfg_sim, mode="MOCK_HARDWARE", duration_sec=2.0)
+    try:
+        assert backend_mock.mode == "MOCK_HARDWARE"
+        assert backend_mock.is_mock is True
+        assert backend_mock.adapter is not None
+    finally:
+        backend_mock.close()
+
+    with pytest.raises(ValueError):
+        normalize_mode("INVALID_MODE")
+
+
+def test_rtsp_low_latency_ffmpeg_options() -> None:
+    from src.hardware.live_stream import LiveStreamVideoSource
+
+    opts = LiveStreamVideoSource.ffmpeg_capture_options("auto")
+    assert opts == "fflags;nobuffer|flags;low_delay|probesize;32768|max_delay;100000"
+    assert LiveStreamVideoSource.ffmpeg_capture_options("udp").startswith("rtsp_transport;udp|fflags;nobuffer")
+    assert LiveStreamVideoSource.ffmpeg_capture_options("tcp").startswith("rtsp_transport;tcp|")
+
+
+def test_rtsp_reader_survives_cv2_error_and_releases_only_in_reader_thread() -> None:
+    """Regression: ``cap.read()`` raised ``cv2.error: Unknown C++ exception`` and killed the
+    rtsp-reader thread; close() could also release() while read() was still running."""
+    import threading as _th
+
+    class FlakyCapture:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.in_grab = False
+            self.release_during_grab = False
+            self.release_thread: str | None = None
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, _p: int, _v: float) -> bool:
+            return True
+
+        def get(self, _p: int) -> float:
+            return 30.0
+
+        def read(self) -> tuple[bool, np.ndarray]:
+            self.in_grab = True
+            try:
+                self.calls += 1
+                time.sleep(0.02)
+                if self.calls % 3 == 0:
+                    raise cv2.error("Unknown C++ exception from OpenCV code")
+                return True, np.zeros((40, 60, 3), dtype=np.uint8)
+            finally:
+                self.in_grab = False
+
+        def release(self) -> None:
+            self.release_during_grab = self.in_grab
+            self.release_thread = _th.current_thread().name
+            self.released = True
+
+    cap = FlakyCapture()
+    src = LatestFrameRTSPSource("rtsp://mock/live", stall_timeout_s=0.5, capture_factory=lambda _u: cap)
+    src.open()
+    try:
+        got = sum(src.read() is not None for _ in range(8))
+        assert got == 8, "reader thread must keep delivering frames after cv2.error"
+        assert src._thread is not None and src._thread.is_alive()
+        assert src.read_errors >= 2
+    finally:
+        src.close()
+    assert cap.released
+    assert not cap.release_during_grab
+    assert cap.release_thread == "rtsp-reader"

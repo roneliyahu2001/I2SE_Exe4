@@ -3,96 +3,206 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f1115" />
+  <meta name="theme-color" content="#0d1016" />
   <title>Ex4 Race Control</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="title">🏁 Ex4 Race Control</div>
-    <div id="conn" class="badge">…</div>
+    <div class="brand"><span class="flag">🏁</span> Ex4 Race Control</div>
+    <div id="conn" class="pill">…</div>
   </header>
 
-  <main>
-    <!-- Live stream -->
+  <main class="layout">
+    <!-- 1. Mode -->
+    <nav class="tabs" id="modeSeg" aria-label="Mode">
+      <button data-mode="live"><span>🏎️</span>Live RC Car</button>
+      <button data-mode="sim"><span>🖥️</span>Simulator</button>
+      <button data-mode="video"><span>🎞️</span>Video Replay</button>
+    </nav>
+
+    <!-- LEFT COLUMN: live feed + action bar -->
+    <div class="col-feed">
+    <!-- 2. Camera / stream -->
     <section class="card stream-card">
       <div class="stream-wrap">
-        <img id="stream" alt="Live FPV stream" />
-        <div id="noframe" class="noframe">Press <b>Start Race</b> to begin</div>
+        <canvas id="streamCanvas" aria-label="Live FPV stream"></canvas>
+        <img id="stream" alt="Live FPV stream" hidden />
+        <div id="noframe" class="noframe"></div>
+        <div class="stream-chip" id="streamChip">—</div>
       </div>
       <div class="seg" id="viewSeg">
-        <button data-view="overlay" class="active">Overlay</button>
-        <button data-view="original">Original</button>
+        <button data-view="overlay" class="active">Vision Overlay</button>
+        <button data-view="original">Raw Camera</button>
       </div>
+      <label class="check inline roi-toggle"><input type="checkbox" id="roiChk" checked /> Show ROI Frame
+        <small class="muted">(region the vision analyses)</small></label>
     </section>
 
-    <!-- Gauges -->
-    <section class="card gauges">
-      <div class="gauge">
-        <div class="glabel">Wheel</div>
-        <div class="gvalue"><span id="wheel">50.0</span>%</div>
-        <div class="wheelbar"><div class="center"></div><div id="wheelDot" class="dot"></div></div>
-        <div class="gsub" id="wheelDir">STRAIGHT</div>
-      </div>
-      <div class="gauge">
-        <div class="glabel">Speed</div>
-        <div class="gvalue"><span id="speed">0.0</span>%</div>
-        <div class="bar"><div id="speedBar" class="fill"></div></div>
-        <div class="gsub">forward only</div>
-      </div>
-      <div class="stats">
-        <div><span class="k">Timer</span><span id="timer" class="v">0.0 s</span></div>
-        <div><span class="k">Laps</span><span id="laps" class="v">0</span></div>
-        <div><span class="k">FPS</span><span id="fps" class="v">0</span></div>
-        <div><span class="k">Conf</span><span id="conf" class="v badge">0%</span></div>
-      </div>
-    </section>
-
-    <!-- E-STOP + Start/Stop -->
-    <section class="card controls">
-      <button id="estop" class="estop">E-STOP</button>
-      <div class="row">
-        <button id="start" class="btn go">▶ Start Race</button>
-        <button id="stop" class="btn">■ Stop</button>
-      </div>
-      <label class="check"><input type="checkbox" id="record" checked /> Record bundle (original.mp4 · overlay.mp4 · telemetry.csv)</label>
-      <div class="row small">
-        <label>Duration <input type="number" id="duration" value="60" min="5" max="600" step="5" /> s</label>
-      </div>
+    <!-- 3. Action bar -->
+    <section class="card controls action-bar">
+      <button id="estop" class="estop" title="Emergency stop (Space / Esc)">EMERGENCY STOP <small>(SPACE / ESC)</small></button>
       <div id="estopBanner" class="banner hidden">
         E-STOP LATCHED — car stopped. <button id="clearEstop" class="btn small">Clear</button>
       </div>
+      <div class="row">
+        <button id="start" class="btn go big">▶ Start Autonomous Race</button>
+        <button id="stop" class="btn big">■ Stop</button>
+      </div>
+      <div class="row opts">
+        <label class="inline">Duration <input type="number" id="duration" value="60" min="5" max="600" step="5" /> s</label>
+        <label class="check inline"><input type="checkbox" id="record" checked /> Record bundle</label>
+      </div>
       <div id="msg" class="msg"></div>
     </section>
+    </div>
 
-    <!-- Mode switcher -->
-    <section class="card">
-      <h3>Mode</h3>
-      <div class="seg" id="modeSeg">
-        <button data-mode="video">Video Replay</button>
-        <button data-mode="sim">FPV Simulator</button>
-        <button data-mode="live">Live RC Car</button>
+    <!-- RIGHT COLUMN: live telemetry & actuator sidebar -->
+    <aside class="col-side">
+      <section class="card side-card">
+        <div class="card-head"><h2>Race Status</h2></div>
+        <div class="badges">
+          <span id="bMode" class="pill">IDLE</span>
+          <span id="bDrive" class="pill">STOPPED</span>
+          <span id="bRec" class="pill">REC IDLE</span>
+        </div>
+        <div class="metrics">
+          <div><span class="k">Race Timer</span><span id="mTimer" class="v">0.0 s <i>/ 60.0 s</i></span></div>
+          <div><span class="k">Laps / Best</span><span id="mLaps" class="v">0 <i>(--)</i></span></div>
+          <div><span class="k">FPS / Latency</span><span id="mFps" class="v">-- <i>/ -- ms</i></span></div>
+          <div><span class="k">Lane / Track</span><span id="mLane" class="v">-- <i>-</i></span></div>
+        </div>
+        <div id="mDiag" class="diag mono"></div>
+      </section>
+
+      <section class="card side-card">
+        <div class="card-head"><h2>Actuators</h2><span id="mConf" class="pill">CONF --</span></div>
+        <div class="actuators">
+          <figure class="act">
+            <svg id="wheelSvg" viewBox="0 0 120 120" aria-label="Steering wheel">
+              <circle cx="60" cy="60" r="56" class="wheel-track" />
+              <g id="wheelRot" class="wheel-rot">
+                <circle cx="60" cy="60" r="46" class="wheel-rim" />
+                <circle cx="60" cy="60" r="46" class="wheel-grip" />
+                <path d="M60 60 L18 66 M60 60 L102 66 M60 60 L60 104" class="wheel-spoke" />
+                <circle cx="60" cy="60" r="13" class="wheel-hub" />
+                <rect x="56" y="10" width="8" height="12" rx="2" class="wheel-mark" />
+              </g>
+            </svg>
+            <figcaption>Wheel: <b id="aWheel">50.0%</b> <span id="aWheelHex" class="hex"></span><br><small id="aWheelDir">STRAIGHT</small></figcaption>
+          </figure>
+          <figure class="act">
+            <svg id="speedSvg" viewBox="0 0 120 120" aria-label="Speed gauge">
+              <circle cx="60" cy="60" r="48" class="gauge-bg" />
+              <circle id="speedArc" cx="60" cy="60" r="48" class="gauge-arc" />
+              <text x="60" y="62" class="gauge-num" id="aSpeedNum">0%</text>
+              <text x="60" y="80" class="gauge-lbl">SPEED</text>
+            </svg>
+            <figcaption>Speed: <b id="aSpeed">0.0%</b> <span id="aSpeedHex" class="hex"></span><br><small>forward only</small></figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section class="card side-card" id="cvCard">
+        <div class="card-head"><h2>CV Vision View</h2>
+          <label class="check inline"><input type="checkbox" id="cvChk" /> On</label></div>
+        <div id="cvWrap" class="cv-wrap" hidden>
+          <canvas id="cvCanvas" width="320" height="160" aria-label="What the computer sees"></canvas>
+          <img id="cvImg" alt="What the computer sees" hidden />
+        </div>
+        <label class="cv-driver">Autonomous driver
+          <select id="stackSel">
+            <option value="classic">Classic (proven)</option>
+            <option value="racing">Racing (experimental)</option>
+            <option value="custom" disabled>Custom (config file)</option>
+          </select>
+        </label>
+      </section>
+
+      <section class="card side-card" id="speedDial">
+        <div class="card-head"><h2>Drive Speed</h2><b class="sd-pct"><span id="spdScale">100</span>%</b></div>
+        <div class="sd-row">
+          <button class="btn sd-btn" id="spdMinus" aria-label="Slower (- or [)">−</button>
+          <input type="range" id="spdSlider" min="0" max="100" step="1" value="100" aria-label="Drive speed %" />
+          <button class="btn sd-btn" id="spdPlus" aria-label="Faster (+ or ])">+</button>
+        </div>
+        <div class="presets">
+          <button class="btn preset" data-preset="slow">Slow <small>40%</small></button>
+          <button class="btn preset" data-preset="normal">Normal <small>65%</small></button>
+          <button class="btn preset" data-preset="fast">Fast <small>85%</small></button>
+          <button class="btn preset" data-preset="turbo">Turbo <small>100%</small></button>
+        </div>
+        <small class="muted">Top <b id="spdTop">–</b>% · throttle ≤ <b id="spdByte">–</b> · applies live on the next frame · keys <kbd>-</kbd><kbd>+</kbd> / <kbd>[</kbd><kbd>]</kbd></small>
+        <div class="thr-row"><span>Throttle min</span>
+          <button class="btn sd-btn" data-thr="min" data-step="-2" aria-label="Lower throttle min">−</button>
+          <b id="thrMin" class="mono">–</b>
+          <button class="btn sd-btn" data-thr="min" data-step="2" aria-label="Raise throttle min">+</button></div>
+        <div class="thr-row"><span>Throttle max</span>
+          <button class="btn sd-btn" data-thr="max" data-step="-2" aria-label="Lower throttle max">−</button>
+          <b id="thrMax" class="mono">–</b>
+          <button class="btn sd-btn" data-thr="max" data-step="2" aria-label="Raise throttle max">+</button></div>
+      </section>
+    </aside>
+
+    <!-- LEFT COLUMN (below the fold): car, source, calibration, recordings -->
+    <div class="col-rest">
+    <!-- 4. Physical car: live feed + manual drive (Live RC Car mode only) -->
+    <section class="card car-card mode-only" data-for="live">
+      <div class="card-head">
+        <h2>Physical Car · Live Feed &amp; Manual Drive</h2>
+        <span id="manualBadge" class="pill">OFF</span>
       </div>
+      <div class="car-line">
+        <span id="carDot" class="dot"></span>
+        <span id="carStatus" class="muted">Car at <b id="carIp">172.16.11.1</b> — not checked yet</span>
+        <button id="carCheck" class="btn ghost small">Check</button>
+      </div>
+      <div class="row">
+        <button id="manualStart" class="btn go">🎥 Start Live Feed</button>
+        <button id="manualStop" class="btn" disabled>■ Stop Feed</button>
+      </div>
+
+      <div class="drive">
+        <div class="dpad" id="dpad">
+          <button class="pad-btn up" data-key="w" title="Forward (W / ↑)">▲<small>W</small></button>
+          <button class="pad-btn left" data-key="a" title="Steer left (A / ←)">◀<small>A</small></button>
+          <button class="pad-btn center" data-key="stop" title="Stop &amp; center (Space)">■<small>STOP</small></button>
+          <button class="pad-btn right" data-key="d" title="Steer right (D / →)">▶<small>D</small></button>
+          <button class="pad-btn down" data-key="s" title="Reverse (S / ↓)">▼<small>S</small></button>
+        </div>
+        <label class="slider">Manual speed <output id="manualSpeedOut">55</output>%
+          <input type="range" id="manualSpeed" min="20" max="100" step="5" value="55" />
+        </label>
+        <p class="hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows to drive · <kbd>X</kbd> stop · <kbd>C</kbd> center · <kbd>Space</kbd>/<kbd>Esc</kbd> E-STOP</p>
+      </div>
+
+      <details class="sub">
+        <summary>Bench options</summary>
+        <label class="check"><input type="checkbox" id="mockChk" /> Mock hardware — no car needed (drives a simulated car through the real 16-byte UDP path; for bench tests only)</label>
+        <div id="hwStatus" class="mono"></div>
+      </details>
+    </section>
+
+    <!-- 6. Source options -->
+    <section class="card mode-only" data-for="video sim">
+      <h2>Source</h2>
       <div class="mode-opts" data-for="video">
         <label>Video <select id="videoSel"></select></label>
       </div>
-      <div class="mode-opts" data-for="sim live">
+      <div class="mode-opts" data-for="sim mock">
         <label>Track <select id="trackSel"></select></label>
         <label>Theme <select id="themeSel">
           <option value="">Track default</option>
           <option value="dark_mat">Dark printed mat</option>
           <option value="white_board">White marker board</option>
+          <option value="pink_mat">Pink foam mat (real course)</option>
         </select></label>
-      </div>
-      <div class="mode-opts" data-for="live">
-        <label class="check"><input type="checkbox" id="mockChk" /> Mock hardware (no car needed — drives the simulator through the real UDP byte path)</label>
-        <div id="hwStatus" class="hw"></div>
       </div>
     </section>
 
-    <!-- Calibration -->
+    <!-- 7. Calibration -->
     <details class="card">
-      <summary><h3>Race-Day Calibration</h3></summary>
+      <summary><h2>Race-Day Calibration</h2></summary>
       <label>Polarity
         <select id="cal_polarity_mode">
           <option value="auto">auto</option>
@@ -101,11 +211,14 @@
         </select>
       </label>
       <label class="check"><input type="checkbox" id="cal_invert_steering" /> Invert steering</label>
-      <label>Steering trim <output id="trimOut">0.0</output>%
+      <label class="slider">Steering trim <output id="trimOut">0.0</output>%
         <input type="range" id="cal_steering_trim" min="-15" max="15" step="0.5" value="0" />
       </label>
-      <label>Throttle min move (byte) <input type="number" id="cal_throttle_min_move_byte" min="128" max="255" /></label>
-      <label>Throttle max (byte) <input type="number" id="cal_throttle_max_byte" min="128" max="255" /></label>
+      <div class="grid2">
+        <label>Throttle min move (byte) <input type="number" id="cal_throttle_min_move_byte" min="128" max="255" /></label>
+        <label>Throttle max (byte) <input type="number" id="cal_throttle_max_byte" min="128" max="255" /></label>
+      </div>
+      <label class="check"><input type="checkbox" id="cal_reverse_recovery_enabled" /> Reverse recovery on lane loss (optional / keep OFF for official forward-only grading). Racing driver only; not saved.</label>
       <div class="row">
         <button class="btn" data-pulse="left">⟲ Test Left</button>
         <button class="btn" data-pulse="right">Test Right ⟳</button>
@@ -117,12 +230,13 @@
       </div>
     </details>
 
-    <!-- Recordings -->
+    <!-- 8. Recordings -->
     <details class="card" id="recDetails">
-      <summary><h3>Recordings</h3></summary>
-      <button id="refreshRec" class="btn small">↻ Refresh</button>
+      <summary><h2>Recordings</h2></summary>
+      <button id="refreshRec" class="btn ghost small">↻ Refresh</button>
       <ul id="recList" class="reclist"></ul>
     </details>
+    </div>
   </main>
 
   <script src="/static/app.js"></script>

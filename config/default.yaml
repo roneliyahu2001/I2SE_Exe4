@@ -1,13 +1,32 @@
 # Centralized configuration for Ex4: The Amazing Race Autonomous RC Car Framework
 # All paths are relative to repository root (zero hardcoded absolute paths).
 
+# Unified execution mode: "SIMULATION" | "REAL_CAR" | "MOCK_HARDWARE"
+# Can be overridden at runtime via the MODE environment variable (.env) or CLI --mode flag.
+mode: "SIMULATION"
+
 vision:
+  # "bev" = 640x360 bird's-eye detector (default, proven); "corridor" = EXPERIMENTAL perspective
+  # 3-line tracker at 320 px (2-4 ms). The CV Vision View always shows the corridor tracker.
+  detector: "bev"
   # Working resolution for real-time vision (keeps CPU FPS well above 30 FPS even on 1080p inputs)
   proc_width: 640
   proc_height: 360
   # Horizon / ROI fractions (relative to frame height). Real FPV horizon sits at ~0.52.
   roi_top_frac: 0.50
   roi_bottom_frac: 0.98
+  # Optional symmetric side crop (fraction of width) applied BEFORE resize/IPM (0.0 = keep full width)
+  roi_side_margin_frac: 0.0
+  lookahead_speed_gain: 0.16        # pure-pursuit lookahead grows with speed (0.56 -> ~0.70 of BEV at full speed)
+  # Neutralize ambient color cast (gray-world on near-field road pixels) before luminance/chroma tests
+  neutral_white_balance: true
+  # OpenCV worker threads for the vision hot path (1 = lowest latency on small BEV images; 0 = OpenCV default)
+  opencv_threads: 1
+  # Colored foam mats (pink/red/blue road with black borders + black dashes): learn the surface
+  # color under the bumper and segment same-color pixels as road (neutral mats are unaffected)
+  colored_surface: true
+  colored_surface_min_chroma: 20.0  # Lab chroma; neutral asphalt/white board/floor peak at 17.4, pink mat >= ~30
+  colored_surface_hysteresis: 6.0   # leave colored-mat mode below 20 - 6 = 14
   # Track polarity mode: "auto" | "dark_road" | "light_road"
   # auto inspects near-field road luminance & saturation to handle dark mats and white boards
   polarity_mode: "auto"
@@ -32,6 +51,14 @@ vision:
   hold_frames_on_loss: 6            # Coast gracefully using last track for N frames if temporarily occluded
 
 control:
+  # "classic" = BEV-heading PD controller: clean on every simulated track, also with ~230 ms delay.
+  # "racing"  = RacingController (needs vision.detector: "corridor"): faster and more robust to delay,
+  #             not yet driven on the real car. See docs/AGENTS.md section 13.
+  controller: "classic"
+  r_max_speed: 60.0                 # top speed of "racing"; 75 is faster but fails some delayed hairpins
+  # OPTIONAL: after a lane-lost stop, reverse gently for at most 0.7 s, once, to get back on the mat.
+  # Keep false for official grading: autonomous driving is then strictly forward-only.
+  reverse_recovery_enabled: false
   # Control convention (assignment hard constraint):
   #   wheel: 0..100 (50 = straight, <50 = left, >50 = right)
   #   speed: 0..100 (forward only, never reverse)
@@ -48,13 +75,35 @@ control:
   max_wheel_delta_per_step: 14.0
   wheel_ema_alpha: 0.58
   # Curvature- and confidence-adaptive forward speed (0..100, forward-only)
-  speed_min_cruise: 24.0            # Controlled forward speed on tight 180-deg hairpins
-  speed_max_straight: 84.0          # Fast forward speed on clear straightaways
+  speed_min_cruise: 20.0            # Controlled forward speed on tight 180-deg hairpins (earlier turn-in)
+  speed_max_straight: 72.0          # Forward speed on verified straights (indoor mat; was 84)
   curvature_slowdown_gain: 75.0     # Early braking proportional to upcoming BEV curvature
   steering_slowdown_gain: 1.60      # Additional braking proportional to |wheel - 50|
   min_confidence_to_drive: 0.22     # Below this confidence, slow down / stop safely
   low_confidence_crawl_speed: 18.0  # Safe search speed during brief low-confidence glitches
   lost_lane_stop_frames: 10         # Stop forward motion if lane lost for this many consecutive frames
+  heading_slowdown_gain: 22.0       # Brake on the far-field lookahead bearing (slow BEFORE the corner)
+  # Asymmetric speed filter: brake fast, accelerate gradually (no mid-corner throttle surge)
+  speed_brake_alpha: 0.85           # fraction of a speed DROP applied immediately each frame
+  speed_accel_per_step: 2.2         # max speed % gained per frame @ 30 fps (~0.6 s from 20 -> 60)
+  # Turn memory: latch a confirmed turn and keep executing it through bad frames
+  turn_memory_enabled: true
+  turn_confirm_frames: 4            # consecutive confident (conf >= turn_memory_conf) turn frames to latch
+  turn_threshold_wheel: 9.0         # |wheel - 50| counted as a turn
+  turn_release_wheel: 5.0           # |wheel - 50| counted as a straight exit
+  turn_release_frames: 2            # confident straight frames that release the latch
+  turn_hold_frames: 15              # latch expires after this many frames (0.5 s) with no confident frame
+  turn_memory_conf: 0.45            # below this (or bev_hold / none) a frame is "bad"
+  turn_hold_speed: 26.0             # speed cap while steering on turn memory
+  turn_reversal_conf: 0.75          # a latched turn only reverses on a confident (dash-level) frame
+  autonomous_speed_scale: 100.0   # Web UI 'Autonomous Speed' dial (%), scales straight + corner speeds
+  # Slow in, fast out (high-speed lap optimisation)
+  speed_max_boost: 84.0             # top speed ONLY on a verified straight (far field straight, conf >= boost_min_conf)
+  boost_min_conf: 0.80
+  boost_max_far_heading: 0.10       # rad: far field (u~0.55..0.90) counts as straight below this
+  far_slowdown_gain: 45.0           # brake on the far-field bend x current speed: early braking from high speed
+  kd_speed_gain: 0.8                # kd_eff = kd_lateral * (1 + gain * speed/100): calmer at speed
+  exit_accel_mult: 1.8              # faster throttle-up once a straight is confirmed (3 frames): fast out
 
 recording:
   output_root: "runs"
@@ -64,6 +113,7 @@ recording:
   overlay_boundary_color_bgr: [255, 190, 0]    # Cyan-Blue subtle lane boundary markers
   overlay_target_color_bgr: [0, 140, 255]      # Orange lookahead target point
   centerline_thickness: 4
+  show_roi_frame: true                         # Subtle ROI crop frame + IPM trapezoid on the Vision Overlay
 
 hardware:
   # Protocol discovered from https://github.com/naomital/my-car-control
@@ -86,8 +136,16 @@ hardware:
   invert_steering: false            # Flip if a particular car steers opposite to expected
   steering_trim: 0.0                # Fine wheel % trim (-15..+15) to make car track straight at 50%
   throttle_stop_byte: 128           # 0x80
-  throttle_min_move_byte: 134       # 0x86 (minimum pulse to overcome static friction)
-  throttle_max_byte: 168            # 0xA8 (safe ceiling for indoor track racing)
+  # Safe indoor throttle window (0x94..0x98); step it up live in the web sidebar (0x96 -> 0x98 -> 0x9A -> ...)
+  throttle_min_move_byte: 200       # 0x94: slowest byte that reliably overcomes static friction
+  throttle_max_byte: 200            # 0x98: raise towards 0xA0+ only once verified on the mat
+  steer_throttle_boost: 4           # +bytes at full steering lock (friction compensation, 0..0x20)
+  steer_deadzone: 0                 # servo deadband compensation in bytes (0 = off)
+  # Live camera decoding (see src/hardware/live_stream.py). "auto" = bundled ffmpeg raw pipe with
+  # nobuffer/low_delay/probesize 32 (no H.264 frame threading), falling back to OpenCV with a single
+  # decoder thread. Transport "auto" lets ffmpeg try UDP first, then TCP.
+  rtsp_backend: "auto"             # "auto" | "ffmpeg" | "opencv"
+  rtsp_transport: "auto"           # "auto" | "udp" | "tcp"
   pulse_test_duration_sec: 0.35     # Duration for Web UI race-day manual pulse tests
 
 simulator:
@@ -114,4 +172,5 @@ web:
   host: "0.0.0.0"
   port: 8000
   stream_fps: 25
-  jpeg_quality: 80
+  jpeg_quality: 65                 # live stream JPEG quality (lower = faster over the car's Wi-Fi)
+  stream_width: 640                # live stream width in px (frames are downscaled before JPEG)

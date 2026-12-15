@@ -16,6 +16,7 @@ from src.recording.overlay_and_recorder import RaceRecorder, render_hud_overlay
 from web.server import ascii_qr, create_app, detect_lan_ip
 
 import numpy as np
+import pytest
 
 
 def _seed_dummy_bundle(runs_dir: Path, name: str = "20261210_120000_test_run") -> Path:
@@ -144,3 +145,284 @@ def test_web_app_endpoints_modes_estop_calibration_and_zip(tmp_path: Path) -> No
                 "sample_bundle/overlay.mp4",
                 "sample_bundle/telemetry.csv",
             }
+
+
+def _make_app(tmp_path: Path):
+    temp_cfg_path = tmp_path / "default.yaml"
+    shutil.copy2(DEFAULT_CONFIG_PATH, temp_cfg_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_config(temp_cfg_path)
+    return create_app(cfg=cfg, config_path=temp_cfg_path, runs_root=runs_dir)
+
+
+def test_manual_drive_is_physical_car_only(tmp_path: Path) -> None:
+    """Simulator / video modes must refuse manual driving (manual is for the real car only)."""
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        for mode in ("sim", "video"):
+            assert client.post("/api/mode", json={"mode": mode}).status_code == 200
+            r = client.post("/api/manual/start")
+            assert r.status_code == 400
+            assert "physical car" in r.json()["detail"]
+            assert client.get("/api/status").json()["manual_active"] is False
+        # Driving commands are rejected unless a live car feed session is active
+        r_ctrl = client.post("/api/manual/control", json={"wheel": 60.0, "speed": 30.0})
+        assert r_ctrl.status_code == 409
+
+
+def test_live_car_unreachable_reports_clear_error_without_sim_fallback(tmp_path: Path, monkeypatch) -> None:
+    import web.server as server_mod
+
+    monkeypatch.setattr(
+        server_mod,
+        "check_car_reachable",
+        lambda hw, timeout_sec=1.2: (False, f"Car not reachable at {hw.car_ip} — check Wi-Fi connection"),
+    )
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "live", "mock": False}).status_code == 200
+        r = client.post("/api/manual/start")
+        assert r.status_code == 503
+        assert "Car not reachable at 172.16.11.1" in r.json()["detail"]
+        st = client.get("/api/status").json()
+        assert st["manual_active"] is False
+        assert st["running"] is False
+        assert st["hardware"] is None  # no silent mock / simulator adapter was created
+
+        chk = client.get("/api/car/check").json()
+        assert chk["reachable"] is False and chk["car_ip"] == "172.16.11.1"
+
+        # Autonomous race in live mode must not silently fall back to the simulator either
+        assert client.post("/api/race/start", json={"duration": 1.0, "record": False}).status_code == 200
+        deadline = time.monotonic() + 5.0
+        st = client.get("/api/status").json()
+        while st["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+            st = client.get("/api/status").json()
+        assert st["running"] is False
+        assert "Car not reachable" in (st["last_error"] or "")
+        assert st["last_summary"] is None
+
+
+def test_live_car_feed_and_manual_control_via_mock_hardware(tmp_path: Path) -> None:
+    """Bench test of the physical-car live feed path using explicit mock hardware (UDP byte path)."""
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "live", "mock": True}).status_code == 200
+        r_start = client.post("/api/manual/start")
+        assert r_start.status_code == 200
+        assert r_start.json()["manual_active"] is True
+
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if client.get("/api/status").json()["telemetry"]["frame"] > 0:
+                break
+            time.sleep(0.05)
+
+        r_ctrl = client.post("/api/manual/control", json={"wheel": 78.0, "speed": 60.0, "reverse": False})
+        assert r_ctrl.status_code == 200
+        body = r_ctrl.json()
+        assert body["telemetry"]["wheel"] == 78.0
+        assert body["telemetry"]["speed"] == 60.0
+        assert body["hardware"]["mock"] is True
+        assert body["car"]["live_is_mock"] is True
+
+        for view in ("overlay", "original"):
+            r_snap = client.get(f"/api/snapshot.jpg?view={view}")
+            assert r_snap.status_code == 200
+
+        # E-STOP during manual drive latches and ends the live session
+        r_es = client.post("/api/estop")
+        assert r_es.status_code == 200
+        assert r_es.json()["estop_latched"] is True
+        assert client.post("/api/manual/control", json={"wheel": 50.0, "speed": 40.0}).status_code == 409
+        client.post("/api/estop/clear")
+
+        r_stop = client.post("/api/manual/stop")
+        assert r_stop.status_code == 200
+        assert r_stop.json()["manual_active"] is False
+
+
+def _push_frame(session, idx: int, value: int) -> None:
+    frame = np.full((180, 320, 3), value, dtype=np.uint8)
+    pkt = FramePacket(frame=frame, frame_index=idx, timestamp_sec=idx / 25.0, fps=25.0)
+    session._on_frame(pkt, frame.copy(), LaneDetection(confidence=0.9), ControlCommand(wheel=50.0, speed=0.0))
+
+
+def test_low_latency_websocket_stream_sends_only_newest_frame(tmp_path: Path) -> None:
+    """/ws/stream: one frame in flight; frames produced while the client is busy are skipped."""
+    import cv2
+
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        _push_frame(session, 0, 40)
+        with client.websocket_connect("/ws/stream?view=original") as ws:
+            ws.send_text("next")
+            first = cv2.imdecode(np.frombuffer(ws.receive_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            assert abs(int(first[0, 0, 0]) - 40) <= 3
+            # Client is "busy": 5 frames arrive meanwhile; the next ACK must get ONLY the newest
+            for i, v in enumerate((60, 80, 100, 120, 200), start=1):
+                _push_frame(session, i, v)
+            ws.send_text("next")
+            newest = cv2.imdecode(np.frombuffer(ws.receive_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            assert abs(int(newest[0, 0, 0]) - 200) <= 3
+
+            # Next request blocks until a NEW frame lands, then is delivered without polling delay
+            def later() -> None:
+                time.sleep(0.15)
+                _push_frame(session, 6, 10)
+
+            import threading
+
+            th = threading.Thread(target=later)
+            t0 = time.perf_counter()
+            th.start()
+            ws.send_text("next")
+            fresh = cv2.imdecode(np.frombuffer(ws.receive_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            waited = time.perf_counter() - t0
+            th.join()
+            assert abs(int(fresh[0, 0, 0]) - 10) <= 3
+            assert 0.1 <= waited < 0.6
+
+
+def test_mjpeg_stream_no_buffer_headers_and_condition_wakeup(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        _push_frame(session, 0, 90)
+        r = client.get("/stream.mjpg?view=overlay&max_frames=1")
+        assert r.status_code == 200
+        assert "no-store" in r.headers["cache-control"]
+        assert r.headers["pragma"] == "no-cache"
+        assert r.headers["x-accel-buffering"] == "no"
+        assert r.content.startswith(b"--frame") and b"\xff\xd8" in r.content
+        # The JPEG for a frame is encoded once and shared by every viewer
+        seq1, a = session.jpeg_with_seq("overlay", 640, 65)
+        seq2, b = session.jpeg_with_seq("overlay", 640, 65)
+        assert seq1 == seq2 and a is b
+
+
+def test_shutdown_event_ends_open_streams_promptly(tmp_path: Path) -> None:
+    """Ctrl+C on Windows hung because open MJPEG / WebSocket streams kept uvicorn waiting.
+    request_shutdown() must wake every waiter and end both stream kinds within ~1 s."""
+    import threading
+
+    app = _make_app(tmp_path)
+    session = app.state.session
+
+    # 1) A thread blocked in wait_frame (what the MJPEG generator does) wakes immediately
+    woke: list[float] = []
+
+    def waiter() -> None:
+        t0 = time.perf_counter()
+        session.wait_frame("overlay", session._view_seq["overlay"], timeout=10.0)
+        woke.append(time.perf_counter() - t0)
+
+    th = threading.Thread(target=waiter)
+    th.start()
+    time.sleep(0.1)
+    session.request_shutdown()
+    th.join(timeout=2.0)
+    assert woke and woke[0] < 1.0
+
+    # 2) The MJPEG generator ends instead of looping forever
+    route = next(r for r in app.routes if getattr(r, "path", "") == "/stream.mjpg")
+    resp = route.endpoint(view="overlay", max_frames=0)
+    t0 = time.perf_counter()
+    import asyncio
+
+    async def drain() -> int:
+        n = 0
+        async for _ in resp.body_iterator:
+            n += 1
+        return n
+
+    asyncio.run(asyncio.wait_for(drain(), timeout=3.0))
+    assert time.perf_counter() - t0 < 2.0
+
+    # 3) A connected WebSocket client is closed by the server (code 1001 "going away")
+    session.shutdown_event.clear()
+    with TestClient(app) as client:
+        _push_frame(session, 0, 40)
+        with client.websocket_connect("/ws/stream?view=original") as ws:
+            ws.send_text("next")
+            assert isinstance(ws.receive_bytes(), bytes)
+            t0 = time.perf_counter()
+            session.request_shutdown()
+            ws.send_text("next")
+            from starlette.websockets import WebSocketDisconnect as _WSD
+
+            with pytest.raises(_WSD) as exc:
+                for _ in range(10):
+                    ws.receive_bytes()
+            assert exc.value.code == 1001
+            assert time.perf_counter() - t0 < 2.0
+
+
+def test_autonomous_speed_dial_and_roi_toggle_api(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        sp = client.get("/api/autonomous/speed").json()
+        assert sp["scale"] == 100.0 and sp["throttle_ceiling_byte"] >= 0x80
+        r = client.post("/api/autonomous/speed", json={"scale": 60}).json()
+        assert r["scale"] == 60.0
+        assert session.cfg.control.autonomous_speed_scale == 60.0  # the live controller reads this
+        assert r["effective_max_speed"] == pytest.approx(0.6 * session.cfg.control.speed_max_straight, abs=0.1)
+        assert 0x80 <= r["throttle_ceiling_byte"] <= sp["throttle_ceiling_byte"]
+        assert client.post("/api/autonomous/speed", json={"delta": -5}).json()["scale"] == 55.0
+        assert client.post("/api/autonomous/speed", json={"scale": -5}).json()["scale"] == 0.0  # clamped
+        assert client.post("/api/autonomous/speed", json={"preset": "normal"}).json()["scale"] == 65.0
+        assert client.post("/api/autonomous/speed", json={"scale": 400}).json()["scale"] == 100.0
+        assert client.get("/api/status").json()["autonomous_speed"]["scale"] == 100.0
+
+        assert client.post("/api/view/roi", json={"show": False}).json()["show_roi_frame"] is False
+        assert session.cfg.recording.show_roi_frame is False
+
+        # Save Config persists both
+        client.post("/api/autonomous/speed", json={"scale": 70})
+        assert client.post("/api/config/save").status_code == 200
+    saved = load_config(tmp_path / "default.yaml")
+    assert saved.control.autonomous_speed_scale == 70.0
+    assert saved.recording.show_roi_frame is False
+
+
+def test_sidebar_telemetry_rest_and_websocket_push(tmp_path: Path) -> None:
+    """/api/telemetry + /ws/telemetry feed the right-side gauges; presets change speed live."""
+    app = _make_app(tmp_path)
+    session = app.state.session
+    with TestClient(app) as client:
+        idle = client.get("/api/telemetry").json()
+        for key in ("drive_mode", "driving", "recording", "wheel", "speed", "elapsed", "duration", "laps",
+                    "best_lap", "fps", "pc_latency_ms", "lane_lock", "theme", "speed_scale"):
+            assert key in idle, key
+        assert idle["drive_mode"] == "IDLE" and idle["recording"] is False
+        assert client.get("/api/status").json()["live"]["drive_mode"] == "IDLE"
+
+        assert client.post("/api/autonomous/speed", json={"preset": "slow"}).json()["scale"] == 40.0
+        assert client.post("/api/autonomous/speed", json={"preset": "warp"}).status_code == 400
+        assert client.get("/api/telemetry").json()["speed_scale"] == 40.0
+
+        client.post("/api/mode", json={"mode": "sim"})
+        client.post("/api/race/start", json={"duration": 30, "record": False})
+        try:
+            with client.websocket_connect("/ws/telemetry?hz=20") as ws:
+                t0 = time.perf_counter()
+                msgs = [ws.receive_json() for _ in range(8)]
+                dt = time.perf_counter() - t0
+            assert dt < 2.0  # pushed at ~20 Hz, not polled
+            last = msgs[-1]
+            assert last["drive_mode"] == "AUTONOMOUS" and last["duration"] == 30.0
+            deadline = time.time() + 15
+            while time.time() < deadline and session.live_telemetry()["pc_latency_ms"] is None:
+                time.sleep(0.1)
+            lv = session.live_telemetry()
+            assert lv["pc_latency_ms"] is not None and lv["vision_ms"] is not None
+            assert lv["theme"] in ("DARK-MAT", "WHITE-BOARD", "COLOR-MAT")
+            # Live speed change while the race runs (no restart)
+            client.post("/api/autonomous/speed", json={"preset": "fast"})
+            assert session.cfg.control.autonomous_speed_scale == 85.0 and session.running
+        finally:
+            client.post("/api/race/stop")

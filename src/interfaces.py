@@ -19,6 +19,16 @@ class FramePacket:
     fps: float                   # Source nominal FPS
     lap_count: int = 0           # Optional lap count (populated by Simulator)
     lane_violations: int = 0     # Optional out-of-lane count (populated by Simulator)
+    # Live streams: time.perf_counter() (monotonic, sub-microsecond) when the frame left the decoder
+    # (reader thread), so the control loop measures exact frame-arrival -> UDP-out latency.
+    # 0.0 = unknown (files/sim: the pipeline stamps it right after read()).
+    received: float = 0.0
+    frame_age_s: float = 0.0     # how old the frame was when the control loop picked it up
+
+    @property
+    def image(self) -> np.ndarray:
+        """Alias of ``frame`` (BGR uint8)."""
+        return self.frame
 
 
 @dataclass
@@ -33,11 +43,20 @@ class LaneDetection:
     lateral_offset: float = 0.0      # Normalized [-1, 1]: <0 lane left, >0 lane right
     heading_error: float = 0.0       # Radians: <0 curves left, >0 curves right
     curvature: float = 0.0           # Normalized curvature magnitude [0, ~2]
+    far_heading: float = 0.0         # Radians: bearing of the far field (u~0.55..0.90) vs the near tangent;
+                                     # a corner shows here ~0.5 s before it reaches the pure-pursuit point
     lane_width_px: float = 0.0       # Estimated lane width near bottom of frame
     confidence: float = 0.0          # Detection confidence in [0.0, 1.0]
     detected_polarity: str = "dark_road"  # "dark_road" | "light_road"
+    surface_colored: bool = False    # light_road on a colored mat (pink/red/blue foam)
     detection_mode: str = "none"     # "dash+road" | "dash" | "boundary" | "road" | "hold" | "none"
     latency_ms: float = 0.0
+    # Perspective corridor tracker (src/vision/corridor_tracker.py) racing signals:
+    lookahead: float = 0.0           # lane-centre offset at the lookahead depth (image half-widths, + = right)
+    turn: float = 0.0                # signed early corner cue in [-1, +1] (border sweeps; - = left)
+    found: bool = True               # False = off-mat / rejected frame (never drive on it)
+    theme: str = ""                  # "dark" | "light" | "pink" (corridor tracker)
+    curve_state: str = ""            # "" | "GUARD" | "RELEASE" | "HOLD"
 
 
 @dataclass
@@ -53,14 +72,19 @@ class ControlCommand:
     steering_error: float = 0.0
     safety_stop: bool = False
     reason: str = "ok"
+    # Explicit opt-in for the OPTIONAL lost-lane recovery (control.reverse_recovery_enabled, off by
+    # default): only then may ``speed`` be negative. Everything else stays forward-only.
+    allow_reverse: bool = False
 
     def clamped(self) -> "ControlCommand":
+        reverse = self.allow_reverse is True
         return ControlCommand(
             wheel=float(np.clip(self.wheel, 0.0, 100.0)),
-            speed=float(np.clip(self.speed, 0.0, 100.0)),
+            speed=float(np.clip(self.speed, -100.0 if reverse else 0.0, 100.0)),
             steering_error=float(self.steering_error),
             safety_stop=self.safety_stop,
             reason=self.reason,
+            allow_reverse=reverse,
         )
 
 
@@ -101,6 +125,10 @@ class CarActuator(ABC):
     @abstractmethod
     def send(self, command: ControlCommand) -> None:
         """Apply a wheel/speed control command."""
+
+    def send_command(self, command: ControlCommand) -> None:
+        """Alias of ``send`` (control-path naming used by the live pipeline)."""
+        self.send(command)
 
     @abstractmethod
     def stop(self) -> None:

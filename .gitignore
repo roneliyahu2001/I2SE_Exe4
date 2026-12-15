@@ -20,6 +20,13 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Environment files (keep .env.example tracked)
+.env
+
+# Starter repo model checkpoints
+checkpoints/
+*.pth
+
 # Large media & generated outputs (keep repo lightweight for GitHub)
 runs/*
 data/raw_videos/*.mp4
