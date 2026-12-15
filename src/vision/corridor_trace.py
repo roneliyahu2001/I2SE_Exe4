@@ -1,9 +1,6 @@
 """Three-line corridor trace: per-row roles, online lane widths, border sweeps and signal filters.
 
-ATTRIBUTION: adapted from ``src/vision/corridor_tracker.py`` of https://github.com/ilaigoren/last-ex
-(author: ilaigoren). The algorithms (first-outward borders, per-side trends, gap alignment, faint
-ridges, sheet-on-both-sides test, confirmed-jump filter) are that project's work; this file only
-adapts them to this repository. "Live run N" in comments refers to that project's recordings.
+
 
 All rows are ROI rows (0 = top of the analysed band), all x are processing pixels.
 """

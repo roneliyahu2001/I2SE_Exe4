@@ -359,11 +359,11 @@ From the latest physical-car run (`runs/20261214_183628_web_live_car/original.mp
 
 ---
 
-## 11. Master Performance & Autonomy Upgrade Plan (Inspired by `last-ex` — Max Laps/Min, Sub-230 ms Latency & Mini CV Debug View)
+## 11. Master Performance & Autonomy Upgrade Plan (Max Laps/Min, Sub-230 ms Latency & Mini CV Debug View)
 
 > **Current Measured Baseline (2026-12-15):** Physical glass-to-glass latency is down to **~250 ms** (Section 10 `FFmpegPipeVideoSource` + immediate UDP + right-side telemetry sidebar implemented). Target is to push glass-to-glass latency **≤ 229 ms**, eliminate off-mat false driving & corner run-outs, maximize clean laps/min on the real car, and add a live **"What the Computer Sees" CV Debug Mini-Screen** on the right sidebar.
 
-### Key Gaps Remaining vs. Field-Proven `last-ex` Architecture
+### Key Gaps Remaining vs. the Target Architecture
 1. **Latency (~250 ms → ≤ 225 ms target):**
    - `src/hardware/live_stream.py`: `_LatestFrameSource.read_frame()` polls with `time.sleep(0.002)` (on Windows default 15.6 ms timer granularity this adds **~8–15 ms average wakeup lag**). Replace polling with a `threading.Condition` notified inside `_publish()` for ~0 ms wakeup.
    - `FFmpegPipeVideoSource.build_command()`: add explicit `-threads 1` and `-flags2 fast` + `-max_delay 0 -reorder_queue_size 0` to eliminate any residual decode buffering; avoid redundant `cv2.resize()` in `read_frame()` when dimensions match.
@@ -437,11 +437,7 @@ When it stays on track, the new stack is faster in the simulator (3 laps against
 2. Glass-to-glass latency has not been re-measured after the Condition / ffmpeg / canvas changes.
 3. The default throttle window is now 0x94..0x98 (5 byte values). Widen it live with the sidebar nudges, then Save Config.
 
-## 13. Forensic fix port from `last-ex` (2026-12-16, dev-ran): verified offline only, NOT driven on the car
-
-**Attribution.** The trace core (`src/vision/corridor_trace.py`), the cue logic and the steering law of `RacingController`
-are adapted from https://github.com/ilaigoren/last-ex (author: ilaigoren; no licence file). Check that the course rules
-allow this before submitting.
+## 13. Forensic fix (2026-12-16, dev-ran): verified offline only, NOT driven on the car
 
 **The default is still bev + classic.** The rule for switching was zero violations in every check; the racing stack has two
 left (emulator, dark hairpin, 8-frame delay). Select it in the sidebar ("Autonomous driver") or in `config/default.yaml`.

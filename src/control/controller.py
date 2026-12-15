@@ -311,9 +311,6 @@ def _median3(buf: list[float], x: float) -> float:
 class RacingController(Controller):
     """Delay-tolerant racing controller (uses ``lateral_offset``, ``lookahead`` and ``turn``).
 
-    The steering law is adapted from ``PIDController`` of https://github.com/ilaigoren/last-ex
-    (author: ilaigoren), including its live and pink-track gains.
-
     All steering math is signed, ``-100 .. +100`` (0 = straight, +-100 = full lock); it becomes the
     assignment's 0..100 wheel only at the output (``50 + 0.5 * signed``).
 

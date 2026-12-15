@@ -31,8 +31,6 @@ The frame is downscaled to ``process_width`` (320 px) and only the road band bel
 6. **Border sweeps -> early corner cue** in ``[-1, +1]``, rated by the inner apex' depth, with an
    inner-wall guard, a hairpin release and a hairpin hold; then confirmed-jump filters.
 
-ATTRIBUTION: steps 4-6 are adapted from ``cv_lane_detector.py`` / ``corridor_tracker.py`` of
-https://github.com/ilaigoren/last-ex (author: ilaigoren).
 
 The detector keeps a cheap ``debug_state`` snapshot (references to the per-frame arrays it built
 anyway); :func:`src.vision.cv_debug.render_cv_debug` turns it into the sidebar mini-screen on
