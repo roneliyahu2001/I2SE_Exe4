@@ -361,49 +361,43 @@ def test_shutdown_event_ends_open_streams_promptly(tmp_path: Path) -> None:
             assert time.perf_counter() - t0 < 2.0
 
 
-def test_autonomous_speed_dial_and_roi_toggle_api(tmp_path: Path) -> None:
+def test_speed_window_manual_power_and_roi_api(tmp_path: Path) -> None:
+    """One window sets autonomous speed (min = corners, max = straights); manual has its own power %."""
     app = _make_app(tmp_path)
     session = app.state.session
     with TestClient(app) as client:
-        sp = client.get("/api/autonomous/speed").json()
-        assert sp["scale"] == 100.0 and sp["throttle_ceiling_byte"] >= 0x80
-        r = client.post("/api/autonomous/speed", json={"scale": 60}).json()
-        assert r["scale"] == 60.0
-        assert session.cfg.control.autonomous_speed_scale == 60.0  # the live controller reads this
-        assert r["effective_max_speed"] == pytest.approx(0.6 * session.cfg.control.speed_max_straight, abs=0.1)
-        assert 0x80 <= r["throttle_ceiling_byte"] <= sp["throttle_ceiling_byte"]
-        assert client.post("/api/autonomous/speed", json={"delta": -5}).json()["scale"] == 55.0
-        assert client.post("/api/autonomous/speed", json={"scale": -5}).json()["scale"] == 0.0  # clamped
-        assert client.post("/api/autonomous/speed", json={"preset": "normal"}).json()["scale"] == 65.0
-        assert client.post("/api/autonomous/speed", json={"scale": 400}).json()["scale"] == 100.0
-        assert client.get("/api/status").json()["autonomous_speed"]["scale"] == 100.0
+        assert client.get("/api/autonomous/speed").status_code in (404, 405)  # the old dial is gone
+        r = client.post("/api/throttle", json={"min_byte": 0x94, "max_byte": 0xA0}).json()
+        assert (r["min_byte"], r["max_byte"]) == (0x94, 0xA0)
+        assert r["min_power"] == pytest.approx(15.7, abs=0.1) and r["max_power"] == pytest.approx(25.2, abs=0.1)
+        assert client.post("/api/throttle", json={"min_byte": 0xA0, "max_byte": 0x94}).status_code == 400
+        assert client.get("/api/status").json()["throttle_range"]["max_byte"] == 0xA0
+
+        assert client.post("/api/calibration", json={"manual_power_pct": 22}).json()["manual_power_pct"] == 22.0
+        assert client.post("/api/calibration", json={"manual_power_pct": 400}).json()["manual_power_pct"] == 100.0
+        client.post("/api/calibration", json={"manual_power_pct": 22})
 
         assert client.post("/api/view/roi", json={"show": False}).json()["show_roi_frame"] is False
         assert session.cfg.recording.show_roi_frame is False
-
-        # Save Config persists both
-        client.post("/api/autonomous/speed", json={"scale": 70})
-        assert client.post("/api/config/save").status_code == 200
+        assert client.post("/api/config/save").status_code == 200  # Save Config keeps all of it
     saved = load_config(tmp_path / "default.yaml")
-    assert saved.control.autonomous_speed_scale == 70.0
+    assert (saved.hardware.throttle_min_move_byte, saved.hardware.throttle_max_byte) == (0x94, 0xA0)
+    assert saved.hardware.manual_power_pct == 22.0
     assert saved.recording.show_roi_frame is False
 
 
 def test_sidebar_telemetry_rest_and_websocket_push(tmp_path: Path) -> None:
-    """/api/telemetry + /ws/telemetry feed the right-side gauges; presets change speed live."""
+    """/api/telemetry + /ws/telemetry feed the right-side gauges; the speed window changes live."""
     app = _make_app(tmp_path)
     session = app.state.session
     with TestClient(app) as client:
         idle = client.get("/api/telemetry").json()
         for key in ("drive_mode", "driving", "recording", "wheel", "speed", "elapsed", "duration", "laps",
-                    "best_lap", "fps", "pc_latency_ms", "lane_lock", "theme", "speed_scale"):
+                    "best_lap", "fps", "pc_latency_ms", "lane_lock", "theme"):
             assert key in idle, key
         assert idle["drive_mode"] == "IDLE" and idle["recording"] is False
         assert client.get("/api/status").json()["live"]["drive_mode"] == "IDLE"
 
-        assert client.post("/api/autonomous/speed", json={"preset": "slow"}).json()["scale"] == 40.0
-        assert client.post("/api/autonomous/speed", json={"preset": "warp"}).status_code == 400
-        assert client.get("/api/telemetry").json()["speed_scale"] == 40.0
 
         client.post("/api/mode", json={"mode": "sim"})
         client.post("/api/race/start", json={"duration": 30, "record": False})
@@ -422,7 +416,7 @@ def test_sidebar_telemetry_rest_and_websocket_push(tmp_path: Path) -> None:
             assert lv["pc_latency_ms"] is not None and lv["vision_ms"] is not None
             assert lv["theme"] in ("DARK-MAT", "WHITE-BOARD", "COLOR-MAT")
             # Live speed change while the race runs (no restart)
-            client.post("/api/autonomous/speed", json={"preset": "fast"})
-            assert session.cfg.control.autonomous_speed_scale == 85.0 and session.running
+            assert client.post("/api/throttle", json={"max_byte": 0x9C}).status_code == 200
+            assert session.cfg.hardware.throttle_max_byte == 0x9C and session.running
         finally:
             client.post("/api/race/stop")

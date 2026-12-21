@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from typing import Optional
 
 from src.config import AppConfig, load_config, resolve_repo_path
-from src.hardware.rc_car_adapter import command_to_packet, decode_packet
+from src.hardware.rc_car_adapter import command_to_packet, decode_packet, speed_to_throttle_byte
 from src.interfaces import CarActuator, ControlCommand, FramePacket, FrameSource
 from src.sim.simulator import FPVSimulator
 
@@ -52,6 +52,7 @@ class RealCarEmulator(FrameSource, CarActuator):
         self.sim = FPVSimulator(str(resolve_repo_path(f"config/tracks/{track}.yaml")), sim_cfg,
                                 duration_sec=duration_sec, theme_override=theme, seed=seed)
         self.stalled_frames = 0
+        self.speed_span = None  # the driver's own speed range, like on the car
         self.longest_halt_frames = self._halt = 0
         self._moved = False
         self.last_packet: bytes = b""
@@ -72,7 +73,7 @@ class RealCarEmulator(FrameSource, CarActuator):
         return ControlCommand(wheel=50.0 + 50.0 * lock, speed=max(0.0, min(100.0, speed)))
 
     def send(self, command: ControlCommand) -> None:
-        self.last_packet = command_to_packet(command, self.hw)
+        self.last_packet = command_to_packet(command, self.hw, self.speed_span() if self.speed_span else None)
         motion = self.packet_to_motion(self.last_packet)
         if command.speed > 0.0 and motion.speed <= 0.0:
             self.stalled_frames += 1
@@ -133,6 +134,7 @@ def run_check(cfg: AppConfig, track: str, theme: Optional[str] = None, car: Opti
     emu = RealCarEmulator(cfg, track, theme, duration_sec, seed, car)
     detector = build_lane_detector(cfg.vision)  # the emulated camera is the simulator's
     controller = build_controller(cfg.control, live=True)
+    emu.speed_span = controller.speed_range
     emu.open()
     try:
         while (packet := emu.read()) is not None:
@@ -190,3 +192,28 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+class ThrottleWindowSim:
+    """Actuator for the simulator that goes through the car's throttle bytes, so the web speed
+    slider (``throttle_min_move_byte`` .. ``throttle_max_byte``) acts in the simulator as on the car:
+    speed % -> byte (with the driver's ``speed_span``) -> the emulated car's speed (``CarModel``)."""
+
+    def __init__(self, sim, hw, speed_span=None, car: Optional[CarModel] = None) -> None:
+        self.sim, self.hw, self.speed_span = sim, hw, speed_span
+        self.car = car or CarModel(delay_frames=0)
+
+    def send(self, command: ControlCommand) -> None:
+        c = command.clamped()
+        span = self.speed_span() if self.speed_span else None
+        byte = speed_to_throttle_byte(c.speed, self.hw, span) if c.speed > 0 and not c.safety_stop else 0x80
+        full = max(1.0, float(self.car.full_speed_byte - self.car.breakaway_byte))
+        speed = 0.0 if byte <= self.hw.throttle_stop_byte else (byte - self.car.breakaway_byte) / full * 100.0
+        self.sim.send(ControlCommand(wheel=c.wheel, speed=float(min(100.0, max(0.0, speed))),
+                                     safety_stop=c.safety_stop, reason=c.reason))
+
+    def stop(self) -> None:
+        self.sim.stop()
+
+    def __getattr__(self, name):  # everything else (metrics, ground truth...) is the simulator's
+        return getattr(self.sim, name)

@@ -117,30 +117,18 @@
             <option value="custom" disabled>Custom (config file)</option>
           </select>
         </label>
+        <small id="stackHint" class="hint" hidden>Stop the race to change the driver. 💾 Save Config keeps it after a restart.</small>
       </section>
 
       <section class="card side-card" id="speedDial">
-        <div class="card-head"><h2>Drive Speed</h2><b class="sd-pct"><span id="spdScale">100</span>%</b></div>
-        <div class="sd-row">
-          <button class="btn sd-btn" id="spdMinus" aria-label="Slower (- or [)">−</button>
-          <input type="range" id="spdSlider" min="0" max="100" step="1" value="100" aria-label="Drive speed %" />
-          <button class="btn sd-btn" id="spdPlus" aria-label="Faster (+ or ])">+</button>
-        </div>
-        <div class="presets">
-          <button class="btn preset" data-preset="slow">Slow <small>40%</small></button>
-          <button class="btn preset" data-preset="normal">Normal <small>65%</small></button>
-          <button class="btn preset" data-preset="fast">Fast <small>85%</small></button>
-          <button class="btn preset" data-preset="turbo">Turbo <small>100%</small></button>
-        </div>
-        <small class="muted">Top <b id="spdTop">–</b>% · throttle ≤ <b id="spdByte">–</b> · applies live on the next frame · keys <kbd>-</kbd><kbd>+</kbd> / <kbd>[</kbd><kbd>]</kbd></small>
-        <div class="thr-row"><span>Throttle min</span>
-          <button class="btn sd-btn" data-thr="min" data-step="-2" aria-label="Lower throttle min">−</button>
-          <b id="thrMin" class="mono">–</b>
-          <button class="btn sd-btn" data-thr="min" data-step="2" aria-label="Raise throttle min">+</button></div>
-        <div class="thr-row"><span>Throttle max</span>
-          <button class="btn sd-btn" data-thr="max" data-step="-2" aria-label="Lower throttle max">−</button>
-          <b id="thrMax" class="mono">–</b>
-          <button class="btn sd-btn" data-thr="max" data-step="2" aria-label="Raise throttle max">+</button></div>
+        <div class="card-head"><h2>Autonomous Speed</h2></div>
+        <label class="slider spd">Max · straights <b id="spdMaxOut">–</b>
+          <input type="range" id="spdMax" min="128" max="255" step="1" aria-label="Maximum motor power" />
+        </label>
+        <label class="slider spd">Min · tight corners <b id="spdMinOut">–</b>
+          <input type="range" id="spdMin" min="128" max="255" step="1" aria-label="Minimum motor power" />
+        </label>
+        <small class="muted">% of motor power (byte). Applies live, also mid-race. Keys <kbd>-</kbd><kbd>+</kbd> move the max.</small>
       </section>
     </aside>
 
@@ -170,8 +158,8 @@
           <button class="pad-btn right" data-key="d" title="Steer right (D / →)">▶<small>D</small></button>
           <button class="pad-btn down" data-key="s" title="Reverse (S / ↓)">▼<small>S</small></button>
         </div>
-        <label class="slider">Manual speed <output id="manualSpeedOut">55</output>%
-          <input type="range" id="manualSpeed" min="20" max="100" step="5" value="55" />
+        <label class="slider">Manual speed <b id="manualSpeedOut">–</b>
+          <input type="range" id="manualSpeed" min="0" max="100" step="1" value="16" aria-label="Manual motor power %" />
         </label>
         <p class="hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows to drive · <kbd>X</kbd> stop · <kbd>C</kbd> center · <kbd>Space</kbd>/<kbd>Esc</kbd> E-STOP</p>
       </div>
@@ -201,8 +189,10 @@
     </section>
 
     <!-- 7. Calibration -->
-    <details class="card">
+    <details class="card" open>
       <summary><h2>Race-Day Calibration</h2></summary>
+      <p class="muted small">Loaded from the config file at start. Changes apply now; 💾 Save Config keeps them, the speed
+        sliders and the driver for the next runs.</p>
       <label>Polarity
         <select id="cal_polarity_mode">
           <option value="auto">auto</option>
@@ -214,10 +204,6 @@
       <label class="slider">Steering trim <output id="trimOut">0.0</output>%
         <input type="range" id="cal_steering_trim" min="-15" max="15" step="0.5" value="0" />
       </label>
-      <div class="grid2">
-        <label>Throttle min move (byte) <input type="number" id="cal_throttle_min_move_byte" min="128" max="255" /></label>
-        <label>Throttle max (byte) <input type="number" id="cal_throttle_max_byte" min="128" max="255" /></label>
-      </div>
       <label class="check"><input type="checkbox" id="cal_reverse_recovery_enabled" /> Reverse recovery on lane loss (optional / keep OFF for official forward-only grading). Racing driver only; not saved.</label>
       <div class="row">
         <button class="btn" data-pulse="left">⟲ Test Left</button>

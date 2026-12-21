@@ -33,7 +33,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -87,9 +87,37 @@ def wheel_to_steering_byte(wheel: float, cfg: HardwareConfig) -> int:
     return int(np.clip(round(byte), lo, hi))
 
 
-def speed_to_throttle_byte(speed: float, cfg: HardwareConfig) -> int:
-    """Map forward speed % (0..100) to throttle byte. Strictly forward-only (never < stop byte)."""
-    s = float(np.clip(float(speed), 0.0, 100.0))
+SpeedSpan = Optional[Callable[[], Tuple[float, float]]]
+
+
+def power_to_byte(power_pct: float, cfg: HardwareConfig) -> int:
+    """Motor power % -> throttle byte: 0 % = stop (0x80), 100 % = 0xFF. The unit of the web sliders."""
+    stop = int(cfg.throttle_stop_byte)
+    p = float(np.clip(float(power_pct), 0.0, 100.0))
+    return int(round(stop + p / 100.0 * (0xFF - stop)))
+
+
+def byte_to_power(byte: int, cfg: HardwareConfig) -> float:
+    stop = int(cfg.throttle_stop_byte)
+    return float(np.clip((int(byte) - stop) / float(0xFF - stop) * 100.0, 0.0, 100.0))
+
+
+def span_speed(speed: float, span: Optional[Tuple[float, float]]) -> float:
+    """Spread a driver's own moving range ``span`` = (slowest, fastest) over 0..100 %, so its slowest
+    corner speed gets the window's minimum byte and its fastest straight the maximum byte."""
+    s = float(speed)
+    if span is None or s <= 0.0:
+        return s
+    lo, hi = float(span[0]), float(span[1])
+    if hi - lo < 1e-6:
+        return 100.0
+    return max(1e-3, float(np.clip((s - lo) / (hi - lo), 0.0, 1.0)) * 100.0)  # > 0: never a stop
+
+
+def speed_to_throttle_byte(speed: float, cfg: HardwareConfig, span: Optional[Tuple[float, float]] = None) -> int:
+    """Map forward speed % (0..100) to throttle byte. Strictly forward-only (never < stop byte).
+    With ``span`` the driver's own (slowest, fastest) speeds are first spread over the whole window."""
+    s = float(np.clip(span_speed(float(speed), span), 0.0, 100.0))
     stop = int(cfg.throttle_stop_byte)
     t_max = max(stop, int(cfg.throttle_max_byte))
     t_min = int(np.clip(int(cfg.throttle_min_move_byte), stop, t_max))
@@ -145,12 +173,13 @@ def stop_packet(cfg: HardwareConfig) -> bytes:
     return build_packet(cfg.steering_center_byte, cfg.throttle_stop_byte, cfg)
 
 
-def command_to_packet(command: ControlCommand, cfg: HardwareConfig) -> bytes:
+def command_to_packet(command: ControlCommand, cfg: HardwareConfig,
+                      span: Optional[Tuple[float, float]] = None) -> bytes:
     c = command.clamped()
     if c.allow_reverse and c.speed < 0.0 and not c.safety_stop:
         thr = reverse_to_throttle_byte(c.speed, cfg)
         return build_packet(wheel_to_steering_byte(c.wheel, cfg), thr, cfg, allow_reverse=True)
-    thr = speed_to_throttle_byte(c.speed, cfg)
+    thr = speed_to_throttle_byte(c.speed, cfg, span)
     if not c.safety_stop:
         thr = min(0xFF, thr + steer_boost_byte(c.wheel, c.speed, cfg))
     return build_packet(wheel_to_steering_byte(c.wheel, cfg), thr, cfg)
@@ -279,6 +308,8 @@ class RCCarAdapter(CarActuator):
         self._lock = threading.RLock()
         self._packet: bytes = stop_packet(self.cfg)
         self._last_cmd = ControlCommand(wheel=50.0, speed=0.0)
+        # driver's own (slowest, fastest) moving speeds, set while a race runs (see ``span_speed``)
+        self.speed_span: SpeedSpan = None
         self._last_cmd_time: float = 0.0
         self._armed = False
         self._estop = False
@@ -329,8 +360,18 @@ class RCCarAdapter(CarActuator):
             if c.safety_stop:
                 c = ControlCommand(wheel=c.wheel, speed=0.0, safety_stop=True, reason=c.reason)
             self._last_cmd = c
-            self._packet = command_to_packet(c, self.cfg)
+            self._packet = command_to_packet(c, self.cfg, self._span())
             self._send_if_changed_locked()
+
+    def _span(self) -> Optional[Tuple[float, float]]:
+        return self.speed_span() if self.speed_span is not None else None
+
+    def _rebuild_auto_packet_locked(self) -> None:
+        """Re-encode the last AUTONOMOUS command after a setting change (manual packets keep theirs)."""
+        if self._estop:
+            self._packet = stop_packet(self.cfg)
+        elif not self._last_cmd.safety_stop and not str(self._last_cmd.reason).startswith("manual"):
+            self._packet = command_to_packet(self._last_cmd, self.cfg, self._span())
 
     def send_manual(self, wheel: float, speed: float, reverse: bool = False) -> None:
         """Send a manual drive command (supports forward, stop, and gentle manual reverse).
@@ -349,16 +390,14 @@ class RCCarAdapter(CarActuator):
             w = float(np.clip(float(wheel), 0.0, 100.0))
             s = float(np.clip(float(speed), 0.0, 100.0))
             steer_byte = wheel_to_steering_byte(w, self.cfg)
+            # manual ``speed`` is motor power % (the manual slider), independent of the autonomous window
+            stop = int(self.cfg.throttle_stop_byte)
             if s <= 0.0:
-                thr_byte = int(self.cfg.throttle_stop_byte)
+                thr_byte = stop
             elif not reverse:
-                thr_byte = speed_to_throttle_byte(s, self.cfg)
-            else:
-                stop = int(self.cfg.throttle_stop_byte)
-                max_span = max(10, int(self.cfg.throttle_max_byte) - stop)
-                min_span = max(6, int(self.cfg.throttle_min_move_byte) - stop)
-                offset = min_span + (s / 100.0) * max(0, max_span - min_span)
-                thr_byte = int(np.clip(round(stop - offset), 0x40, stop))
+                thr_byte = power_to_byte(s, self.cfg)
+            else:  # mirrored around the stop byte, never harder than 0x40
+                thr_byte = int(np.clip(2 * stop - power_to_byte(s, self.cfg), 0x40, stop))
 
             pkt_arr = parse_base_packet(self.cfg.base_packet_hex)
             pkt_arr[self.cfg.steering_byte_offset] = steer_byte & 0xFF
@@ -407,10 +446,9 @@ class RCCarAdapter(CarActuator):
         lo, hi = validate_throttle_range(min_byte, max_byte, self.cfg)
         with self._lock:
             self.cfg.throttle_min_move_byte, self.cfg.throttle_max_byte = lo, hi
-            if not self._estop and not self._last_cmd.safety_stop and self._last_cmd.reason != "manual_rev":
-                self._packet = command_to_packet(self._last_cmd, self.cfg)
-                if self._armed:
-                    self._send_if_changed_locked()
+            self._rebuild_auto_packet_locked()
+            if self._armed:
+                self._send_if_changed_locked()
         return lo, hi
 
     def update_calibration(self, **kwargs: object) -> None:
@@ -419,7 +457,7 @@ class RCCarAdapter(CarActuator):
                 if value is not None and hasattr(self.cfg, key):
                     current = getattr(self.cfg, key)
                     setattr(self.cfg, key, type(current)(value) if not isinstance(current, bool) else bool(value))
-            self._packet = command_to_packet(self._last_cmd, self.cfg) if not self._estop else stop_packet(self.cfg)
+            self._rebuild_auto_packet_locked()
 
     def pulse(self, kind: str, duration_sec: Optional[float] = None) -> bool:
         """Short manual actuation test: 'left', 'right' (steer only) or 'forward' (gentle throttle)."""

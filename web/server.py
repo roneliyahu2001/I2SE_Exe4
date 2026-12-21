@@ -33,11 +33,12 @@ from src.hardware.rc_car_adapter import (
     MockTransport,
     RCCarAdapter,
     build_live_stack,
-    speed_to_throttle_byte,
+    byte_to_power,
     validate_throttle_range,
 )
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 from src.pipeline import AutonomousPipeline
+from src.benchmark.real_car_check import ThrottleWindowSim
 from src.sim.simulator import FPVSimulator
 from src.video_source import NoOpActuator, RealtimePacer, VideoFileSource
 from src.vision.corridor_tracker import build_lane_detector
@@ -51,15 +52,14 @@ CALIBRATION_KEYS = {
     "steering_trim": ("hardware", float),
     "throttle_min_move_byte": ("hardware", int),
     "throttle_max_byte": ("hardware", int),
-    # Live: the race pipeline / controller read these from the shared config every frame
-    "autonomous_speed_scale": ("control", float),
+    "manual_power_pct": ("hardware", float),
     "show_roi_frame": ("recording", bool),
     "reverse_recovery_enabled": ("control", bool),
 }
+# Also written by "Save Config" (set through /api/autonomy, not the calibration form)
+SAVED_DRIVER_KEYS = {"detector": ("vision", str), "controller": ("control", str)}
 # Session-only: "Save Config" never writes these, so a saved file cannot switch reversing on later
 UNSAVED_CALIBRATION_KEYS = ("reverse_recovery_enabled",)
-SPEED_SCALE_RANGE = (0.0, 100.0)  # GUI drive-speed slider range (%)
-SPEED_PRESETS = {"slow": 40.0, "normal": 65.0, "fast": 85.0, "turbo": 100.0}
 # Driving stacks selectable in the sidebar: name -> (vision.detector, control.controller)
 AUTONOMY_STACKS = {"classic": ("bev", "classic"), "racing": ("corridor", "racing")}
 VIEWS = ("overlay", "original", "cv_debug")
@@ -107,15 +107,9 @@ class CalibrationRequest(BaseModel):
     steering_trim: Optional[float] = None
     throttle_min_move_byte: Optional[int] = None
     throttle_max_byte: Optional[int] = None
-    autonomous_speed_scale: Optional[float] = None
+    manual_power_pct: Optional[float] = None
     show_roi_frame: Optional[bool] = None
     reverse_recovery_enabled: Optional[bool] = None  # opt-in; OFF = strictly forward-only
-
-
-class SpeedScaleRequest(BaseModel):
-    preset: Optional[str] = None
-    scale: Optional[float] = None  # absolute percent
-    delta: Optional[float] = None  # relative step (the -/+ buttons)
 
 
 class ThrottleRangeRequest(BaseModel):
@@ -388,8 +382,8 @@ class RaceSession:
             data["throttle_min_move_byte"] = int(np.clip(data["throttle_min_move_byte"], hw.throttle_stop_byte, 255))
         if "throttle_max_byte" in data:
             data["throttle_max_byte"] = int(np.clip(data["throttle_max_byte"], hw.throttle_stop_byte, 255))
-        if "autonomous_speed_scale" in data:
-            data["autonomous_speed_scale"] = float(np.clip(data["autonomous_speed_scale"], *SPEED_SCALE_RANGE))
+        if "manual_power_pct" in data:
+            data["manual_power_pct"] = float(np.clip(data["manual_power_pct"], 0.0, 100.0))
         with self.lock:
             for key, value in data.items():
                 section, cast = CALIBRATION_KEYS[key]
@@ -403,49 +397,11 @@ class RaceSession:
     def calibration(self) -> dict[str, Any]:
         return {key: getattr(getattr(self.cfg, sec), key) for key, (sec, _) in CALIBRATION_KEYS.items()}
 
-    def autonomous_speed(self) -> dict[str, Any]:
-        """Speed dial state: scale %, effective top speed %, and the throttle byte it maps to."""
-        c, hw = self.cfg.control, self.cfg.hardware
-        scale = float(np.clip(c.autonomous_speed_scale, 0.0, 100.0))
-        if c.controller == "classic":
-            vmax, vmin = float(c.speed_max_straight), float(c.speed_min_cruise)
-        else:
-            live = self.mode == "live" and not self.mock
-            vmax = float(c.live_r_max_speed if live and c.live_r_max_speed is not None else c.r_max_speed)
-            vmin = float(c.live_r_min_speed if live and c.live_r_min_speed is not None else c.r_min_speed)
-        top = vmax * scale / 100.0
-        corner = vmin * scale / 100.0
-        return {
-            "scale": round(scale, 1),
-            "range": list(SPEED_SCALE_RANGE),
-            "presets": dict(SPEED_PRESETS),
-            "effective_max_speed": round(top, 1),
-            "effective_corner_speed": round(corner, 1),
-            "throttle_ceiling_byte": speed_to_throttle_byte(top, hw),
-            "throttle_ceiling_hex": f"0x{speed_to_throttle_byte(top, hw):02X}",
-        }
-
-    def set_autonomous_speed(self, req: SpeedScaleRequest) -> dict[str, Any]:
-        with self.lock:
-            cur = float(self.cfg.control.autonomous_speed_scale)
-            if req.preset is not None:
-                if req.preset not in SPEED_PRESETS:
-                    raise HTTPException(400, f"preset must be one of {sorted(SPEED_PRESETS)}")
-                cur = SPEED_PRESETS[req.preset]
-            if req.scale is not None:
-                cur = float(req.scale)
-            if req.delta is not None:
-                cur += float(req.delta)
-            if not np.isfinite(cur):
-                raise HTTPException(400, "scale must be a number")
-            # The running controller reads cfg.control every frame: applies on the next frame
-            self.cfg.control.autonomous_speed_scale = float(np.clip(cur, *SPEED_SCALE_RANGE))
-            return self.autonomous_speed()
-
     def throttle_range(self) -> dict[str, Any]:
         hw = self.cfg.hardware
         lo, hi = int(hw.throttle_min_move_byte), int(hw.throttle_max_byte)
-        return {"min_byte": lo, "max_byte": hi, "min_hex": f"0x{lo:02X}", "max_hex": f"0x{hi:02X}"}
+        return {"min_byte": lo, "max_byte": hi, "min_hex": f"0x{lo:02X}", "max_hex": f"0x{hi:02X}",
+                "min_power": round(byte_to_power(lo, hw), 1), "max_power": round(byte_to_power(hi, hw), 1)}
 
     def set_throttle_range(self, req: ThrottleRangeRequest) -> dict[str, Any]:
         """Live throttle window: applies to the next packet of a running race, no restart."""
@@ -503,7 +459,8 @@ class RaceSession:
                     str(resolve_repo_path(self.track)), config=cfg.simulator,
                     duration_sec=max(1.0, req.duration), theme_override=self.theme,
                 )
-                source, actuator = sim, sim
+                # the simulated car feels the same throttle window as the real one
+                source, actuator = sim, ThrottleWindowSim(sim, cfg.hardware, controller.speed_range)
                 label, run_name = f"SIM:{sim.track.name.upper()}", f"web_sim_{sim.track.name}_{sim.track.theme}"
             else:
                 if not self.mock:
@@ -522,6 +479,7 @@ class RaceSession:
                     self.adapter = adapter_for_race
                     self.live_is_mock = is_mock
                     self._live_source = source
+                adapter_for_race.speed_span = controller.speed_range
                 actuator = adapter_for_race
                 label = "LIVE:MOCK" if is_mock else "LIVE:CAR"
                 run_name = "web_live_mock" if is_mock else "web_live_car"
@@ -731,7 +689,6 @@ class RaceSession:
                     "camera": self._camera_stats(),
                 },
                 "calibration": self.calibration(),
-                "autonomous_speed": self.autonomous_speed(),
                 "throttle_range": self.throttle_range(),
                 "autonomy": self.autonomy(),
                 "live": self.live_telemetry(),
@@ -802,7 +759,6 @@ class RaceSession:
             "skipped": cam.get("skipped"),
             "post_backlog": metrics.get("post_backlog"),
             "overlays_reused": metrics.get("overlays_reused"),
-            "speed_scale": round(float(self.cfg.control.autonomous_speed_scale), 1),
         }
 
     def _camera_stats(self) -> Optional[dict[str, Any]]:
@@ -873,7 +829,7 @@ def save_calibration_to_yaml(path: Path, values: dict[str, Any]) -> None:
         if pattern.search(text):
             text = pattern.sub(lambda m: f"{m.group(1)}{_yaml_scalar(value)}{m.group(3) or ''}", text, count=1)
         else:
-            section = CALIBRATION_KEYS[key][0]
+            section = {**CALIBRATION_KEYS, **SAVED_DRIVER_KEYS}[key][0]
             text = re.sub(rf"^({section}:\s*\n)", rf"\g<1>  {key}: {_yaml_scalar(value)}\n", text, count=1, flags=re.MULTILINE)
     path.write_text(text, encoding="utf-8")
 
@@ -1028,16 +984,10 @@ def create_app(
     @app.post("/api/config/save")
     def save_cal() -> dict[str, Any]:
         values = {k: v for k, v in session.calibration().items() if k not in UNSAVED_CALIBRATION_KEYS}
+        # the driver chosen in the sidebar too, so a restart keeps it
+        values["detector"], values["controller"] = session.cfg.vision.detector, session.cfg.control.controller
         save_calibration_to_yaml(app.state.config_path, values)
         return {"saved": True, "path": str(app.state.config_path), "values": values}
-
-    @app.get("/api/autonomous/speed")
-    def get_auto_speed() -> dict[str, Any]:
-        return session.autonomous_speed()
-
-    @app.post("/api/autonomous/speed")
-    def set_auto_speed(req: SpeedScaleRequest) -> dict[str, Any]:
-        return session.set_autonomous_speed(req)
 
     @app.post("/api/throttle")
     def set_throttle(req: ThrottleRangeRequest) -> dict[str, Any]:

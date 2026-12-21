@@ -268,6 +268,7 @@ class HardwareConfig:
     # Safe indoor throttle window (raise live from the web UI once verified on the mat, e.g. 0xA0)
     throttle_min_move_byte: int = 0x94   # 148
     throttle_max_byte: int = 0x98        # 152
+    manual_power_pct: float = 16.0       # manual-drive slider: motor power % (0 = stop 0x80, 100 = 0xFF)
     steer_throttle_boost: int = 4        # extra throttle bytes at full lock (0..0x20)
     steer_deadzone: int = 0              # servo deadband compensation (bytes past centre)
     pulse_test_duration_sec: float = 0.35

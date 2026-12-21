@@ -110,6 +110,11 @@ class AutonomousController(Controller):
         pct = float(getattr(self.cfg, "autonomous_speed_scale", 100.0))
         return float(np.clip(pct if math.isfinite(pct) else 100.0, 0.0, 100.0)) / 100.0
 
+    def speed_range(self) -> tuple[float, float]:
+        c = self.cfg
+        top = max(c.speed_max_straight, float(getattr(c, "speed_max_boost", 0.0)))
+        return (c.speed_min_cruise * self.speed_scale, top * self.speed_scale)
+
     def compute(self, detection: LaneDetection, dt: float) -> ControlCommand:
         dt = max(1e-3, min(dt, 0.25))
         cfg = self.cfg
@@ -367,6 +372,9 @@ class RacingController(Controller):
     def speed_scale(self) -> float:
         pct = float(getattr(self.cfg, "autonomous_speed_scale", 100.0))
         return float(np.clip(pct if math.isfinite(pct) else 100.0, 0.0, 100.0)) / 100.0
+
+    def speed_range(self) -> tuple[float, float]:
+        return (self._p("r_min_speed", 25.0) * self.speed_scale, self._p("r_max_speed", 100.0) * self.speed_scale)
 
     def _p(self, name: str, default: float) -> float:
         # Read live from the shared config every frame (web dials apply without a restart);

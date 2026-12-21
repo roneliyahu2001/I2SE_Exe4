@@ -161,5 +161,10 @@ class Controller(ABC):
     def compute(self, detection: LaneDetection, dt: float) -> ControlCommand:
         """Compute wheel (0-100%, 50%=straight) and speed (0-100%, forward-only)."""
 
+    def speed_range(self) -> tuple[float, float]:
+        """(slowest, fastest) speed % this driver commands while moving: on the car the slowest is
+        sent at the window's minimum byte and the fastest at its maximum (one slider sets both)."""
+        return (0.0, 100.0)
+
     def reset(self) -> None:
         """Reset controller internal state (PID memory, slew limiter) between runs."""

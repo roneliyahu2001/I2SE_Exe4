@@ -656,3 +656,68 @@ def test_emulator_check_fails_a_car_that_stops_for_good() -> None:
     ok = CheckResult("hairpin", "dark_mat", 6, 0.0, 1, 14.0, 0, 0, 0.3)
     assert ok.clean
     assert not CheckResult("hairpin", "dark_mat", 6, 0.0, 0, 6.1, 0, 0, 20.0).clean
+
+
+def test_save_config_keeps_the_chosen_driver(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        assert client.post("/api/autonomy", json={"stack": "racing"}).status_code == 200
+        client.post("/api/config/save")
+    cfg = load_config(tmp_path / "default.yaml")
+    assert (cfg.vision.detector, cfg.control.controller) == ("corridor", "racing")
+    assert cfg.control.reverse_recovery_enabled is False
+
+
+
+# ---------------------------------------------------------------- one speed window
+
+
+def test_drivers_speed_range_fills_the_whole_throttle_window() -> None:
+    from src.hardware.rc_car_adapter import speed_to_throttle_byte
+
+    hw = HardwareConfig(throttle_min_move_byte=0x94, throttle_max_byte=0xA0)
+    for name in ("classic", "racing"):
+        c = build_controller(ControlConfig(controller=name, r_max_speed=60.0))
+        lo, hi = c.speed_range()
+        assert 0.0 < lo < hi <= 100.0
+        assert speed_to_throttle_byte(lo, hw, (lo, hi)) == 0x94   # tightest corner: the minimum
+        assert speed_to_throttle_byte(hi, hw, (lo, hi)) == 0xA0   # straight: the maximum
+        assert speed_to_throttle_byte(0.5 * (lo + hi), hw, (lo, hi)) == 0x9A
+        assert speed_to_throttle_byte(1.0, hw, (lo, hi)) == 0x94  # crawl below the range still moves
+        assert speed_to_throttle_byte(0.0, hw, (lo, hi)) == 0x80  # a stop stays a stop
+    # a wider window really changes the speed (the old dial inside a 4-byte window did not)
+    narrow, wide = HardwareConfig(throttle_min_move_byte=0x94, throttle_max_byte=0x98), hw
+    assert speed_to_throttle_byte(60.0, wide, (25.0, 60.0)) - speed_to_throttle_byte(60.0, narrow, (25.0, 60.0)) == 8
+
+
+def test_manual_power_is_its_own_scale() -> None:
+    from src.hardware.rc_car_adapter import RCCarAdapter, byte_to_power, power_to_byte
+
+    hw = HardwareConfig(throttle_min_move_byte=0x94, throttle_max_byte=0x98)
+    assert power_to_byte(0, hw) == 0x80 and power_to_byte(100, hw) == 0xFF
+    assert power_to_byte(16, hw) == 0x94 and byte_to_power(0x94, hw) == pytest.approx(15.7, abs=0.1)
+    adapter = RCCarAdapter(hw, transport=MockTransport())
+    adapter.send_manual(50.0, 25.0)
+    assert adapter.status().last_packet_hex.split()[hw.throttle_byte_offset].upper() == f"{power_to_byte(25, hw):02X}"
+    adapter.send_manual(50.0, 25.0, reverse=True)  # mirrored around the stop byte
+    assert int(adapter.status().last_packet_hex.split()[hw.throttle_byte_offset], 16) == 2 * 0x80 - power_to_byte(25, hw)
+    adapter.set_throttle_range(0x94, 0xA0)  # the autonomous window never re-encodes a manual packet
+    assert int(adapter.status().last_packet_hex.split()[hw.throttle_byte_offset], 16) == 2 * 0x80 - power_to_byte(25, hw)
+
+
+def test_simulator_feels_the_throttle_window() -> None:
+    from src.benchmark.real_car_check import ThrottleWindowSim
+
+    sent = []
+
+    class Sim:
+        def send(self, c):
+            sent.append(c.speed)
+
+    hw = HardwareConfig(throttle_min_move_byte=0x94, throttle_max_byte=0x98)
+    act = ThrottleWindowSim(Sim(), hw, lambda: (25.0, 60.0))
+    for s in (60.0, 25.0, 0.0):
+        act.send(ControlCommand(wheel=50.0, speed=s))
+    hw.throttle_max_byte = 0xA0  # the slider moved: straights get faster at once
+    act.send(ControlCommand(wheel=50.0, speed=60.0))
+    assert sent[1] < sent[0] < sent[3] and sent[2] == 0.0
