@@ -25,6 +25,16 @@ _CENTER_WEIGHT = {DASH: 1.0, AMBIGUOUS: 0.8, SOLID: 0.4}
 _OUTER_MIN_Q = 0.2
 
 
+def fit_line(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+    """Least squares ``y = slope * x + intercept`` in closed form (no SVD: it runs several times a frame)."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    mx, my = float(x.mean()), float(y.mean())
+    dx = x - mx
+    var = float(dx @ dx)
+    slope = float(dx @ (y - my)) / var if var > 1e-12 else 0.0
+    return slope, my - slope * mx
+
+
 # ---------------------------------------------------------------------------- geometry
 @dataclass
 class CorridorGeometry:
@@ -92,7 +102,7 @@ class CorridorGeometry:
         widths = np.array([s[1] for s in samples], float)
         span = rows.max() - rows.min()
         if len(samples) >= 5 and span >= 12.0:
-            p, q = np.polyfit(rows, widths, 1)
+            p, q = fit_line(rows, widths)
         else:  # too few / too close rows for a slope: scale the current model (keeps its horizon)
             model = np.maximum(p0 * rows + q0, 1.0)
             k = float(np.median(widths / model))
@@ -187,19 +197,21 @@ class CorridorTracker:
     """Per-frame 3-line trace + the state carried between frames (geometry, last line)."""
 
     def __init__(self, geometry: CorridorGeometry, gate_fraction: float = 0.3,
-                 first_gate_fraction: float = 0.5, max_miss_rows: int = 6) -> None:
+                 first_gate_fraction: float = 0.5, max_miss_rows: int = 6, real_course: bool = False) -> None:
         self.geometry = geometry
         self.gate_fraction = gate_fraction
         self.first_gate_fraction = first_gate_fraction
         self.max_miss_rows = max_miss_rows
+        self.real_course = real_course
 
     # -------------------------------------------------------------- trace
     def trace(self, rows: Sequence[int], crossings: Crossings, start: Sequence[float],
-              prior: Optional[np.ndarray] = None) -> Trace:
+              context: Sequence[TraceRow] = (), align: bool = True) -> Trace:
         """Bottom-up trace. ``start``: center x to expect on the first rows (one per row of
-        ``rows``, e.g. last frame's line), used until two rows have matched."""
+        ``rows``, e.g. last frame's line), used until two rows have matched. ``context``: rows
+        already traced on the other side of the first one (removed from the result)."""
         geo = self.geometry
-        out = Trace()
+        out = Trace(list(context))
         miss = 0
         for i, (r, (xs, kinds, labels)) in enumerate(zip(rows, crossings)):
             hl, hr = geo.hl(r), geo.hr(r)
@@ -260,6 +272,22 @@ class CorridorTracker:
                 left_label=int(labels[lft]) if xl is not None else 0,
                 right_label=int(labels[rgt]) if xr is not None else 0,
                 dash_label=int(labels[c]) if xc is not None else 0))
+        del out.rows[:len(context)]
+        if align:
+            self._align_gap_rows(out)
+        return out
+
+    def trace_from(self, rows: Sequence[int], crossings: Crossings, k: int, x: float) -> Trace:
+        """Trace the lane whose dash is at ``(rows[k], x)``: up from there, then down to the car.
+
+        From the bottom row up a start position means little when the dash only begins farther ahead: the
+        nearest border then decides which lane this is, and it may be a neighbour's."""
+        up = self.trace(rows[k:], crossings[k:], [x] * (len(rows) - k), align=False)
+        if len(up.rows) < 2 or k == 0:
+            self._align_gap_rows(up)
+            return up
+        down = self.trace(rows[:k][::-1], crossings[:k][::-1], [x] * k, context=up.rows[:5][::-1], align=False)
+        out = Trace(down.rows[::-1] + up.rows)
         self._align_gap_rows(out)
         return out
 
@@ -361,8 +389,8 @@ class CorridorTracker:
         ref = ref if len(ref) >= 5 else rows
         r = np.array([t.row for t in ref])
         x = np.array([t.dash if straight_from_dashes and t.dash is not None else t.center for t in ref])
-        coef = np.polyfit(r, x, 1)
-        if float(np.sqrt(np.mean((np.polyval(coef, r) - x) ** 2))) > 4.0:
+        slope, icpt = fit_line(r, x)
+        if float(np.sqrt(np.mean((slope * r + icpt - x) ** 2))) > 4.0:
             return False  # bent: a scanline cuts the lane obliquely, its widths are inflated
         left = [(t.row, t.dash - t.left) for t in rows if t.dash is not None and t.left is not None]
         right = [(t.row, t.right - t.dash) for t in rows if t.dash is not None and t.right is not None]
@@ -441,6 +469,11 @@ class CorridorTracker:
             seen = [t for t in trace.rows if getattr(t, side) is not None]
             if len(seen) < 3:
                 continue
+            # Past the corner the scanlines meet other lines (dashes round the bend) in the border's place:
+            # a well seen solid border ends where its solid rows end.
+            solid = [i for i, t in enumerate(seen) if getattr(t, f"{side}_kind") == SOLID]
+            if self.real_course and len(solid) >= 5 and len(seen) - 1 - solid[-1] <= 4:
+                seen = seen[:solid[-1] + 1]
             if sum(getattr(t, f"{side}_kind") == DASH for t in seen[-3:]) >= 2:
                 continue  # a centre dash lying sideways took the border's place: says nothing
             top = seen[-1]
@@ -463,7 +496,7 @@ class CorridorTracker:
             along = np.abs(ox - np.interp(oy, tr[:, 0], tr[:, 1])) <= 3.0
             below = (oy >= r_t + 2.0) & along
             if below.sum() >= 4 and np.ptp(oy[below]) >= 3:
-                slope, icpt = np.polyfit(oy[below], ox[below], 1)
+                slope, icpt = fit_line(oy[below], ox[below])
             else:
                 slope, icpt = 0.0, x_t
                 pts = [(t.row, float(getattr(t, side))) for t in seen[-6:]]

@@ -230,6 +230,7 @@ function renderLive(lv) {
   if (lv.skipped != null) diag.push(`skipped ${lv.skipped}`);
   if (lv.post_backlog) diag.push(`post q ${lv.post_backlog}`);
   $("mDiag").textContent = diag.join(" · ");
+  $("powerWarn").classList.toggle("hidden", !(lv.power && lv.power.on_battery));
   // steering wheel: 0% = -135 deg, 50% = 0, 100% = +135 deg
   const w = Math.max(0, Math.min(100, Number(lv.wheel)));
   $("wheelRot").style.transform = `rotate(${((w - 50) / 50) * 135}deg)`;

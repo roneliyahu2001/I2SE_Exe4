@@ -69,8 +69,13 @@ def xor_checksum(packet: bytes | bytearray, offsets: list[int]) -> int:
 
 
 def wheel_to_steering_byte(wheel: float, cfg: HardwareConfig) -> int:
-    """Map wheel % (0=left, 50=straight, 100=right) to the steering byte with trim & inversion."""
-    w = float(np.clip(float(wheel) + float(cfg.steering_trim), 0.0, 100.0))
+    """Map wheel % (0=left, 50=straight, 100=right) to the steering byte with trim & inversion.
+
+    ``steering_trim`` moves the straight-ahead position only: 0 % and 100 % stay the full locks (a car
+    that pulls to one side needs its whole lock in the hairpins)."""
+    w = float(np.clip(float(wheel), 0.0, 100.0))
+    middle = float(np.clip(50.0 + float(cfg.steering_trim), 1.0, 99.0))
+    w = w / 50.0 * middle if w <= 50.0 else middle + (w - 50.0) / 50.0 * (100.0 - middle)
     if cfg.invert_steering:
         w = 100.0 - w
     center = float(cfg.steering_center_byte)
@@ -604,6 +609,8 @@ class MockCarSimSource(FrameSource):
 
     def _on_packet(self, packet: bytes) -> None:
         wheel, speed, ok = decode_packet(packet, self.hw_cfg)
+        middle = float(np.clip(50.0 + self.hw_cfg.steering_trim, 1.0, 99.0))  # this car needs no trim
+        wheel = wheel / middle * 50.0 if wheel <= middle else 50.0 + (wheel - middle) / (100.0 - middle) * 50.0
         if not ok:
             self.checksum_errors += 1
             return  # Real car firmware ignores corrupted packets

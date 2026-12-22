@@ -60,6 +60,7 @@ from src.vision.corridor_trace import (
     SignalFilter,
     Sweep,
     Trace,
+    fit_line,
 )
 
 THEMES = ("dark", "light", "pink")
@@ -72,6 +73,21 @@ _POLARITY = {"dark": "dark_road", "light": "light_road", "pink": "light_road"}
 # ----------------------------------------------------------------------
 # Building blocks
 # ----------------------------------------------------------------------
+
+
+def percentile_u8(a: np.ndarray, q: float) -> float:
+    """``np.percentile(a, q)`` of a uint8 array from its histogram (several times faster)."""
+    cum = np.cumsum(np.bincount(a.ravel(), minlength=256))
+    pos = q / 100.0 * (int(cum[-1]) - 1)
+    lo = int(pos)
+    v0, v1 = np.searchsorted(cum, [lo, min(lo + 1, int(cum[-1]) - 1)], side="right")
+    return float(v0 + (pos - lo) * (int(v1) - int(v0)))
+
+
+def _threshold_table(min_contrast: float, rel_contrast: float) -> np.ndarray:
+    """uint8 table background -> smallest black-hat value that counts as a line."""
+    thr = np.maximum(min_contrast, rel_contrast * np.arange(256.0))
+    return np.clip(np.ceil(np.float32(thr)), 0, 255).astype(np.uint8)
 
 
 def extract_thin_lines(
@@ -98,12 +114,11 @@ def extract_thin_lines(
     bg = cv2.morphologyEx(cv2.copyMakeBorder(val, k, 0, 0, 0, cv2.BORDER_CONSTANT, value=0), cv2.MORPH_CLOSE, se)[k:]
     bh = cv2.subtract(bg, val)
     sample = bg[valid > 0] if valid is not None and np.any(valid) else bg
-    p90 = float(np.percentile(sample, 90)) if sample.size else 255.0
-    thr = np.maximum(np.float32(min_contrast), np.float32(rel_contrast) * bg.astype(np.float32))
-    on_sheet = bg >= bg_rel * p90
-    bh[~on_sheet] = 0
-    mask = (bh.astype(np.float32) >= thr) & on_sheet
-    return mask.astype(np.uint8) * 255, bh, bg
+    p90 = percentile_u8(sample, 90) if sample.size else 255.0
+    on_sheet = cv2.inRange(bg, int(math.ceil(bg_rel * p90)), 255)
+    bh = cv2.bitwise_and(bh, on_sheet)
+    lines = cv2.compare(bh, cv2.LUT(bg, _threshold_table(min_contrast, rel_contrast)), cv2.CMP_GE)
+    return cv2.bitwise_and(lines, on_sheet), bh, bg
 
 
 def add_faint_dashes(mask: np.ndarray, bh: np.ndarray, bg: np.ndarray, rel_contrast: float, min_contrast: float,
@@ -111,7 +126,7 @@ def add_faint_dashes(mask: np.ndarray, bh: np.ndarray, bg: np.ndarray, rel_contr
     """Add blurred dashes to a strict line mask: blobs at a lower contrast that are NOT strict
     line pixels yet and at most ``max_extent`` px long. Borders keep their thin, strict shape (a lower
     threshold for everything fattens them and hides their corners)."""
-    weak = (bh >= np.maximum(np.float32(min_contrast), np.float32(rel_contrast) * bg)).astype(np.uint8)
+    weak = cv2.compare(bh, cv2.LUT(bg, _threshold_table(min_contrast, rel_contrast)), cv2.CMP_GE)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(weak, connectivity=8)
     if n <= 1:
         return mask
@@ -144,6 +159,7 @@ class CorridorLaneDetector(LaneDetector):
     def __init__(self, config: VisionConfig | None = None, live: bool = False) -> None:
         self.cfg = config or VisionConfig()
         self.live = bool(live)
+        self._real = bool(getattr(self.cfg, "real_course", False))
         threads = int(getattr(self.cfg, "opencv_threads", 1) or 0)
         if threads > 0:
             cv2.setNumThreads(threads)
@@ -173,6 +189,8 @@ class CorridorLaneDetector(LaneDetector):
         self._display_pts: Optional[np.ndarray] = None
         self._strong_streak = 0
         self._weak_frames = 0
+        self._bend_frames = 0
+        self._trust = 0              # frames for which the last clearly seen lane still rules out a hop
         self._acquired = False
         self._speed_hint = 0.0
         self.last_latency_ms = 0.0
@@ -235,26 +253,25 @@ class CorridorLaneDetector(LaneDetector):
             white = cv2.inRange(hsv, (0, 0, 110), (179, 70, 255))
             cand = v[white > 0]
             if cand.size:
-                p90 = float(np.percentile(cand, 90))
+                p90 = percentile_u8(cand, 90)
                 white &= ((v >= 0.75 * p90).astype(np.uint8) * 255)
             return white, v, hue_iqr
         if theme == "pink":
             m1 = cv2.inRange(hsv, (140, 50, 60), (179, 255, 255))
             m2 = cv2.inRange(hsv, (0, 50, 60), (8, 255, 255))
             sheet = cv2.bitwise_or(m1, m2)
+            level = np.arange(256, dtype=np.float32)
             vf = v.astype(np.float32)
-            chroma = s.astype(np.float32) * vf / (vf + 60.0)
+            chroma = cv2.multiply(s.astype(np.float32), cv2.LUT(v, level / (level + 60.0)))
             sel = sheet[::2, ::2] > 0  # a quarter of the pixels is plenty for medians
             if np.count_nonzero(sel) >= 30:
-                hs = h[::2, ::2][sel].astype(np.float32)
-                hs = np.where(hs >= 90.0, hs - 180.0, hs)  # unwrap red/pink around 0
-                q1, q3 = np.percentile(hs, [25, 75])
-                hue_iqr = float(q3 - q1)
+                hs = h[::2, ::2][sel]
+                hs = np.where(hs >= 90, hs - 90, hs + 90).astype(np.uint8)  # red/pink wraps around 0: centre it
+                hue_iqr = percentile_u8(hs, 75) - percentile_u8(hs, 25)
                 c_med = max(1.0, float(np.median(chroma[::2, ::2][sel])))
-                v_med = float(np.median(vf[::2, ::2][sel]))
+                v_med = percentile_u8(v[::2, ::2][sel], 50)
                 chroma *= v_med / c_med
-            val = np.minimum(vf, chroma)
-            return sheet, np.clip(val, 0, 255).astype(np.uint8), hue_iqr
+            return sheet, cv2.min(vf, chroma).astype(np.uint8), hue_iqr
         # dark mat: charcoal or navy; light lines become dark ink in the inverted brightness
         m1 = cv2.inRange(hsv, (0, 0, 0), (179, 90, 110))
         m2 = cv2.inRange(hsv, (95, 50, 0), (135, 255, 170))
@@ -378,20 +395,69 @@ class CorridorLaneDetector(LaneDetector):
             prev = self._line
             start = np.interp(rows, prev[::-1, 0], prev[::-1, 1])
             trace = tracker.trace(rows.tolist(), crossings, start.tolist())
-            if self._trace_ok(trace, False) and trace.consistent():
+            # (a lane seen between both its borders needs no dash: the only one in view may be smeared)
+            framed = self._real and min(trace.n_left, trace.n_right) >= 8 and trace.mismatches <= 2
+            if self._trace_ok(trace, False) and (trace.consistent() or framed):
+                self._trust = int(getattr(self.cfg, "hop_guard_frames", 6))
                 return trace
+            self._trust -= 1
             tried.append(trace)
         ref = float(self._line[0, 1]) if not fresh else 0.5 * self.pw
-        seeds: list[float] = []
-        for xs, ks, _ in crossings[: max(1, int(0.7 * len(crossings)))]:
-            for x, k in zip(xs, ks):
-                if k == KIND_DASH and all(abs(x - o) > 10.0 for o in seeds):
-                    seeds.append(x)
-        seeds.sort(key=lambda x: abs(x - ref))
-        for x in seeds[:4]:
-            tried.append(tracker.trace(rows.tolist(), crossings, [x] * len(rows)))
+        if not self._real:
+            xs_seen: list[float] = []
+            for xs, ks, _ in crossings[: max(1, int(0.7 * len(crossings)))]:
+                for x, k in zip(xs, ks):
+                    if k == KIND_DASH and all(abs(x - o) > 10.0 for o in xs_seen):
+                        xs_seen.append(x)
+            for x in sorted(xs_seen, key=lambda x: abs(x - ref))[:4]:
+                tried.append(tracker.trace(rows.tolist(), crossings, [x] * len(rows)))
+            good = [t for t in tried if self._trace_ok(t, fresh)]
+            return max(good, key=Trace.score) if good else None
+        seeds: dict[int, tuple[int, float]] = {}  # nearest crossing of every dash
+        for i, (xs, ks, labs) in enumerate(crossings[: max(1, int(0.7 * len(crossings)))]):
+            for x, k, lab in zip(xs, ks, labs):
+                if k == KIND_DASH and lab not in seeds:
+                    seeds[lab] = (i, x)
+        row_list = rows.tolist()
+        for i, x in sorted(seeds.values(), key=lambda s: abs(s[1] - ref) + 2.0 * s[0])[:4]:
+            tried.append(tracker.trace_from(row_list, crossings, i, x))
         good = [t for t in tried if self._trace_ok(t, fresh)]
-        return max(good, key=Trace.score) if good else None
+        if not fresh and self._trust > 0:  # the lane cannot jump sideways: that is a neighbour, or a fork
+            near = [t for t in good if t is tried[0] or abs(
+                t.rows[0].center - float(np.interp(t.rows[0].row, prev[::-1, 0], prev[::-1, 1]))
+            ) <= 0.6 * tracker.geometry.hl(t.rows[0].row)]
+            good = near or good
+        if good:
+            return max(good, key=Trace.score)
+        return None if fresh else self._border_of_bend(row_list, crossings)
+
+    def _border_of_bend(self, rows: list, crossings: list) -> Optional[Trace]:
+        """In a tight bend the lane itself leaves the image sideways and only the outer border still
+        crosses it, far from where the lane was: pick the lane up from that border (the nearest long
+        line). Only for an acquired lane that is known to bend, or whose border shows it: running up
+        across the middle of the image to the other side, as no border of a straight lane does."""
+        if not self._acquired:
+            return None
+        lines: dict[int, list[tuple[int, float]]] = {}
+        for i, (xs, ks, labs) in enumerate(crossings):
+            for x, k, lab in zip(xs, ks, labs):
+                if k in (KIND_SOLID, KIND_AMBIG):
+                    lines.setdefault(lab, []).append((i, x))
+        lines = {lab: pts for lab, pts in lines.items() if len(pts) >= 6}
+        if not lines:
+            return None
+        pts = min(lines.values(), key=lambda q: q[0][0])
+        d, x0, x1 = self._bend_dir, pts[0][1], pts[-1][1]
+        if not d and abs(x1 - x0) >= 0.4 * self.pw and (x0 - 0.5 * self.pw) * (x1 - 0.5 * self.pw) < 0.0:
+            d = self._bend_dir = 1 if x1 > x0 else -1
+        if not d:
+            return None
+        geo, k = self._tracker.geometry, pts[0][0]
+        x = np.interp(np.arange(k, len(rows)), [i for i, _ in pts], [v for _, v in pts])
+        start = [float(v + (geo.hl(r) if d > 0 else -geo.hr(r))) for v, r in zip(x, rows[k:])]
+        trace = self._tracker.trace(rows[k:], crossings[k:], start)
+        border = trace.n_left if d > 0 else trace.n_right
+        return trace if border >= 4 and self._trace_ok(trace, False) else None
 
     def _outer_border_trace(self, trace: Trace, rows: np.ndarray, crossings: list) -> Trace:
         """In a tight bend the dashes leave the image and the outer border slides to its middle. A
@@ -409,6 +475,13 @@ class CorridorLaneDetector(LaneDetector):
         alt = self._tracker.trace(rows.tolist(), crossings, start)
         border = alt.n_left if d > 0 else alt.n_right
         return alt if border >= 4 and self._trace_ok(alt, False) and alt.mismatches < trace.mismatches else trace
+
+    def _on_outer_border(self, trace: Optional[Trace]) -> bool:
+        """The acquired lane is followed along the long border on the outside of the present bend."""
+        if trace is None or not self._bend_dir or not self._acquired:
+            return False
+        side = "left_kind" if self._bend_dir > 0 else "right_kind"
+        return sum(getattr(t, side) in (KIND_SOLID, KIND_AMBIG) for t in trace.rows) >= 4
 
     def _trace_ok(self, trace: Trace, fresh: bool) -> bool:
         """A fresh start needs real dashes with every line in its role; a tracked lane may bridge a
@@ -430,8 +503,9 @@ class CorridorLaneDetector(LaneDetector):
     def _blob_axes(labels: np.ndarray, cents: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Main axis direction and elongation of every blob (second moments)."""
         n = len(cents)
-        rows, cols = np.nonzero(labels)
-        lab = labels[rows, cols]
+        flat = np.flatnonzero(labels)
+        lab = labels.ravel()[flat]
+        rows, cols = np.divmod(flat, labels.shape[1])
         count = np.maximum(np.bincount(lab, minlength=n), 1)
         mx = np.bincount(lab, cols, n) / count
         my = np.bincount(lab, rows, n) / count
@@ -494,7 +568,10 @@ class CorridorLaneDetector(LaneDetector):
         def ground(q: np.ndarray) -> np.ndarray:
             """Image points -> ground (X right, Y toward the car), camera heights."""
             d = np.maximum(q[..., 1] - horizon, 2.0)
-            return np.stack([(q[..., 0] - half) / d, -self.focal / d], axis=-1)
+            out = np.empty(q.shape)
+            out[..., 0] = (q[..., 0] - half) / d
+            out[..., 1] = -self.focal / d
+            return out
 
         gcands = ground(cands)
         ga = ground(cands + axes) - ground(cands - axes)
@@ -554,7 +631,8 @@ class CorridorLaneDetector(LaneDetector):
         xs = np.array([t.center for t in pts])
         if len(pts) == 1:
             return float(xs[0])
-        return float(np.polyval(np.polyfit(rows, xs, 1), np.clip(y_near, rows.min(), rows.max())))
+        slope, icpt = fit_line(rows, xs)
+        return slope * float(np.clip(y_near, rows.min(), rows.max())) + icpt
 
     @staticmethod
     def _along_path(path: np.ndarray, near_x: float, y_near: float, y_far: float, horizon_row: float, focal: float,
@@ -607,11 +685,15 @@ class CorridorLaneDetector(LaneDetector):
         info["apex_q"] = max(apex.values())
         outer_q = {d: max((apex[id(s)] for s in sweeps if s.direction == d and not tracker.is_inner(s)), default=0.0)
                    for d in (1, -1)}
-        inner_dirs = {s.direction for s in sweeps if tracker.is_inner(s)}
+        inner = {d: [s for s in sweeps if s.direction == d and tracker.is_inner(s)] for d in (1, -1)}
         miss = {1: 1.0, -1: 1.0}
         for s in sweeps:
-            if not tracker.is_inner(s) and s.direction in inner_dirs:
-                continue  # the inner apex itself is seen: the outer border adds nothing
+            # The inner apex itself is seen: the outer border adds nothing. A faint ridge far away is no
+            # such apex and may not silence the solid border that crosses the lane right here.
+            rivals = inner[s.direction]
+            if not tracker.is_inner(s) and rivals and (
+                    not self._real or s.faint or not all(q.faint for q in rivals)):
+                continue
             u = lo + (1.0 - lo) * float(np.clip((apex[id(s)] - far) / max(near - far, 1e-6), 0.0, 1.0))
             miss[s.direction] *= 1.0 - (0.85 if s.faint else 1.0) * u
         side = {d: 1.0 - m for d, m in miss.items()}
@@ -733,7 +815,7 @@ class CorridorLaneDetector(LaneDetector):
         trace = None
         if reject is None:
             if self._tracker is None:
-                self._tracker = CorridorTracker(CorridorGeometry.prior(
+                self._tracker = CorridorTracker(real_course=self._real, geometry=CorridorGeometry.prior(
                     float(getattr(c, "width_slope", 5.09)), self.y_h - self.y0,
                     rate=float(getattr(c, "geometry_rate", 0.3))))
             rows = np.arange(rh - 1, -1, -max(1, int(getattr(c, "trace_step", 2))))
@@ -748,6 +830,10 @@ class CorridorLaneDetector(LaneDetector):
         # carry an acquired lane for weak_max_frames.
         self._strong_streak = self._strong_streak + 1 if strong else 0
         self._weak_frames = 0 if strong else self._weak_frames + 1
+        # A tight bend shows nothing but its outer border for seconds: that border is lane evidence
+        self._bend_frames = self._bend_frames + 1 if self._real and self._on_outer_border(trace) else 0
+        if 0 < self._bend_frames <= int(getattr(c, "weak_bend_frames", 150)):
+            self._weak_frames = 0
         if self._strong_streak >= 3:
             self._acquired = True
         if self._weak_frames > int(getattr(c, "weak_max_frames", 45)):
@@ -790,11 +876,26 @@ class CorridorLaneDetector(LaneDetector):
                              surface_colored=theme == "pink", detection_mode="none" if reject is None else "off_mat",
                              latency_ms=lat, found=False, theme=theme or "auto")
 
+    def _in_bend(self) -> bool:
+        """Last frame showed a corner. Scanlines cut a bent lane obliquely, so its widths look too
+        large: learned there, they push the borders out of reach when the corner ends."""
+        if not self._real:
+            return False
+        if self._bend_dir or abs(self.f_curv.value or 0.0) >= float(getattr(self.cfg, "turn_min", 0.20)):
+            return True
+        return abs(self._lean()) >= float(getattr(self.cfg, "learn_max_lean", 0.25))
+
+    def _lean(self) -> float:
+        """How far the lane ahead leans right (+) / left (-) of a straight one; 0 on a straight, wherever
+        the car is on it."""
+        return (self.f_look.value or 0.0) - 0.4 * (self.f_offset.value or 0.0)
+
     def _finish(self, trace: Trace, theme, debug, val, bh, labels, kinds, blobs, rh, W, H, t0) -> LaneDetection:
         c, tracker = self.cfg, self._tracker
         geo = tracker.geometry
         sxf, syf = W / float(self.pw), H / float(self.ph)
-        if debug.get("sheet_frac", 0.0) >= 0.45 and not bool(getattr(c, "fixed_width", False)):
+        if (debug.get("sheet_frac", 0.0) >= 0.45 and not bool(getattr(c, "fixed_width", False))
+                and not self._in_bend()):
             tracker.learn(trace, straight_from_dashes=True)
 
         # Path: traced rows up to the last dash, then the 2D dash chain
@@ -807,10 +908,10 @@ class CorridorLaneDetector(LaneDetector):
         last_dash = max((i for i, t in enumerate(trace.rows) if t.dash is not None), default=len(centers) - 1)
         used = {t.dash_label for t in trace.rows if t.dash_label}
         chain = self._follow_dashes(centers[: last_dash + 1], used, labels, cents, accepted) if used else []
-        noise = float(np.median(bh[::2, ::2]))
+        noise = percentile_u8(bh[::2, ::2], 50)
         # (paper / foam mats only: the dark mat's borders have a kerb, not asphalt, on their outside)
         sheet_like = None if theme == "dark" else (
-            val >= float(getattr(c, "sweep_sheet_rel", 0.65)) * np.percentile(val[::2, ::2], 90))
+            val >= float(getattr(c, "sweep_sheet_rel", 0.65)) * percentile_u8(val[::2, ::2], 90))
         sweeps = tracker.sweeps(trace, labels, kinds, depth=bh, sheet=sheet_like,
                                 faint_level=max(float(getattr(c, "faint_contrast", 6.0)), 3.0 * noise))
         path = (centers[: last_dash + 1] if chain else centers) + chain
@@ -835,10 +936,14 @@ class CorridorLaneDetector(LaneDetector):
         held = self._hairpin_hold(turn, hairpin, offset, look)
         state = "HOLD" if held != turn else info["state"]
         turn = float(held)
-        if abs(turn) >= 0.35:
+        if abs(turn) >= 0.35 and (not self._real or self._lean() * turn > -0.25 * abs(turn)):  # not against the lane itself
             self._bend_dir = 1 if turn > 0 else -1
-        elif trace.n_true_dash_rows >= 3:
-            self._bend_dir = 0
+        elif trace.n_true_dash_rows >= 3:  # the dashes themselves show the bend, or its end
+            lean = self._lean() if self._real else 0.0
+            if abs(lean) >= float(getattr(c, "bend_lean", 0.45)):
+                self._bend_dir = 1 if lean > 0 else -1
+            elif lean * self._bend_dir < float(getattr(c, "learn_max_lean", 0.25)):
+                self._bend_dir = 0
 
         self._line = np.array([(t.row, t.center) for t in trace.rows], float)
         self._age = self._coasted = 0
@@ -920,4 +1025,8 @@ def apply_live_vision_preset(cfg: VisionConfig) -> VisionConfig:
         dash_len_base=float(getattr(cfg, "live_dash_len_base", 4.0)),
         dash_len_quad=float(getattr(cfg, "live_dash_len_quad", 0.0055)),
         light_perpendicular_dash_test=True,
+        turn_far_q=float(getattr(cfg, "live_turn_far_q", 0.35)),
+        turn_near_q=float(getattr(cfg, "live_turn_near_q", 0.60)),
+        wall_cap=float(getattr(cfg, "live_wall_cap", 1.0)),
+        real_course=True,
     )

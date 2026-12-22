@@ -349,6 +349,8 @@ class RacingController(Controller):
         self._valid_streak = 0
         self._moving = False
         self._reset_turns()
+        self._loop_dir = 0.0         # which way this course turns: + right, - left (sum of full turns)
+        self._far_ratio = 0.4        # lookahead / near offset of a straight lane beside the car
         self._recovery = ""          # "" | "BRAKE" | "REVERSE" | "SETTLE"
         self._recovery_t = 0.0
         self._recovery_used = False
@@ -367,6 +369,15 @@ class RacingController(Controller):
         self._hold_level = 0.0
         self._spent_dir = 0    # turn just released by the lock: may not be held again
         self._unwind_dir = 0   # side the wheel is unwinding from (fast)
+        self._approach_dir = 0        # corner coming up that way ...
+        self._approach_left = 0.0     # ... seconds the approach line is still held
+        self._lock_frames = 0         # frames since the lock latched
+        self._lock_fresh = True       # latched on a new corner, not again on the one just finished
+        self._full_time = 0.0         # seconds at full lock in the present direction
+        self._full_dir = 0
+        self._release_age = {1: math.inf, -1: math.inf}  # seconds since the lock let go each way
+        self._peak = 0.0              # most extreme signed wheel of the present / last turn
+        self._peak_age = math.inf     # seconds since that turn was last steered
 
     @property
     def speed_scale(self) -> float:
@@ -416,9 +427,11 @@ class RacingController(Controller):
         # ---------------- steering (signed, -100 .. +100) ----------------
         lock = self._corner_lock(near, look, cue, dt)
         w = self._p("r_near_weight", 0.5)
-        e = _median3(self._e_buf, w * near + (1.0 - w) * look)
+        outward, ahead = self._approach(near, look, cue, lock, dt)
+        e = _median3(self._e_buf, w * near + (1.0 - w) * ahead + outward)
         zone, bleed, i_max = self._p("r_int_zone", 0.25), self._p("r_int_bleed_s", 0.5), self._p("r_int_max", 0.5)
-        if abs(e) <= zone and not lock:
+        beside = abs(cue) < 0.1 and abs(look - self._far_ratio * near) <= self._p("r_int_bend", 0.0)
+        if (abs(e) <= zone or beside) and not lock and self._approach_left <= 0.0:  # a straight, also far off its middle
             self._integral = float(np.clip(self._integral + e * dt, -i_max, i_max))
         else:
             self._integral *= max(0.0, 1.0 - dt / max(1e-3, bleed))
@@ -449,6 +462,7 @@ class RacingController(Controller):
             self._unwind_dir = 0
         fast = bool(committed or lock or self._unwind_dir)
         steer = self._slew(target, self._p("r_commit_slew", 2000.0) if fast else self._p("r_slew", 600.0), dt)
+        self._note_turn(bool(committed or lock), steer, dt)
         self.terms = {"p": p_term, "i": i_term, "d": d_term, "feed": feed, "target": target}
 
         if not self._moving and self._valid_streak < int(self._p("r_start_confirm_frames", 3)):
@@ -474,6 +488,48 @@ class RacingController(Controller):
         return self._command(speed, reason, e)
 
     # ------------------------------------------------------------------ corner logic
+    def _approach(self, near: float, look: float, cue: float, lock: int, dt: float) -> tuple[float, float]:
+        """``(error shift, lookahead to steer by)`` while a corner is seen but not yet turned into.
+
+        The car's turning circle is wider than a hairpin's centre line, so it must arrive on the
+        OUTSIDE of the lane: the lane ahead leaning into the corner does not pull it inside yet."""
+        shift = self._p("r_approach_outside", 0.0)
+        commit = self._p("r_curve_feed_from", 0.40)
+        # The tight turns of a closed course go the way the loop goes: wait for them on their outside
+        line = -math.copysign(self._p("r_loop_outside", 0.0), self._loop_dir) if abs(self._loop_dir) >= 0.3 else 0.0
+        if shift <= 0.0:
+            return (0.0 if lock else line), look
+        d = 1 if cue > 0.0 else -1
+        if lock or abs(cue) >= commit or self._hold_left > 0.0:
+            self._approach_left = 0.0
+            return (0.0 if lock else line), look
+        if abs(cue) >= self._p("r_approach_cue", 0.08):
+            if d != self._approach_dir:
+                self._approach_left = 0.0
+            self._approach_dir, self._approach_left = d, self._p("r_approach_hold_s", 0.4)
+        elif self._approach_left > 0.0:
+            self._approach_left -= dt
+        if self._approach_left <= 0.0:
+            return line, look
+        d = self._approach_dir
+        if line and line * d > 0.0:  # a bend against the loop is an open one: stay on the line for the
+            return line, d * min(look * d, self._far_ratio * near * d)  # tight turn that follows it
+        return -d * shift, d * min(look * d, self._far_ratio * near * d)
+
+    def _note_turn(self, turning: bool, steer: float, dt: float) -> None:
+        """Remember the most extreme wheel of a confirmed turn (``_dropout`` holds it) and the way the
+        course goes round."""
+        if turning:
+            if abs(steer) >= 95.0:
+                self._loop_dir = float(np.clip(self._loop_dir + math.copysign(dt, steer), -5.0, 5.0))
+            if self._peak * steer < 0.0 or self._peak_age > self._p("r_peak_memory_s", 0.0):
+                self._peak = 0.0
+            if abs(steer) > abs(self._peak):
+                self._peak = steer
+            self._peak_age = 0.0
+        else:
+            self._peak_age += dt
+
     def _corner_lock(self, near: float, look: float, cue: float, dt: float) -> int:
         """Direction of the full-lock latch (+1 right, -1 left, 0 none)."""
         on = self._p("r_lock_look", 0.45)
@@ -487,16 +543,28 @@ class RacingController(Controller):
         self._lead_dir = lead
         armed = bool(lead) and self._lead_frames >= int(self._p("r_lock_frames", 2)) and (
             self._cue_age[lead] <= self._p("r_lock_cue_window_s", 0.6))
+        for k in self._release_age:
+            self._release_age[k] += dt
+        full = (1 if self._wheel_signed > 0.0 else -1) if abs(self._wheel_signed) >= 98.0 else 0
+        self._full_time = self._full_time + dt if full and full == self._full_dir else 0.0
+        self._full_dir = full
+        self._lock_frames += 1
         d = self._lock_dir
+        # A new corner's lock lasts at least r_lock_min_s: the first dashes past the apex look like the
+        # exit long before the car, turning with its delay, has come round.
+        guarded = bool(d) and self._lock_fresh and full == d and self._full_time < self._p("r_lock_min_s", 0.0)
         # a car that cut inside sees the whole lane shifted away from the turn: count part of it
         ahead = look * d + self._p("r_lock_inside", 0.33) * max(0.0, -near * d)
-        if d and (ahead < self._p("r_lock_release", 0.40) or (armed and lead == -d)):
+        if d and ((ahead < self._p("r_lock_release", 0.40) and not guarded) or (armed and lead == -d)):
             self._lock_dir = 0
+            self._release_age[d] = 0.0
             self._spent_dir = self._unwind_dir = d
             if self._hold_dir == d:
                 self._hold_left = 0.0
         if not self._lock_dir and armed:
             self._lock_dir = lead
+            self._lock_fresh = self._release_age[lead] >= 0.5
+            self._lock_frames = 0
             if lead == self._spent_dir:
                 self._spent_dir = 0
         return self._lock_dir
@@ -543,6 +611,7 @@ class RacingController(Controller):
         self._prev_e = None  # never differentiate across a gap
         self._d_f = 0.0
         self._integral *= 0.9
+        self._approach_left = 0.0
         self._e_buf.clear()
         self._sev_buf.clear()
         self._good_t = 0.0
@@ -551,6 +620,12 @@ class RacingController(Controller):
         for d in self._cue_age:
             self._cue_age[d] += dt
         self._lost_t += dt
+        self._peak_age += dt
+        memory = self._p("r_peak_memory_s", 0.0)
+        if memory > 0.0 and self._peak and self._peak_age <= self._lost_t + memory:
+            # lost in (or right after) a turn: the lane is round the corner, so turn as hard as this
+            # turn ever asked for; on a straight there is no turn to remember and the wheel stays
+            self._slew(self._peak, self._p("r_commit_slew", 2000.0), dt)
         if self._moving and self._lost_t <= self._p("r_lost_hold_s", 0.4):
             self.state = "LOST_HOLD"
             self._speed = self._p("r_lost_speed", 1.0)

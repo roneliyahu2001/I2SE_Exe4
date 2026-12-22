@@ -49,6 +49,7 @@ class TrackModel:
         start_s_m: float = 0.30,
         margin_m: float = 0.70,
         texture_supersample: float = 2.0,
+        border_width_m: float = 0.013,
     ) -> None:
         self.name = name
         self.theme = theme
@@ -63,6 +64,7 @@ class TrackModel:
         self.dash_length_m = float(dash_length_m)
         self.dash_gap_m = float(dash_gap_m)
         self.dash_width_m = float(dash_width_m)
+        self.border_width_m = float(border_width_m)
         self.start_s_m = float(start_s_m)
 
         # Build dense uniformly-spaced periodic Catmull-Rom spline centerline
@@ -341,7 +343,7 @@ class TrackModel:
         # Solid black outer lane borders (marker tape) + black dashed centerline
         left_edge = self.centerline_m - self.right_normals * self.lane_half_width_m
         right_edge = self.centerline_m + self.right_normals * self.lane_half_width_m
-        border_thick = max(3, int(round(0.013 * self.ppm)))
+        border_thick = max(3, int(round(self.border_width_m * self.ppm)))
         cv2.polylines(tex, [self._to_px(left_edge)], True, (26, 26, 28), border_thick, cv2.LINE_AA)
         cv2.polylines(tex, [self._to_px(right_edge)], True, (26, 26, 28), border_thick, cv2.LINE_AA)
         self._draw_centerline_dashes(tex, dash_color=(26, 26, 28), skip_near_start_m=0.0)
@@ -414,5 +416,6 @@ def load_track(path: str | Path, theme_override: Optional[str] = None) -> TrackM
         dash_gap_m=float(raw.get("dash_gap_m", 0.075)),
         dash_width_m=float(raw.get("dash_width_m", 0.018)),
         start_s_m=float(raw.get("start_s_m", 0.30)),
+        border_width_m=float(raw.get("border_width_m", 0.013)),
         texture_supersample=float(raw.get("texture_supersample", 2.0)),
     )

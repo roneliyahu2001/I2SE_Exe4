@@ -6,8 +6,8 @@
 mode: "SIMULATION"
 
 vision:
-  # "bev" = 640x360 bird's-eye detector (default, proven); "corridor" = EXPERIMENTAL perspective
-  # 3-line tracker at 320 px (2-4 ms). The CV Vision View always shows the corridor tracker.
+  # "corridor" = perspective 3-line tracker at 320 px (default, 4-5 ms); "bev" = the older 640x360
+  # bird's-eye detector. The CV Vision View always shows the corridor tracker.
   detector: "corridor"
   # Working resolution for real-time vision (keeps CPU FPS well above 30 FPS even on 1080p inputs)
   proc_width: 640
@@ -29,7 +29,7 @@ vision:
   colored_surface_hysteresis: 6.0   # leave colored-mat mode below 20 - 6 = 14
   # Track polarity mode: "auto" | "dark_road" | "light_road"
   # auto inspects near-field road luminance & saturation to handle dark mats and white boards
-  polarity_mode: "light_road"
+  polarity_mode: "auto"
   # Threshold for auto polarity switch (median near-field grayscale V value)
   auto_light_road_v_thresh: 135
   # Road surface max HSV saturation (low-saturation asphalt or white foam board)
@@ -53,7 +53,7 @@ vision:
 control:
   # "classic" = BEV-heading PD controller: clean on every simulated track, also with ~230 ms delay.
   # "racing"  = RacingController (needs vision.detector: "corridor"): faster and more robust to delay,
-  #             not yet driven on the real car. See docs/AGENTS.md section 13.
+  #             the default. See docs/AGENTS.md section 15.
   controller: "racing"
   r_max_speed: 60.0                 # top speed of "racing"; 75 is faster but fails some delayed hairpins
   # OPTIONAL: after a lane-lost stop, reverse gently for at most 0.7 s, once, to get back on the mat.
@@ -134,12 +134,13 @@ hardware:
   steering_min_byte: 64             # 0x40 (full left)
   steering_max_byte: 192            # 0xC0 (full right)
   invert_steering: false            # Flip if a particular car steers opposite to expected
-  steering_trim: 0.0                # Fine wheel % trim (-15..+15) to make car track straight at 50%
+  steering_trim: -5.0               # Wheel % that shifts straight-ahead (-15..+15); both full locks stay.
+                                    # This car pulls right: it drove straight at 42 % (runs of 21 Dec 2026)
   throttle_stop_byte: 128           # 0x80
   # Autonomous speed = the web "Autonomous Speed" slider: tightest corners get the MIN byte, straights the
   # MAX byte. Start 148..152 (0x94..0x98), raise the max step by step after clean laps.
-  throttle_min_move_byte: 148       # 0x94: slowest byte that reliably overcomes static friction
-  throttle_max_byte: 151            # 0x98: raise towards 0xA0+ only once verified on the mat
+  throttle_min_move_byte: 144       # 0x94: slowest byte that reliably overcomes static friction
+  throttle_max_byte: 146            # 0x98: raise towards 0xA0+ only once verified on the mat
   manual_power_pct: 16.0            # manual drive slider (% motor power; 16 % = byte 148 = 0x94)
   steer_throttle_boost: 4           # +bytes at full steering lock (friction compensation, 0..0x20)
   steer_deadzone: 0                 # servo deadband compensation in bytes (0 = off)

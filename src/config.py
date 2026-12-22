@@ -111,7 +111,14 @@ class VisionConfig:
     trace_memory_frames: int = 8      # last frame's whole line guides the next for this long
     coast_frames: int = 2             # a missed frame right after a steady lane repeats it
     weak_max_frames: int = 45         # frames a single edge may carry an already acquired lane
+    weak_bend_frames: int = 150       # ... and the outer border of a bend (nothing else is in view there)
     geometry_rate: float = 0.3        # how fast learned lane half-widths follow a new frame
+    # Lane rules for the real mat (long bends with only the outer border in view, faint inner lines, sharp
+    # corners). Set by the real-car preset; the simulator's round, always visible bends do better without.
+    real_course: bool = False
+    hop_guard_frames: int = 6         # a clearly seen lane rules out a sideways jump for this many frames
+    learn_max_lean: float = 0.25      # no width learning while the lane ahead leans off a straight by this
+    bend_lean: float = 0.45           # ... and by this the dashes show a bend, also without a corner cue
     near_row: float = 0.85            # row of "offset" (fraction of the ROI)
     far_row: float = 0.20             # row whose straight-lane ground distance sets "lookahead"
     faint_contrast: float = 6.0       # black-hat level of a faint sideways line (and 3x sheet noise)
@@ -135,6 +142,11 @@ class VisionConfig:
     live_line_kernel: int = 21
     live_dash_len_base: float = 4.0
     live_dash_len_quad: float = 0.0095   # measured on the pink course (0.007 - 0.011)
+    # The real car's turning circle (1.17 lane widths) is wide: it must turn in at the corner's first
+    # sight, also while the inner border still runs beside it.
+    live_turn_far_q: float = 0.35
+    live_turn_near_q: float = 0.60
+    live_wall_cap: float = 1.0
 
 
 @dataclass
@@ -219,13 +231,35 @@ class ControlConfig:
     r_min_conf: float = 0.25
     r_lost_speed: float = 1.0
     r_lost_hold_s: float = 0.4
+    r_peak_memory_s: float = 0.0         # a turn's extreme wheel is held if the lane is lost this soon after it
+    r_lock_min_s: float = 0.0            # full-lock time before a new corner's lock may let go
+    r_int_bend: float = 0.0              # lane beside the car but straight within this: integrate too
+    # Before a corner: line shifted to its outside (the turning circle is wider than a hairpin)
+    r_approach_outside: float = 0.0      # shift in blended-error units (0 = off: a car that turns tightly)
+    r_approach_cue: float = 0.08         # corner cue that starts it (from r_curve_feed_from on the car turns in)
+    r_approach_hold_s: float = 0.4
+    r_loop_outside: float = 0.0          # permanent shift to the outside of the loop's turning direction
     r_start_confirm_frames: int = 3
-    # Optional real-car overrides of any r_* value (None = same as above)
+    # Real-car overrides of any r_* value (None = same as above). The physical car steers 2.5 times less
+    # than the simulator's: tuned on the emulated one (src/benchmark/real_car_check.py, PINK_COURSE_CAR).
     live_r_max_speed: Optional[float] = None
     live_r_min_speed: Optional[float] = None
-    live_r_kp: Optional[float] = None
+    live_r_kp: Optional[float] = 200.0
     live_r_ki: Optional[float] = None
+    live_r_kd: Optional[float] = 50.0
+    live_r_d_limit: Optional[float] = 60.0
+    live_r_near_weight: Optional[float] = 0.1
     live_r_curve_gain: Optional[float] = None
+    live_r_commit_floor: Optional[float] = 2.5
+    live_r_brake_from: Optional[float] = 0.18
+    live_r_brake_to: Optional[float] = 0.50
+    live_r_lock_min_s: Optional[float] = 0.48
+    live_r_peak_memory_s: Optional[float] = 0.5
+    live_r_int_bend: Optional[float] = 0.12
+    live_r_lost_hold_s: Optional[float] = 1.0
+    live_r_approach_outside: Optional[float] = 0.6
+    live_r_loop_outside: Optional[float] = 0.28
+    live_r_turn_veto_side: Optional[float] = 0.70   # on that outside line the lane is always off to one side
     # OPTIONAL lost-lane reverse recovery. Keep OFF for official forward-only grading: with False the
     # autonomous throttle byte is never below 0x80.
     reverse_recovery_enabled: bool = False
@@ -292,6 +326,7 @@ class SimulatorConfig:
     camera_height_m: float = 0.055
     camera_pitch_deg: float = -2.0
     camera_hfov_deg: float = 105.0
+    camera_forward_m: float = 0.0      # camera ahead of the rear axle
     brightness_jitter: float = 6.0
     noise_std: float = 3.0
     camera_pitch_jitter_deg: float = 0.4

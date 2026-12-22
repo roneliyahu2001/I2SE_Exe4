@@ -41,9 +41,9 @@ Before placing the car on the live track, open the **Mode** card → select **Li
    - *If inverted:* Toggle **`Invert steering`** ON, tap **`Apply`**, and re-test.
 3. **Minimum Move Throttle & Straight Trim (`Gentle Forward`):**
    - Place the car on a safe straight patch of the track surface and tap **`Gentle Forward`**.
-   - *If motor hums without rolling:* Increase **`Throttle min move (byte)`** by `+2` (e.g., `134 → 136 → 138`) until the car cleanly overcomes static friction.
-   - *If the car drifts slightly left/right when rolling straight:* Adjust **`Steering trim`** (`-15%` to `+15%`) until a `Gentle Forward` pulse tracks dead straight.
-   - *Speed ceiling:* For tight indoor tracks, keep **`Throttle max (byte)`** around `164–170`; raise slightly only on wide open circuits.
+   - *If motor hums without rolling:* Increase **`Throttle min move (byte)`** by `+2` (e.g., `148 → 150 → 152`) until the car cleanly overcomes static friction.
+   - *If the car drifts slightly left/right when rolling straight:* Adjust **`Steering trim`** (`-15%` to `+15%`) until a `Gentle Forward` pulse tracks dead straight. The car of the 21 Dec 2026 runs needs **`-8`** (saved as the default). Trim moves only straight-ahead; both full locks stay.
+   - *Speed ceiling:* Start at **`148`–`152`** (`0x94`–`0x98`). After clean laps raise **`Throttle max (byte)`** by 2 at a time.
 4. **Persist Settings:** Tap **`💾 Save Config`** so your calibrated parameters are saved directly into `config/default.yaml`.
 
 ---
@@ -84,4 +84,4 @@ Before placing the car on the live track, open the **Mode** card → select **Li
 | Car turns right when lane curves left | Physical servo polarity reversed on that car unit | Check **`Invert steering`** in Calibration → **`💾 Save Config`**. |
 | Car stops suddenly mid-run (`watchdog=TRIPPED`) | Wi-Fi RTSP video stalled for `> 0.5 s` (safety watchdog worked as designed) | Move laptop closer to track center for stronger Wi-Fi RSSI, then restart race. |
 | `Start Race` button disabled | **`E-STOP`** latch is active from previous stop | Tap **`Clear`** on the red `E-STOP LATCHED` banner. |
-| Slight S-weaving on high-speed straightaway | Straight ceiling slightly fast for floor grip / Wi-Fi lag | Lower **`Throttle max (byte)`** by `4–6` counts (e.g., `168 → 162`) in Calibration. |
+| Slight S-weaving on high-speed straightaway | Straight ceiling slightly fast for floor grip / Wi-Fi lag | Lower **`Throttle max (byte)`** by 2 (e.g., `154 → 152`) in Calibration. |

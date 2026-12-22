@@ -38,6 +38,8 @@ from src.hardware.rc_car_adapter import (
 )
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 from src.pipeline import AutonomousPipeline
+from src.realtime import boost_process, power_status
+from src.recording.video_writer import MAX_WIDTH
 from src.benchmark.real_car_check import ThrottleWindowSim
 from src.sim.simulator import FPVSimulator
 from src.video_source import NoOpActuator, RealtimePacer, VideoFileSource
@@ -195,6 +197,7 @@ class RaceSession:
         self._pipeline: Optional[AutonomousPipeline] = None  # active race (for live_metrics)
         self._race_duration = 60.0
         self._race_record = False
+        self._power_at, self._power_state = -1e9, None
 
     # -- helpers ----------------------------------------------------------
     @staticmethod
@@ -580,6 +583,7 @@ class RaceSession:
         from src.recording.overlay_and_recorder import render_hud_overlay
 
         cfg = self.cfg
+        boost_process()
         detector = build_lane_detector(cfg.vision, live=not self.mock)
         self._detector, self._real_camera = detector, not self.mock
         adapter_for_manual: Optional[RCCarAdapter] = None
@@ -646,6 +650,7 @@ class RaceSession:
                     config=cfg.recording,
                     show_roi=bool(cfg.recording.show_roi_frame),
                     vision_config=cfg.vision,
+                    max_width=MAX_WIDTH,
                 )
                 self._on_frame(pkt, overlay, det, cmd)
         except Exception as exc:  # noqa: BLE001
@@ -759,7 +764,15 @@ class RaceSession:
             "skipped": cam.get("skipped"),
             "post_backlog": metrics.get("post_backlog"),
             "overlays_reused": metrics.get("overlays_reused"),
+            "power": self._power(),
         }
+
+    def _power(self) -> Optional[dict[str, Any]]:
+        """Laptop battery state, looked up at most every 5 s (the UI warns when it is not plugged in)."""
+        now = time.monotonic()
+        if now - self._power_at > 5.0:
+            self._power_at, self._power_state = now, power_status()
+        return self._power_state
 
     def _camera_stats(self) -> Optional[dict[str, Any]]:
         src = self._live_source
@@ -1180,6 +1193,7 @@ def run_server(cfg: Optional[AppConfig] = None, host: Optional[str] = None, port
     print(f"  Local: http://127.0.0.1:{port}\n")
     print(ascii_qr(url))
     print("  Press Ctrl+C to stop (car is stopped, streams closed, exits in ~1-2 s).\n")
+    boost_process()
     app = create_app(cfg)
     session: RaceSession = app.state.session
 

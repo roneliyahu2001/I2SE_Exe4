@@ -637,3 +637,53 @@ One control per job, all in **% of motor power** (0 % = stop byte 0x80, 100 % = 
 - The old Drive Speed dial, its presets and `/api/autonomous/speed` are gone; `control.autonomous_speed_scale` stays 100.
 - Simulator races go through `ThrottleWindowSim`, so the slider changes the simulated car's speed the same way
   (bytes decoded with the `CarModel` breakaway/full-speed bytes).
+
+## 15. Real-mat fix (2026-12-21, dev-ran): verified offline only, NOT yet driven on the car
+
+### What was wrong (recordings of 21 Dec + the bird's-eye video)
+1. **Turning circle.** Full right lock is a radius of about 14 cm, a hairpin's outer border about 14.6 cm; left is about a quarter
+   weaker. The car only fits if it enters from the OUTSIDE. The old controller steered to the centre line and ran wide by ~3 cm.
+2. **The car pulls right:** it drives straight at 42 % wheel. Now `hardware.steering_trim: -8`; trim moves only straight-ahead,
+   both full locks stay.
+3. **Late corners:** a faint inner line silenced the solid outer border; lane widths were learned in bends; the lane was given up
+   in tight bends where only the outer border is in view.
+4. **Slow PC loop:** Windows power throttling and in-process video encoding. Now `src/realtime.py` and ffmpeg pipes.
+5. `polarity_mode` was saved as `light_road`, which blinds the *classic* stack on dark mats. Back to `auto`.
+
+### Design rule: the real car has its own rules
+All of this is active only with the real-car preset (`live=True`): `vision.real_course` + `vision.live_*`, and
+`control.live_r_*` (outside approach, 0.48 s minimum lock, extreme-wheel hold when the lane is lost in a turn, earlier braking).
+Tried on the simulator's car (turns 2.5 times tighter) the same rules made it worse, so it keeps the previous ones. Do not merge them
+without testing at least 8 unseen seeds: the 4 gate seeds hid the damage.
+
+### Measured
+| Check | Before | Now |
+|---|---|---|
+| Lane found, 144219 / 144029 / 143826 / `8.mp4` | 44 / 91 / 76 / 98.6 % | 99 / 99 / 82 / 99.9 % |
+| 143646 f30-54, 144219 f138-172 (right corner ahead) | wheel 38-44 | wheel 0-26: out first, to enter from the outside |
+| 144219 f440-512 | wheel 55-64, never turned in | outside line, full right lock from ~f500 |
+| 144219 f600-646 | lost at f634 | tracked, full lock held |
+| Detections on off-mat frames (143646 f62-249, 205047 f21+) | - | 0 |
+| Emulated real car on the real mat, 38 s | failed at the first hairpin | 12/12 seeds finish a lap; 8 with no departure, 4 cross the line by 0.4-3.4 mm (mat scale) |
+| Simulator car, 9 track/theme pairs, delay 7 | - | identical to before (differences ~1e-15) |
+| 25 fps stress, plugged in | - | vision 4.4 ms mean / 7.1 p95, 0 skipped, no backlog |
+| 25 fps stress, on battery | - | **over the limit:** 6.0-6.6 ms mean / 10.8-13.0 p95; still 0 skipped |
+
+The plugged-in stress run predates the last vision edit; compared on the same power source the speed is the same.
+
+### Not met / open
+- `real_car_check` 54/54: the dark generic hairpin at delay 0, seed 2 still stops, exactly as before. The full 54 + 72 runs were not
+  repeated on the final code; the 9 pairs above and the 9 dark-hairpin emulator runs match the old code exactly.
+- `20260629103348.mp4` shows an office floor without a track: there is no lane to detect.
+- The margin on the mat is a few mm. A tighter turning circle is the real cure: the steering limits 0x40..0xC0 may be only part of
+  the servo's range. Test (driver's decision, defaults stay): widen `hardware.steering_min_byte` / `steering_max_byte` in steps of 8,
+  drive a circle at full lock, measure it; stop when it no longer shrinks or the servo buzzes.
+
+### Race day
+1. **Plug the laptop in.** Connect to the car's Wi-Fi.
+2. `.venv\Scripts\python.exe -m src.cli web`, open the printed address.
+3. Mode *Live RC Car*, untick *Mock hardware*, driver *racing*, speed window 148-152 (0x94-0x98), steering trim -8.
+4. *Gentle Forward*: it must run straight; else change the trim by 2.
+5. Start on a straight, on the dashes, *Record* on. Keep a thumb on E-STOP. Raise the max speed by 2 only after clean laps.
+
+Checks: `python -m src.benchmark.real_car_check --real-course` and `python -m src.benchmark.live_stress --duration 25`.
