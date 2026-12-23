@@ -691,6 +691,8 @@ Checks: `python -m src.benchmark.real_car_check --real-course` and `python -m sr
 
 ## 16. Final polish (2026-12-22/23, dev-ran): verified offline only, NOT yet driven on the car
 
+> Replaced by section 17 where they differ: the outside swing, `mat_end` and the clearances were removed. Use the race-day settings there.
+
 ### What was wrong (recordings `20261222_2055..2104` + the bird's-eye videos)
 After a right turn the car stayed on the left border of the straight and swung further left before the next right turn. The driver
 did this on purpose: a permanent outside line (`live_r_loop_outside` 0.28) plus an ungated outside swing, with the near offset
@@ -768,3 +770,122 @@ Emulated car on the measured course, 38 s, 148-152 (margin = distance to the lan
 6. Full right lock, one circle: the radius should be about 14 cm. Larger: see "Sensitive to the turning circle".
 7. Start in the middle of a straight, *Record* on, a thumb on E-STOP. One slow lap first. Raise the max speed by 1-2 only after clean laps.
 8. Keep the bundle in `runs/` of every run, also of the bad ones.
+
+---
+
+## 17. No outside swing, calm steering, no shifted line (2026-12-23, dev-ran): verified offline only, NOT yet driven on the car
+
+This section replaces section 16 where they differ: the outside swing, the mat's end and the border clearances are gone.
+
+### What was wrong (10 recordings `20261223_1509..1536` + the bird's-eye videos)
+1. **The outside swing drove the car off the mat.** Before a corner it steered to 25 % or 0 % on purpose; the corner then came 0.25 s late.
+2. **Too much gain for the delay.** `kp` 200 / `kd` 50 swings from side to side at the real speed. The emulated car of section 16 was
+   too slow (10-13 cm/s) to show it; the real one does 21-25 cm/s on a straight.
+3. **The line beside the lane.** Three different faults looked the same in the overlay:
+   - *Real:* 153544 f170-215 and 152816 f180-220. The car stood half off the mat; the mat's own edge, broken into pieces, was taken for
+     the dashes and the outer border for the right border. The wheel stayed near 50 % while the lane was far to the right.
+   - *Only drawn:* 153421 f440 / f460, 153624 f155 / f335, 152816 f60. The line was measured on the dashes, but the yellow line in the
+     overlay was smoothed over time and trailed behind the turning car.
+   - *Real:* 151059 f248-266 and 151436 f999-1025. In a bend only the outer border was in view, and it was taken for the inner one: the wheel
+     went the wrong way (75-96 %) in the left bend and let go of the full lock in the right one.
+
+   In telemetry `dash_kind` 3 means *ambiguous*, 2 means *solid*.
+
+### What changed
+1. **Removed, not set to 0:** all `r_/live_r_` `approach_*`, `loop_outside`, `recenter_*`, `lock_edge`, `lock_outside`, `lock_lean`,
+   `lock_wall`, `turn_near_*`, `turn_hold_exit_s`, `turn_hold_far`, and `LaneDetection.mat_end / mat_side / *_clearance`. The car steers to
+   the middle of the lane, always. A full lock comes from the lane's bend and the corner cue only.
+2. **Calm gains.** Real-car overrides left: `kp` 75 (up to 20 % less at speed on a straight), `brake_from` 0.10 / `brake_to` 0.35 (brakes early),
+   `lock_min_s` 0.48, `peak_memory_s` 0.5, `int_bend` 0.12. Everything else is the common value: `ki` 29, `kd` 25, D limit 30, near weight
+   0.5, commit floor 1.6, turn hold 0.2 s, lost hold 0.4 s, vetoes 0.35 / 0.30.
+3. **The mat decides what a dash is.** Within 0.7 of a half lane beside the lane's centre there must be mat on both sides (`_off_mat`). A blob
+   without it is never `DASH`, and a trace is cut where it leaves the mat (`_on_mat`).
+4. **A solid line in the middle is a mismatch** (`Trace.shifted`): six solid centre rows without enough dashes, or dashes where a border should
+   be, make the trace invalid. The dashes are then searched again at once, also while a sideways hop is ruled out.
+5. **The outer border of a bend keeps its side** (`_inside_out`): the only line in view, without dashes, that starts on the far side of the
+   image is the outer border, never the inner one.
+6. **Overlay:** with the real car the yellow line is the measured one, without smoothing.
+7. **Emulated car measured again** (`PINK_COURSE_CAR`): right-hand circle 10.5 cm. From above it is 8-13 cm, median 10; the 14 cm of section
+   16 were too pessimistic. New second mat `config/tracks/pink_loop.yaml` (loop with an S) at the real pace `REAL_PACE`.
+
+### Recorded frames through the whole chain, before -> now
+"Straight" = lane ahead straight and the car near its middle. Big reversal = from >= 80 % to <= 20 % (or back) within 12 frames. A replay
+shows the reaction to each picture, not what the car would have done next.
+
+| Run | Straight: wheel >= 20 % off centre | Big reversals | Frames with D over 30 | Wheel at 0 % |
+|---|---|---|---|---|
+| 150904 | 91 -> 3 | 3 -> 3 | 234 -> 0 | 168 -> 110 |
+| 151059 | 98 -> 1 | 15 -> 0 | 299 -> 0 | 305 -> 109 |
+| 151219 | 172 -> 4 | 11 -> 0 | 328 -> 0 | 50 -> 0 |
+| 151436 | 108 -> 2 | 3 -> 1 | 94 -> 0 | 25 -> 0 |
+| 151602 | 47 -> 2 | 2 -> 0 | 264 -> 0 | 195 -> 103 |
+| 152816 | 36 -> 4 | 9 -> 4 | 242 -> 0 | 61 -> 16 |
+| 153315 | 38 -> 8 | 5 -> 1 | 257 -> 0 | 18 -> 0 |
+| 153421 | 39 -> 5 | 4 -> 2 | 233 -> 0 | 29 -> 18 |
+| 153544 | 14 -> 1 | 0 -> 0 | 78 -> 0 | 0 -> 0 |
+| 153624 | 24 -> 5 | 5 -> 3 | 211 -> 0 | 44 -> 22 |
+| **all** | **667 -> 35** | **57 -> 14** | **2240 -> 0** | **895 -> 378** |
+
+| Frame | Situation | Wheel before | Wheel now |
+|---|---|---|---|
+| 153544 f50 | straight | 46 | 47 |
+| 153421 f100 / f460 | straight | 25 / 25 | 41 / 59 |
+| 151219 f1100 / f1400 / f1700 | straight | 37 / 25 / 37 | 46 / 54 / 45 |
+| 151219 f1110 / f1420 / f1720 | straight | 25 / 26 / 29 | 45 / 59 / 43 |
+| 152816 f20 / f40 / f50 / f100 | f20 and f40: car 0.2-0.4 left of the middle, steers back | 35 / 100 / 100 / 37 | 69 / 54 / 47 / 47 |
+| 153544 f170 / f195 / f215 | beside the mat, lane to the right | 50 / 55 / 54 | 100 / 100 / 100 |
+| 152816 f180 / f200 | the same | 16 / 54 | 88 / 98 |
+| 152816 f220 | the same, dashes out of reach | 54 (wrong line) | lost: stop |
+| 151059 f260-266 | left bend, only its outer border in view | 75-96 | 0 |
+| 151436 f1005-1025 | right bend, only its outer border in view | 47-100 | 100 |
+| 151219 f1985-2000, f2010 | corner, then its end | 100, 100 | 100, 64 |
+
+On a straight with the car in the middle, the wheel (5 / 50 / 95 % of the frames) was 25 / 45 / 75 and is 42 / 50 / 60; at 26 % or less:
+258 frames before, 0 now.
+
+### Emulated car (both mats, trim -8, 30 s per run)
+
+| Right-hand circle | Delay | Speed window | Clean runs |
+|---|---|---|---|
+| 10.5 cm (measured car) | 200 and 233 ms | 148-152, 148-158, 148-164 | 20/20 |
+| 10.5 cm | 267 ms | 148-152, 148-158 | 4/4 |
+| 10.5 cm | 267 ms | 148-164 | loop 3/3, hairpin mat 1/3 |
+| 10.9 cm | 233 ms | 148-152, 148-158 | loop 2/2, hairpin mat 1/2 |
+| 12.0 cm | 233 ms | 148-152, 148-158 | loop 2/2, hairpin mat 0/2 |
+
+Hard wheel on straights: 0 % in every run. The two misses looked at in detail (10.5 cm / 267 ms and 10.9 cm)
+cross the outer border at the last hairpin, with the wheel at full lock round the bend.
+
+### Other checks
+| Check | Result |
+|---|---|
+| `pytest` | 167 passed |
+| Simulator 3 x 3, actuation lag 1 and 7 | 18/18: 0 violations, every run at least a lap |
+| `real_car_check --stack racing` (generic, delays 0 / 6 / 8) | 18/18 clean, no stall |
+| `real_car_check --stack racing --real-course`, 3 seeds, 45 s | 6/6 clean |
+| `live_stress --duration 25`, plugged in, 7 runs | vision 4.71-4.98 ms mean, 0 skipped, 1:1:1 frames (section 16 code, alternating: 4.82-5.13) |
+| Simulator car against the code before section 15, 9 pairs | identical (differences below 1e-14) |
+
+New tests: `tests/test_real_course.py`, with real camera frames in `tests/data/`.
+
+### Not met / open
+- **Hairpins need the full turning circle.** Without the outside swing a car whose right-hand circle is about 11 cm or more brushes the
+  outer border at a hairpin's exit (hairpin mat, table above). From above single turns were 8-13 cm, so this can happen. It is not a matter of gains.
+- Left turns are wider than right ones (14-21 cm from above).
+- **The 5 ms limit is met with 0.1 ms to spare** on mains power. The recorded runs of today had 4.9-6.9 ms mean. On battery
+  Windows slows the CPU a lot (not measured with this version).
+- 151219 has 4 and 151436 / 152816 have 1 skipped camera frame in the live recording.
+- When the car stands half off the mat and the dashes are out of reach, it reports "lost" and stops after 0.4 s. It does not come back alone.
+- 14 big reversals are left in the replays. Most are the recorded car coming out of a corner at an angle, so that the lane itself swings
+  across the view; three are at frames where the lane is lost.
+
+### Race-day settings
+1. Laptop on mains power, other programs closed. Fresh car battery. Connect to the car's Wi-Fi.
+2. `.venv\Scripts\python.exe -m src.cli web`, open the printed address.
+3. *Live RC Car*, *Mock hardware* off, driver *racing*, reverse recovery off, speed window 148-152 (0x94-0x98).
+4. *Gentle Forward* on a straight: it must run straight. Else change the steering trim by 1-2 (default -5; more negative = more left; the
+   car of the recordings drives straight at about -8).
+5. Leave every `live_r_*` value as it is in `src/config.py`. Do not copy values from an older saved config.
+6. Start in the middle of a straight, *Record* on, a thumb on E-STOP. One slow lap first. Then 148-158, later 148-164.
+7. Watch the first hairpin exit. Running wide there at full lock is the turning circle, not the driver: slower does not help,
+   more servo travel does (section 15).

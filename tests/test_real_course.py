@@ -5,13 +5,14 @@ from __future__ import annotations
 import math
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
-from src.benchmark.real_car_check import PINK_COURSE, PINK_COURSE_CAR, run_check, with_stack
+from src.benchmark.real_car_check import PINK_COURSE_CAR, run_check, with_stack
 from src.config import ControlConfig, HardwareConfig, VisionConfig, load_config
 from src.control.controller import RacingController
 from src.hardware.rc_car_adapter import wheel_to_steering_byte
@@ -113,26 +114,93 @@ def test_wall_shadow_leaves_the_border_itself_and_the_lane_round_the_corner() ->
     assert (time.perf_counter() - t0) / 50 < 0.002  # (0.1 ms; generous for a busy test machine)
 
 
-def test_clearances_and_the_mats_end_are_measured() -> None:
+# -- the line beside the lane taken for its center (runs of 23 Dec 2026)
+
+_DATA = Path(__file__).parent / "data"
+
+
+def _replay(run: str, frames: tuple[int, ...], repeat: int = 4) -> tuple[CorridorLaneDetector, LaneDetection]:
+    """Real camera frames (road band only), each shown a few times."""
+    det = build_lane_detector(load_config().vision, live=True)
+    for f in frames:
+        img = cv2.imread(str(_DATA / f"real_{run}_f{f}.jpg"))
+        for _ in range(repeat):
+            out = det.detect(img)
+    return det, out
+
+
+@pytest.mark.parametrize("run,frames", [("153544", (100, 130, 160, 195)), ("152816", (178, 185, 200))])
+def test_edge_of_the_mat_is_never_the_dashed_center(run: str, frames: tuple[int, ...]) -> None:
+    """The car stood at the mat's edge: its shadow became the "dashes" and the outer border the right one."""
+    det, out = _replay(run, frames)
+    trace = det.debug_state["trace"]
+    assert out.found and trace.n_left >= 25 and trace.n_right <= 6  # the solid line is the LEFT border
+    assert out.lateral_offset > 0.8 and out.lookahead > 0.4  # the lane lies to the right
+    s = det.debug_state
+    for t in trace.rows:  # no center dash with the floor beside it
+        if t.dash_kind == DASH:
+            assert not det._off_mat(t.dash, t.row)
+    assert s["kinds"][s["labels"][60, 170:200]].tolist().count(DASH) == 0
+
+
+@pytest.mark.parametrize("run,frame", [("153421", 440), ("153624", 155), ("153624", 335)])
+def test_center_and_drawn_line_are_on_the_dashes(run: str, frame: int) -> None:
+    det, out = _replay(run, (frame,), 6)
+    trace = det.debug_state["trace"]
+    assert trace.n_true_dash_rows >= 8 and trace.mismatches <= 2 and not trace.shifted
+    pts, w = np.array(out.centerline_points, float), 640.0
+    pts = pts[np.argsort(pts[:, 1])]
+    dash = np.array([p for p in out.dash_points if pts[0, 1] <= p[1] <= pts[-1, 1]], float)
+    assert np.median(abs(np.interp(dash[:, 1], pts[:, 1], pts[:, 0]) - dash[:, 0])) < 0.02 * w
+
+
+def test_drawn_line_does_not_trail_behind_a_turning_car() -> None:
+    """153421 f440: the overlay showed the line beside the dashes it was really measured on."""
+    det = build_lane_detector(load_config().vision, live=True)
+    a = cv2.imread(str(_DATA / "real_153421_f440.jpg"))
+    for _ in range(6):
+        det.detect(a)
+    for shift in (30, 60, 90):
+        out = det.detect(np.roll(a, shift, axis=1))
+    pts = np.array(out.centerline_points, float)
+    pts = pts[np.argsort(pts[:, 1])]
+    near = [p for p in out.dash_points if p[1] > 290]
+    assert near and all(abs(np.interp(y, pts[:, 1], pts[:, 0]) - x) < 15 for x, y in near)
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_solid_center_counts_as_mismatch_and_is_left_for_the_dashes(gap: bool) -> None:
+    det = _detector(center=100.0)
+    det._mat, det._trust, det._acquired = None, 6, True  # even while a sideways hop is ruled out
+    geo, rows = det._tracker.geometry, np.arange(70, 8, -2)
+    crossings = []
+    for r in rows.tolist():
+        dash = 100.0 + geo.hl(r)
+        line = [(100.0, SOLID, 1), (dash + geo.hr(r), SOLID, 2)]
+        if (r // 10) % 2 == 0 and not (gap and r > 40):
+            line.insert(1, (dash, DASH, 3 + r // 20))
+        crossings.append(tuple(list(v) for v in zip(*line)))
+    stuck = Trace([TraceRow(float(r), 100.0, dash=100.0, dash_kind=SOLID) for r in rows[:6]])
+    assert stuck.mismatches == 6 and stuck.near_mismatches(0.0) == 6 and not stuck.consistent()
+    trace = det._trace_corridor(rows, crossings, fresh=False)
+    assert trace is not None and trace.n_true_dash_rows >= 6 and trace.mismatches == 0
+    assert not trace.shifted and trace.rows[-1].center == pytest.approx(100.0 + geo.hl(trace.rows[-1].row), abs=6.0)
+
+
+@pytest.mark.parametrize("bend", [1, -1])
+def test_outer_border_of_a_bend_never_becomes_the_inner_one(bend: int) -> None:
+    """151436 f999-1025, 151059 f248-266: the only line in view, across the image, changed its side."""
     det = _detector()
-    geo, y = det._tracker.geometry, 60.0
-    rows = [TraceRow(float(r), 160.0, left=160.0 - geo.hl(r), right=None, left_kind=SOLID) for r in range(70, 30, -2)]
-    left, right = det._clearances(Trace(rows), y)
-    assert left == pytest.approx(1.0, abs=0.05) and right is None  # not seen is not the same as free
-
-    def end(rows_from_horizon: int, side_open: bool = False) -> tuple[float, int]:
-        frame = np.full((det.ph, det.pw, 3), (120, 130, 130), np.uint8)
-        top = int(det.y_h) + rows_from_horizon
-        frame[top:] = (130, 80, 220)
-        if side_open:
-            frame[: top + 30, : det.pw // 2 - 40] = (120, 130, 130)
-        frame[top + 8:, det.pw // 2 - 9: det.pw // 2 + 9] = (20, 20, 20)  # a dash right ahead is not the floor
-        hsv = cv2.cvtColor(frame[det.y0:], cv2.COLOR_BGR2HSV)
-        return det._mat_end(frame, cv2.inRange(hsv, (140, 50, 60), (179, 255, 255)), 0.0, 0.0)
-
-    far, near = end(12)[0], end(24)[0]
-    assert far > 1.5 * near > 0.0
-    assert end(16, side_open=True)[1] == 1  # floor on the left: the course goes on to the right
+    det._mat, det._acquired, det._trust, det._bend_dir = None, True, 6, bend
+    geo, rows = det._tracker.geometry, np.arange(70, 8, -2)
+    line = np.interp(rows, [8, 70], [160.0 + 150.0 * bend, 160.0 - 50.0 * bend])  # near: on the outer side
+    crossings = [([float(x)], [SOLID], [1]) for x in line]
+    side = [geo.hr(r) if bend > 0 else -geo.hl(r) for r in rows.tolist()]  # as if it were the inner border
+    det._line = np.column_stack([rows, line - side]).astype(float)
+    trace = det._trace_corridor(rows, crossings, fresh=False)
+    outer, inner = (trace.n_left, trace.n_right) if bend > 0 else (trace.n_right, trace.n_left)
+    assert outer >= 4 and inner == 0
+    assert (trace.rows[0].center - line[0]) * bend > 0.0  # the lane is on the inside of that line
 
 
 def test_corner_is_seen_although_dashes_take_the_borders_place_past_it() -> None:
@@ -206,7 +274,7 @@ def test_lane_lost_in_a_turn_holds_that_turns_extreme_wheel() -> None:
         _drive(c, _d(0.0, 0.0, 0.0), 5)  # unwinding when the lane disappears
         cmd = _drive(c, _d(found=False), 4)
         assert cmd.wheel == wheel and cmd.speed == cfg.r_lost_speed and c.state == "LOST_HOLD"
-        cmd = _drive(c, _d(found=False), math.ceil(cfg.live_r_lost_hold_s / DT) + 1)
+        cmd = _drive(c, _d(found=False), math.ceil(cfg.r_lost_hold_s / DT) + 1)
         assert cmd.speed == 0.0 and cmd.safety_stop and c._peak == 0.0 and c._lock_dir == 0
 
 
@@ -218,146 +286,52 @@ def test_lane_lost_on_a_straight_never_yanks_the_wheel() -> None:
     assert abs(_drive(c, _d(found=False), 8).wheel - before) < 1.0
 
 
-def test_wide_turning_car_enters_a_hairpin_from_the_outside() -> None:
-    straight, corner = RacingController(ControlConfig(), live=True), RacingController(ControlConfig(), live=True)
-    a = _drive(straight, _d(), 15).wheel
-    b = _drive(corner, _seen(0.0, 0.1, 0.2), 15).wheel  # right corner seen, not yet there
-    assert b < a - 3.0  # swings out to the left first
+# -- straights, corners and their exits (runs of 23 Dec 2026)
 
 
-def _seen(offset: float = 0.0, look: float = 0.0, turn: float = 0.0, left: float | None = 1.0,
-          right: float | None = 1.0, end: float = 0.0, side: int = 0) -> LaneDetection:
-    d = _d(offset, look, turn)
-    d.left_clearance, d.right_clearance, d.mat_end, d.mat_side = left, right, end, side
-    return d
-
-
-# -- after a corner and on straights
-
-
-def test_after_a_corner_the_car_goes_back_to_the_middle() -> None:
-    """205534 f700/f1020, 205841 f780, 210314 f280, 210400 f800: beside the left border, wheel straight."""
+def test_no_outside_swing_before_a_corner() -> None:
+    """23 Dec: the car swung to W = 25 % / 0 % on straights to set up the next corner, and left the mat."""
+    names = [f for f in ControlConfig.__dataclass_fields__]
+    assert not [n for n in names if "approach" in n or "outside" in n or "lock_edge" in n or "recenter" in n]
+    for cue in (0.0, 0.1, 0.2, 0.35):  # a right corner coming nearer, the car in the middle of the lane
+        c = RacingController(ControlConfig(), live=True)
+        wheels = [c.compute(_d(0.0, 0.25 * cue, cue), DT).wheel for _ in range(45)]
+        assert min(wheels) >= 49.5  # never to the left first
     c = RacingController(ControlConfig(), live=True)
-    c._loop_dir = 3.0  # a clockwise course
-    _drive(c, _seen(0.6, 0.9, 0.9, 0.2, None), 30)  # a right corner at full lock ...
+    fast = _drive(c, _d(), 45).speed
+    assert _drive(c, _d(0.0, 0.05, 0.25), 3).speed < 0.7 * fast  # it brakes instead
+
+
+def test_straight_steering_is_calm() -> None:
+    c = RacingController(ControlConfig(), live=True)
+    _drive(c, _d(), 45)
+    for i in range(90):  # an offset of a quarter lane, noisy as on the car
+        noise = 0.04 * (-1) ** i
+        w = c.compute(_d(0.2 + noise, 0.08 + noise), DT).wheel
+        assert 50.0 <= w <= 72.0
+        assert abs(c.terms["d"]) <= 30.0
+
+
+def test_corner_gets_full_lock_and_lets_go_on_the_straight() -> None:
+    c = RacingController(ControlConfig(), live=True)
+    _drive(c, _d(), 45)
+    _drive(c, _d(0.1, 0.5, 0.6), 4)
+    assert c.state == "LOCK" and c._wheel_signed == pytest.approx(100.0)
+    _drive(c, _d(0.6, 0.9, 0.4), 30)
     assert c.state == "LOCK"
-    for left in (0.2, 0.13, 0.28):  # ... and then the straight, still at its left border
-        assert _drive(c, _seen(0.6, 0.23, 0.0, left, 1.8), 12).wheel > 55.0
-        assert _drive(c, _seen(0.6, 0.23, 0.0, left, 1.8, end=4.0, side=1), 3).wheel > 55.0
+    assert _drive(c, _d(0.4, 0.15), 6).wheel < 75.0 and c.state == "TRACK"
 
 
-def test_a_straight_has_no_permanent_outside_line() -> None:
-    c = RacingController(ControlConfig(), live=True)
-    c._loop_dir = 5.0
-    assert ControlConfig().live_r_loop_outside == 0.0
-    assert _drive(c, _seen(), 45).wheel == pytest.approx(50.0, abs=0.5)
-
-
-# -- before a corner
-
-
-def test_outside_setup_is_gentle_and_ends_on_the_outside() -> None:
-    def wheel(offset: float, left: float | None) -> float:
-        c = RacingController(ControlConfig(), live=True)
-        return _drive(c, _seen(offset, 0.4 * offset, 0.0, left, 1.0, end=3.0, side=1), 20).wheel
-
-    limit = 50.0 - 0.5 * ControlConfig().live_r_approach_limit
-    assert limit - 0.5 <= wheel(0.0, 1.0) < 45.0  # in the middle: out, but never at full lock
-    assert wheel(0.55, 0.2) > 55.0  # at the outer border already: back inside
-    assert wheel(0.85, 0.35) >= 50.0  # farther out than the line: no more of it
-
-
-def test_no_outside_setup_toward_a_border_that_is_not_seen() -> None:
-    c = RacingController(ControlConfig(), live=True)
-    seen = _drive(c, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.0, side=1), 20).wheel
-    assert seen < 45.0 and c._approach_level < 0.0
-    c.compute(_seen(0.0, 0.0, 0.0, None, 1.0, end=3.0, side=1), DT)  # the outer border is gone
-    assert c._approach_level == 0.0  # at once
-    assert _drive(c, _seen(0.0, 0.0, 0.0, None, 1.0, end=3.0, side=1), 10).wheel == pytest.approx(50.0, abs=1.5)
-    never = RacingController(ControlConfig(), live=True)
-    assert _drive(never, _seen(0.0, 0.0, 0.2, None, 1.0), 20).wheel >= 49.0
-
-
-def test_line_between_two_bends_is_held_beside_the_border() -> None:
-    """After a left bend, slightly too close to the border: no farther out, but no swing back in either."""
-    straight = RacingController(ControlConfig(), live=True)  # (an ordinary straight: back to the middle)
-    _drive(straight, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.5, side=1), 15)
-    assert _drive(straight, _seen(0.6, 0.24, 0.0, 0.25, 1.8, end=3.5, side=1), 12).wheel > 60.0
-    c = RacingController(ControlConfig(), live=True)
-    c._loop_dir, c._release_age[-1] = 3.0, 0.7
-    _drive(c, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.5, side=1), 15)
-    assert c._approach_level == -1.0
-    held = _drive(c, _seen(0.6, 0.24, 0.0, 0.25, 1.8, end=3.5, side=1), 12).wheel
-    assert c._approach_level < 0.0 and 45.0 <= held <= 60.0
-    back = _drive(c, _seen(0.6, 0.24, 0.0, 0.1, 1.8, end=3.5, side=1), 12).wheel  # right beside it
-    assert c._approach_level == 0.0 and back > 60.0
-
-
-def test_lock_at_the_mats_end_cancels_the_outside_setup_and_lasts_until_the_corner_shows() -> None:
-    c = RacingController(ControlConfig(), live=True)
-    _drive(c, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.5, side=1), 15)
-    assert c._approach_level < 0.0
-    near_end = _seen(0.62, 0.35, 0.0, 0.4, 1.3, end=2.1, side=1)
-    assert _drive(c, near_end, 4).wheel == pytest.approx(100.0)  # 2000 %/s: at full lock within 4 frames
-    assert c.state == "LOCK" and c._approach_level == 0.0
-    # turning in, the lane still looks straight ahead and slides to the inside: no letting go in mid-corner
-    assert _drive(c, _seen(-0.3, 0.02, 0.0, 1.3, 0.7, end=2.7, side=1), 40).wheel == pytest.approx(100.0)
-    one_cue = _seen(-0.4, -0.05, 0.6, 1.5, 0.6)
-    assert _drive(c, one_cue, 1).wheel == pytest.approx(100.0)
-    assert _drive(c, _seen(-0.4, -0.05, 0.0, 1.5, 0.6), 10).wheel == pytest.approx(100.0)
-    _drive(c, _seen(0.6, 0.9, 0.9, 0.3, None), 10)  # the corner itself, and its end
-    assert _drive(c, _seen(0.1, 0.04), 20).wheel < 70.0 and c.state == "TRACK"
-
-
-# -- in a corner
-
-
-def test_near_offset_does_not_fight_a_turn_with_room_inside() -> None:
-    def target(room: float) -> float:
-        c = RacingController(ControlConfig(), live=True)
-        _drive(c, _seen(-0.4, 0.1, 0.0, 1.5, room), 8)
-        _drive(c, _seen(-0.4, 0.1, 0.42, 1.5, room), 4)
-        return c.terms["p"]
-
-    assert target(0.6) > target(0.1) + 5.0  # inner border far enough away | right beside the car
-
-
-def test_no_full_lock_into_a_border_on_the_wrong_side() -> None:
-    wrong = _seen(-0.6, 0.5, 0.0, 1.7, 0.1)  # right border right beside the car, the lane is to the left
-    c = RacingController(ControlConfig(), live=True)
-    _drive(c, _seen(-0.2, 0.5, 0.2, 1.2, 0.8), 1)
-    _drive(c, wrong, 10)
-    assert c._lock_dir == 0
-    held = RacingController(ControlConfig(), live=True)
-    _drive(held, _seen(0.3, 0.8, 0.8, 0.6, 1.2), 10)
-    assert held._lock_dir == 1
-    held.compute(wrong, DT)
-    assert held._lock_dir == 0
-
-
-def test_one_noisy_frame_does_not_end_a_held_turn() -> None:
-    def after(noisy: int) -> float:
-        c = RacingController(ControlConfig(), live=True)
-        _drive(c, _seen(0.5, 0.05, -0.9, 0.5, 1.6), 5)  # a left bend, clearly seen
-        _drive(c, _seen(0.5, 0.45, -0.1, 0.5, 1.6), noisy)
-        return c._held_curvature(-0.1, 0.05, DT, 0.5)
-
-    assert after(1) <= -0.9 and after(2) <= -0.9
-    assert after(3) == -0.1  # three in a row: the lane really is straight again
-
-
-def test_a_turn_seen_while_still_wide_is_postponed_not_forgotten() -> None:
-    c = RacingController(ControlConfig(), live=True)
-    _drive(c, _seen(0.85, 0.3, -0.6, 0.1, 1.8), 4)  # left bend seen, but the lane lies to the right
-    assert c.compute(_seen(0.85, 0.3, -0.6, 0.1, 1.8), DT).wheel > 50.0
-    assert _drive(c, _seen(0.55, 0.15, -0.1, 0.4, 1.5), 3).wheel < 10.0
-
-
-def test_loop_direction_is_learned_from_full_turns() -> None:
+def test_lost_lane_stops_after_the_short_hold_and_forgets_the_lock() -> None:
+    """151219 f1985-2010: the wheel stayed at 100 % for a second after the lane had gone."""
     c = RacingController(ControlConfig(), live=True)
     _drive(c, _d(), 10)
-    _drive(c, _d(-0.2, -0.8, -0.6), 30)
-    assert c._loop_dir < -0.3
+    _drive(c, _d(0.6, 0.9, 0.9), 20)
+    held = _drive(c, _d(found=False), 11)
+    assert held.wheel == pytest.approx(100.0) and 0.0 < held.speed <= 5.0
+    cmd = _drive(c, _d(found=False), 3)
+    assert cmd.safety_stop and cmd.speed == 0.0 and c._lock_dir == 0
+    assert _drive(c, _d(found=False), 10).wheel == pytest.approx(50.0)
 
 
 # ---------------------------------------------------------------- hardware, loop timing, recorder
@@ -485,8 +459,14 @@ def test_recording_is_h264_downscaled_and_frame_exact(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- the course itself
 
 
-def test_emulated_real_car_drives_through_the_hairpin_that_failed() -> None:
-    """Real mat, real turning circle, 7 frames of delay: past the first hairpin inside the lane."""
-    r = run_check(with_stack(load_config(), "racing"), PINK_COURSE, None, PINK_COURSE_CAR, duration_sec=23.0, seed=4,
-                  live_camera=True)
-    assert r.off_track == 0 and r.longest_halt_s == 0.0 and r.progress_m > 4.6
+@pytest.mark.parametrize("track,pace,delay,metres", [("pink_course", (148, 152), 7, 4.6),
+                                                     ("pink_loop", (148, 164), 7, 5.6)])
+def test_emulated_real_car_laps_without_swerving(track: str, pace: tuple[int, int], delay: int, metres: float) -> None:
+    """Real mats, measured turning circle, 0.24 s of delay: inside the lane, calm on the straights."""
+    seen: list[tuple[float, float, float]] = []
+    r = run_check(with_stack(load_config(), "racing"), track, None, replace(PINK_COURSE_CAR, delay_frames=delay),
+                  duration_sec=23.0, seed=4, throttle=pace, live_camera=True,
+                  on_step=lambda emu, det, ctl, d, c: seen.append((c.wheel, d.lookahead, d.turn)))
+    assert r.off_track == 0 and r.longest_halt_s == 0.0 and r.progress_m > metres
+    first = [w for w, look, turn in seen[10:45]]  # the first straight, up to its corner
+    assert max(first[:20]) - min(first[:20]) < 12.0 and min(first) > 35.0

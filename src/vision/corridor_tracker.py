@@ -181,13 +181,13 @@ class CorridorLaneDetector(LaneDetector):
         self.f_offset = SignalFilter(0.65, 0.35)
         self.f_look = SignalFilter(0.55, 0.35)
         self.f_curv = SignalFilter(0.75, 0.30, release=0.30)
-        self._mat_ends: list[tuple[float, int]] = []  # last raw readings of ``_mat_end``
         self._bend_dir = 0      # bend the car is in (last clear turn cue), forgotten when dashes are followed
         self._uturn_dir = 0
         self._uturn_left = 0
         self._uturn_level = 0.0
         self._uturn_lead = 0.0
         self._display_pts: Optional[np.ndarray] = None
+        self._mat: Optional[np.ndarray] = None  # this frame's pink sheet mask (real course)
         self._strong_streak = 0
         self._weak_frames = 0
         self._bend_frames = 0
@@ -289,6 +289,7 @@ class CorridorLaneDetector(LaneDetector):
         rh, rw = lines.shape
         min_area = int(getattr(self.cfg, "min_line_area", 6))
         perp = bool(getattr(self.cfg, "light_perpendicular_dash_test", True))
+        self._mat = cv2.bitwise_or(sheet, lines) if self._real and theme == "pink" else None  # with its ink
         for i in range(1, n):
             x0, y0, w, h, area = (int(v) for v in stats[i])
             if area < min_area:
@@ -316,6 +317,8 @@ class CorridorLaneDetector(LaneDetector):
                 kind = KIND_AMBIG  # clipped border tips at the image edge never masquerade as dashes
             if kind == KIND_DASH and perp and not self._sheet_both_sides(labels, i, b, sheet):
                 kind = KIND_AMBIG
+            if kind == KIND_DASH and self._mat is not None and self._off_mat(b.cx, b.cy):
+                kind = KIND_AMBIG  # the mat's own edge or its outer border, broken into pieces
             b.kind = kind
             kinds[i] = kind
             blobs.append(b)
@@ -329,6 +332,19 @@ class CorridorLaneDetector(LaneDetector):
                 b.kind = KIND_AMBIG
                 kinds[b.label] = KIND_AMBIG
         return labels, blobs, kinds
+
+    def _off_mat(self, x: float, row: float) -> bool:
+        """This point cannot be on the lane's centre line. The whole lane is printed on the mat, so
+        whatever is less than half a lane beside its centre is mat as well (or outside the image)."""
+        mat = self._mat
+        rh, rw = mat.shape
+        reach = 0.35 * float(getattr(self.cfg, "width_slope", 4.0)) * max(row + self.y0 - self.y_h, 1.0)
+        y = min(max(round(row), 0), rh - 1)
+        for c in (round(x - reach), round(x + reach)):
+            # (three samples: a speck of glare is not the floor)
+            if 3 <= c < rw - 3 and not mat[y, c] and not mat[y, c - 3] and not mat[y, c + 3]:
+                return True
+        return False
 
     @staticmethod
     def _forked(labels: np.ndarray, b: _Blob) -> bool:
@@ -395,7 +411,7 @@ class CorridorLaneDetector(LaneDetector):
         if not fresh:
             prev = self._line
             start = np.interp(rows, prev[::-1, 0], prev[::-1, 1])
-            trace = tracker.trace(rows.tolist(), crossings, start.tolist())
+            trace = self._on_mat(tracker.trace(rows.tolist(), crossings, start.tolist()))
             # (a lane seen between both its borders needs no dash: the only one in view may be smeared)
             framed = self._real and min(trace.n_left, trace.n_right) >= 8 and trace.mismatches <= 2
             if self._trace_ok(trace, False) and (trace.consistent() or framed):
@@ -421,13 +437,14 @@ class CorridorLaneDetector(LaneDetector):
                     seeds[lab] = (i, x)
         row_list = rows.tolist()
         for i, x in sorted(seeds.values(), key=lambda s: abs(s[1] - ref) + 2.0 * s[0])[:4]:
-            tried.append(tracker.trace_from(row_list, crossings, i, x))
+            tried.append(self._on_mat(tracker.trace_from(row_list, crossings, i, x)))
         good = [t for t in tried if self._trace_ok(t, fresh)]
         if not fresh and self._trust > 0:  # the lane cannot jump sideways: that is a neighbour, or a fork
             near = [t for t in good if t is tried[0] or abs(
                 t.rows[0].center - float(np.interp(t.rows[0].row, prev[::-1, 0], prev[::-1, 1]))
             ) <= 0.6 * tracker.geometry.hl(t.rows[0].row)]
-            good = near or good
+            if near and max(t.score() for t in near) > 0.0:  # (a solid line as the center is no lane to protect)
+                good = near
         if good:
             return max(good, key=Trace.score)
         return None if fresh else self._border_of_bend(row_list, crossings)
@@ -456,7 +473,7 @@ class CorridorLaneDetector(LaneDetector):
         geo, k = self._tracker.geometry, pts[0][0]
         x = np.interp(np.arange(k, len(rows)), [i for i, _ in pts], [v for _, v in pts])
         start = [float(v + (geo.hl(r) if d > 0 else -geo.hr(r))) for v, r in zip(x, rows[k:])]
-        trace = self._tracker.trace(rows[k:], crossings[k:], start)
+        trace = self._on_mat(self._tracker.trace(rows[k:], crossings[k:], start))
         border = trace.n_left if d > 0 else trace.n_right
         return trace if border >= 4 and self._trace_ok(trace, False) else None
 
@@ -473,7 +490,7 @@ class CorridorLaneDetector(LaneDetector):
         line = np.array([(t.row, t.dash) for t in solid])[::-1]
         x = np.interp(rows, line[:, 0], line[:, 1])
         start = [float(v + (geo.hl(r) if d > 0 else -geo.hr(r))) for v, r in zip(x, rows.tolist())]
-        alt = self._tracker.trace(rows.tolist(), crossings, start)
+        alt = self._on_mat(self._tracker.trace(rows.tolist(), crossings, start))
         border = alt.n_left if d > 0 else alt.n_right
         return alt if border >= 4 and self._trace_ok(alt, False) and alt.mismatches < trace.mismatches else trace
 
@@ -484,13 +501,37 @@ class CorridorLaneDetector(LaneDetector):
         side = "left_kind" if self._bend_dir > 0 else "right_kind"
         return sum(getattr(t, side) in (KIND_SOLID, KIND_AMBIG) for t in trace.rows) >= 4
 
+    def _on_mat(self, trace: Trace) -> Trace:
+        """The trace up to where it leaves the mat: beside its center line the mat cannot end."""
+        if self._mat is not None and trace.rows:
+            run = 0
+            for i, t in enumerate(trace.rows):
+                run = run + 1 if self._off_mat(t.center, t.row) else 0
+                if run == 3:
+                    del trace.rows[i - 2 if i >= 12 else 0:]  # (a stub at the mat's edge is no lane)
+                    break
+        return trace
+
+    def _inside_out(self, trace: Trace) -> bool:
+        """In a bend, the only line in view taken for the border on its inside although it starts on the
+        far side of the image: it is the outer one, and the lane lies on its other side."""
+        d = self._bend_dir
+        inner, outer = (trace.n_right, trace.n_left) if d > 0 else (trace.n_left, trace.n_right)
+        if not d or outer or inner < 4 or trace.n_true_dash_rows:
+            return False
+        near = next(x for t in trace.rows for x in ((t.right if d > 0 else t.left),) if x is not None)
+        return (near - 0.5 * self.pw) * d < 0.0
+
     def _trace_ok(self, trace: Trace, fresh: bool) -> bool:
         """A fresh start needs real dashes with every line in its role; a tracked lane may bridge a
         dash gap or a bend on its borders alone."""
         if len(trace.rows) < int(getattr(self.cfg, "trace_min_rows", 4)):
             return False
+        if self._real and (trace.shifted or not fresh and self._inside_out(trace)):
+            return False
         if not fresh:
-            return trace.n_dash_rows >= 1 or trace.n_left >= 3 or trace.n_right >= 3
+            dash = trace.n_true_dash_rows or trace.n_dash_rows >= (3 if self._real else 1)
+            return bool(dash) or trace.n_left >= 3 or trace.n_right >= 3
         horizon = self._tracker.geometry.horizon_row
         if trace.near_mismatches(horizon + 0.35 * (trace.rows[0].row - horizon)) > 2:
             return False
@@ -665,55 +706,6 @@ class CorridorLaneDetector(LaneDetector):
             return float(xs[0])
         slope, icpt = fit_line(rows, xs)
         return slope * float(np.clip(y_near, rows.min(), rows.max())) + icpt
-
-    def _clearances(self, trace: Trace, y_near: float) -> tuple[Optional[float], Optional[float]]:
-        """Room from the car (image centre) to the left and right border at the near row, in lane
-        half-widths; None for a border the trace does not see near the car."""
-        geo, half = self._tracker.geometry, 0.5 * self.pw
-        lane = 0.5 * (geo.hl(y_near) + geo.hr(y_near))
-        limit = geo.horizon_row + 0.35 * (y_near - geo.horizon_row)
-        out: list[Optional[float]] = []
-        for attr, sign in (("left", -1.0), ("right", 1.0)):
-            pts = [(t.row, getattr(t, attr)) for t in trace.rows if t.row >= limit and getattr(t, attr) is not None
-                   and getattr(t, attr + "_kind") != KIND_DASH][:10]
-            if len(pts) < 3 or lane <= 1.0:
-                out.append(None)
-                continue
-            slope, icpt = fit_line(np.array([p[0] for p in pts]), np.array([p[1] for p in pts]))
-            out.append(float(sign * (slope * y_near + icpt - half) / lane))
-        return out[0], out[1]
-
-    def _mat_end(self, frame: np.ndarray, sheet: np.ndarray, near: float, look: float) -> tuple[float, int]:
-        """``LaneDetection.mat_end`` and ``mat_side`` of a pink mat: the foam against the floor is a large,
-        high-contrast edge that shows the end of a straight long before the thin line across it does."""
-        H, W = frame.shape[:2]
-        top = int(math.ceil(self.y_h)) + 3
-        # Where a straight lane meets the horizon: the car's angle shifts near and far rows alike
-        ahead_x = near + (look - near) / 0.6
-        if top >= self.y0 or abs(ahead_x) > float(getattr(self.cfg, "mat_end_max_angle", 0.4)):
-            return 0.0, 0
-        band = cv2.resize(frame[top * H // self.ph:self.y0 * H // self.ph], (self.pw, 2 * (self.y0 - top)),
-                          interpolation=cv2.INTER_AREA)  # (half rows: one row is far on the ground up there)
-        hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
-        far = cv2.bitwise_or(cv2.inRange(hsv, (140, 50, 60), (179, 255, 255)),
-                             cv2.inRange(hsv, (0, 50, 60), (8, 255, 255)))
-        mat = np.vstack([far, np.repeat(sheet, 2, axis=0)])
-
-        def end(x: float) -> float:
-            """Rows below the horizon where the mat ends around column ``x`` (0 = it goes on past view)."""
-            x0 = int(np.clip(x - 12, 0, self.pw - 24))
-            solid = np.count_nonzero(mat[:, x0:x0 + 24], axis=1) >= 12
-            # from the top down to the first 4 half rows of foam (farther down only the black lines interrupt it)
-            foam = np.flatnonzero(solid[:-3] & solid[1:-2] & solid[2:-1] & solid[3:])
-            first = int(foam[0]) if foam.size else len(solid)
-            return float(0.5 * first + top - self.y_h) if first else 0.0
-
-        x = self.cx * (1.0 + ahead_x)
-        ahead, left, right = end(x), end(x - 70.0), end(x + 70.0)
-        closed = (left >= ahead + 6.0) - (right >= ahead + 6.0)  # +1: floor on the left only
-        if not ahead or (left >= ahead + 6.0 and right >= ahead + 6.0):
-            return 0.0, 0
-        return self.focal / ahead / float(getattr(self.cfg, "width_slope", 4.0)), int(closed)
 
     @staticmethod
     def _along_path(path: np.ndarray, near_x: float, y_near: float, y_far: float, horizon_row: float, focal: float,
@@ -924,13 +916,7 @@ class CorridorLaneDetector(LaneDetector):
             debug["reject"] = reject
         if trace is None:
             return self._finish_lost(theme, reject, debug, t0)
-        det = self._finish(trace, theme, debug, val, bh, labels, kinds, blobs, rh, W, H, t0)
-        if self._real and theme == "pink":
-            self._mat_ends = (self._mat_ends + [self._mat_end(frame, sheet, det.lateral_offset, det.lookahead)])[-5:]
-            det.mat_end = float(np.median([m[0] for m in self._mat_ends]))
-            det.mat_side = int(np.median([m[1] for m in self._mat_ends]))
-            det.latency_ms = self.last_latency_ms = debug["latency_ms"] = (time.perf_counter() - t0) * 1000.0
-        return det
+        return self._finish(trace, theme, debug, val, bh, labels, kinds, blobs, rh, W, H, t0)
 
     def _finish_lost(self, theme, reject, debug, t0) -> LaneDetection:
         """No lane this frame. A missed frame right after a steady lane repeats the last result;
@@ -1019,7 +1005,6 @@ class CorridorLaneDetector(LaneDetector):
         off_raw = float(np.clip((near_x - half) / half, -1.0, 1.0))
         look_raw = float(np.clip((far_x - half) / half, -1.0, 1.0))
         offset, look = self.f_offset.update(off_raw), self.f_look.update(look_raw)
-        room_l, room_r = self._clearances(trace, y_near) if self._real else (None, None)
         turn_raw, hairpin, info = self._turn_signal(sweeps, trace, look, rh)
         turn = float(np.clip(self.f_curv.update(turn_raw), -1.0, 1.0))
         held = self._hairpin_hold(turn, hairpin, offset, look)
@@ -1043,7 +1028,8 @@ class CorridorLaneDetector(LaneDetector):
         pts = self._arc_smooth(path_arr) + np.array([0.0, self.y0])
         if self._display_pts is not None and self._display_pts.shape == pts.shape:
             jump = float(np.median(np.abs(pts[:, 0] - self._display_pts[:, 0])))
-            a = 0.85 if jump < 6 else (0.55 if jump < 25 else 0.25)
+            # (the car: the line as it is measured now; a smoothed one trails beside the dashes in a turn)
+            a = 1.0 if self._real else (0.85 if jump < 6 else (0.55 if jump < 25 else 0.25))
             pts = a * pts + (1.0 - a) * self._display_pts
         self._display_pts = pts
         px = lambda x, row: (int(round(x * sxf)), int(round((row + self.y0) * syf)))  # noqa: E731
@@ -1086,8 +1072,6 @@ class CorridorLaneDetector(LaneDetector):
             found=True,
             theme=theme or "auto",
             curve_state=state,
-            left_clearance=room_l,
-            right_clearance=room_r,
         )
         self._last_det = det
         return det

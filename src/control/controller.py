@@ -349,7 +349,6 @@ class RacingController(Controller):
         self._valid_streak = 0
         self._moving = False
         self._reset_turns()
-        self._loop_dir = 0.0         # which way this course turns: + right, - left (sum of full turns)
         self._far_ratio = 0.4        # lookahead / near offset of a straight lane beside the car
         self._recovery = ""          # "" | "BRAKE" | "REVERSE" | "SETTLE"
         self._recovery_t = 0.0
@@ -366,15 +365,10 @@ class RacingController(Controller):
         self._cue_age = {1: math.inf, -1: math.inf}  # seconds since a corner was seen each way
         self._hold_left = 0.0
         self._hold_dir = 0
-        self._hold_out = 0.0          # how long the lane has looked straight again during a held turn
         self._hold_level = 0.0
         self._spent_dir = 0    # turn just released by the lock: may not be held again
         self._unwind_dir = 0   # side the wheel is unwinding from (fast)
-        self._approach_dir = 0        # corner coming up that way ...
-        self._approach_left = 0.0     # ... seconds the approach line is still held
-        self._approach_level = 0.0    # share of the shift that is built up (signed: + = to the left)
         self._lock_age = 0.0           # seconds since the lock latched
-        self._lock_shown = True        # its corner has come into view (a lock at the mat's end is earlier)
         self._lock_fresh = True       # latched on a new corner, not again on the one just finished
         self._full_time = 0.0         # seconds at full lock in the present direction
         self._full_dir = 0
@@ -428,49 +422,34 @@ class RacingController(Controller):
         cue = float(np.clip(getattr(detection, "turn", 0.0), -1.0, 1.0))
 
         # ---------------- steering (signed, -100 .. +100) ----------------
-        room = {-1: getattr(detection, "left_clearance", None), 1: getattr(detection, "right_clearance", None)}
-        edge = float(getattr(detection, "mat_end", 0.0)), int(getattr(detection, "mat_side", 0))
-        lock = self._corner_lock(near, look, cue, room, edge, dt)
+        lock = self._corner_lock(near, look, cue, dt)
         w = self._p("r_near_weight", 0.5)
-        outward, ahead = self._approach(near, look, cue, lock, room, edge, w, dt)
-        turning = lock or (self._hold_dir if self._hold_left > 0.0 else 0)
-        beside_me = near
-        if turning and near * turning < 0.0:
-            # cutting inside a corner with room left is no reason to steer against the corner
-            clear, seen = self._p("r_turn_near_clear", 0.0), room[turning]
-            if clear > 0.0 and seen is not None and seen >= clear:
-                beside_me = self._p("r_turn_near_share", 1.0) * near
-        lane_e = _median3(self._e_buf, w * beside_me + (1.0 - w) * ahead)
-        e = lane_e + outward
+        e = _median3(self._e_buf, w * near + (1.0 - w) * look)  # the middle of the lane, always
         zone, bleed, i_max = self._p("r_int_zone", 0.25), self._p("r_int_bleed_s", 0.5), self._p("r_int_max", 0.5)
         beside = abs(cue) < 0.1 and abs(look - self._far_ratio * near) <= self._p("r_int_bend", 0.0)
-        if (abs(e) <= zone or beside) and not lock and self._approach_left <= 0.0:  # a straight, also far off its middle
+        if (abs(e) <= zone or beside) and not lock:  # a straight, also far off its middle
             self._integral = float(np.clip(self._integral + e * dt, -i_max, i_max))
         else:
             self._integral *= max(0.0, 1.0 - dt / max(1e-3, bleed))
-        de = 0.0 if self._prev_e is None else (lane_e - self._prev_e) / dt  # (a new line is no movement)
-        self._prev_e = lane_e
+        de = 0.0 if self._prev_e is None else (e - self._prev_e) / dt
+        self._prev_e = e
         a = self._p("r_d_alpha", 0.7)
         self._d_f = a * de + (1.0 - a) * self._d_f
         d_lim = self._p("r_d_limit", 30.0)
         kp = self._p("r_kp", 58.0)
         calm = self._p("r_straight_calm", 0.0)
-        if calm > 0.0 and not turning and not self._approach_level:  # the same wheel moves a fast car sooner
+        if calm > 0.0 and not lock and self._hold_left <= 0.0:  # the same wheel moves a fast car sooner
             top = max(1.0, self._p("r_max_speed", 100.0) * self.speed_scale)
             kp *= 1.0 - calm * min(1.0, self._speed / top)
         p_term = kp * e * (1.0 + self._p("r_prog", 0.7) * abs(e))
         i_term = self._p("r_ki", 29.0) * self._integral
         d_term = float(np.clip(self._p("r_kd", 25.0) * self._d_f, -d_lim, d_lim))
         target = p_term + i_term + d_term
-        # On a straight the way to the outside is a gentle one (after a bend that way the lane itself turns)
-        if self._approach_level and self._release_age[-self._approach_dir] >= self._p("r_approach_counter_s", 0.0):
-            out, most = (1.0 if self._approach_level > 0.0 else -1.0), self._p("r_approach_limit", 100.0)
-            target = out * min(target * out, most)
 
         commit = self._p("r_curve_feed_from", 0.40)
         if self._spent_dir and cue * self._spent_dir < commit:
             self._spent_dir = 0
-        curv = self._veto(self._held_curvature(cue, look, dt, near), near, look)
+        curv = self._veto(self._held_curvature(cue, look, dt), near, look)
         committed = abs(curv) >= commit
         feed = 0.0
         if committed:
@@ -510,83 +489,9 @@ class RacingController(Controller):
         return self._command(speed, reason, e)
 
     # ------------------------------------------------------------------ corner logic
-    def _approach(self, near: float, look: float, cue: float, lock: int, room: dict, edge: tuple, w: float,
-                  dt: float) -> tuple[float, float]:
-        """``(error shift, lookahead to steer by)`` while a corner is seen but not yet turned into.
-
-        The car's turning circle is wider than a hairpin's centre line, so it should arrive a little on
-        the OUTSIDE of the lane: at most ``r_approach_outside`` (near offset), never when it is there
-        already, and only while the outer border is seen with room to spare. Straights: the middle."""
-        target = self._p("r_approach_outside", 0.0)
-        commit = self._p("r_curve_feed_from", 0.40)
-        line = -self._loop_side() * self._p("r_loop_outside", 0.0)
-        if target <= 0.0:
-            return (0.0 if lock else line), look
-        d = 1 if cue > 0.0 else -1
-        if lock or abs(cue) >= commit or self._hold_left > 0.0:  # turn in now
-            self._approach_left = self._approach_level = 0.0
-            return (0.0 if lock else line), look
-        seen = abs(cue) >= self._p("r_approach_cue", 0.08)
-        side = self._edge_side(edge, self._p("r_approach_edge", 0.0))
-        if not seen and side:
-            seen, d = True, side
-        loop = self._loop_side()
-        against = bool(loop) and (seen and d == -loop or
-                                  self._release_age[-loop] < self._p("r_approach_counter_s", 0.0))
-        if against and self._p("r_approach_counter_s", 0.0) > 0.0:
-            # A bend against the course's direction is an open one, a tight turn follows: already take the
-            # line for that one (it is this bend's inside)
-            seen, d = True, loop
-            target = max(target, self._p("r_approach_counter_outside", 0.0))
-        if seen:
-            if d != self._approach_dir:
-                self._approach_left = 0.0
-            self._approach_dir, self._approach_left = d, self._p("r_approach_hold_s", 0.4)
-        elif self._approach_left > 0.0:
-            self._approach_left -= dt
-        if self._approach_left <= 0.0:
-            self._approach_level = 0.0
-            return line, look
-        d = self._approach_dir
-        outer = room[-d]  # a border that is not seen may be right beside the car
-        clear, keep = self._p("r_approach_clear", 0.0), self._p("r_approach_keep", 0.0)
-        safe = outer is not None and outer >= clear
-        if against and not safe and 0.0 < keep <= (outer or 0.0) and self._approach_level * d < 0.0:
-            # The short link between two bends: no farther out, but there is no room to swing back in either
-            safe, target = True, min(target, max(0.0, near * d))
-        # just out of a corner and still outside: back to the middle first (from the inside, this is the way)
-        settled = (min(self._release_age.values()) >= self._p("r_recenter_s", 0.0)
-                   or near * d <= self._p("r_recenter_to", 0.15) or against)
-        if self._release_age[d] < 0.6 and self._edge_side(edge, 1.3 * self._p("r_lock_edge", 0.0)) == d:
-            settled = False  # that lock was for this very corner: no second swing to the outside
-        share = float(np.clip((target + 0.1 - near * d) / 0.1, 0.0, 1.0)) if safe and settled else 0.0
-        ramp = self._p("r_approach_ramp_s", 0.0)
-        level = max(0.0, -d * self._approach_level)
-        level = min(share, level + dt / ramp) if ramp > 0.0 else share
-        self._approach_level = -d * level
-        # the car settles where w * near + (1 - w) * far_ratio * near equals the shift: on ``target``
-        gain = w + (1.0 - w) * self._far_ratio
-        # From here on the lane ahead leans into the corner: that does not pull the car inside yet.
-        # Farther away it is still straight, and shows the car's own angle: that keeps the change calm.
-        far = edge[0] > self._p("r_approach_far", 0.0) > 0.0 and abs(cue) < self._p("r_approach_cue", 0.08)
-        ahead = d * min(look * d, self._far_ratio * near * d) if level > 0.0 and not far else look
-        return -d * gain * target * level, ahead
-
-    def _loop_side(self) -> int:
-        """The way the course goes round, once known: +1 clockwise, -1 the other way, 0 = not yet."""
-        return int(math.copysign(1.0, self._loop_dir)) if abs(self._loop_dir) >= 0.3 else 0
-
-    def _edge_side(self, edge: tuple, within: float) -> int:
-        """Direction of the corner before the mat's end if that is at most ``within`` lane widths ahead.
-        Where the mat goes on both ways, the hard corner goes the way the course goes round."""
-        return (edge[1] or self._loop_side()) if 0.0 < edge[0] <= within else 0
-
     def _note_turn(self, turning: bool, steer: float, dt: float) -> None:
-        """Remember the most extreme wheel of a confirmed turn (``_dropout`` holds it) and the way the
-        course goes round."""
+        """Remember the most extreme wheel of a confirmed turn (``_dropout`` holds it)."""
         if turning:
-            if abs(steer) >= 95.0:
-                self._loop_dir = float(np.clip(self._loop_dir + math.copysign(dt, steer), -5.0, 5.0))
             if self._peak * steer < 0.0 or self._peak_age > self._p("r_peak_memory_s", 0.0):
                 self._peak = 0.0
             if abs(steer) > abs(self._peak):
@@ -595,7 +500,7 @@ class RacingController(Controller):
         else:
             self._peak_age += dt
 
-    def _corner_lock(self, near: float, look: float, cue: float, room: dict, edge: tuple, dt: float) -> int:
+    def _corner_lock(self, near: float, look: float, cue: float, dt: float) -> int:
         """Direction of the full-lock latch (+1 right, -1 left, 0 none)."""
         on = self._p("r_lock_look", 0.45)
         if on <= 0.0:
@@ -603,28 +508,11 @@ class RacingController(Controller):
         for d in (1, -1):
             seen = cue * d >= self._p("r_lock_cue", 0.15) or (look - near) * d >= self._p("r_lock_bend", 0.30)
             self._cue_age[d] = 0.0 if seen else self._cue_age[d] + dt
-        # The car's own angle shifts the whole lane sideways, near and far alike: without it, near is
-        beside = (near - look) / (1.0 - self._far_ratio)
         lead = (1 if look > 0.0 else -1) if abs(look) >= on else 0
-        lock_edge = self._p("r_lock_edge", 0.0)
-        side = self._edge_side(edge, lock_edge)
-        at_edge = bool(side) and beside * side >= self._p("r_lock_outside", 0.4) and look * side >= 0.2
-        if at_edge:  # outside, and the mat ends right ahead: every further inch is missing in the turn
-            lead = side
         self._lead_frames = self._lead_frames + 1 if lead and lead == self._lead_dir else int(lead != 0)
         self._lead_dir = lead
         armed = bool(lead) and self._lead_frames >= int(self._p("r_lock_frames", 2)) and (
-            at_edge or self._cue_age[lead] <= self._p("r_lock_cue_window_s", 0.6))
-        wall = self._p("r_lock_wall", 0.0)
-
-        def walled(side: int) -> bool:
-            """The border on that side is right beside the car and the lane lies on the other side."""
-            return (wall > 0.0 and room[side] is not None and room[side] < wall and near * side <= -0.5
-                    and cue * side < self._p("r_lock_cue", 0.15))
-
-        # the mat's end is still too far for this corner: the car is only turned toward the outside
-        waits = 0.0 < lock_edge < edge[0] and self._edge_side(edge, edge[0]) == lead
-        armed = armed and not walled(lead) and not waits
+            self._cue_age[lead] <= self._p("r_lock_cue_window_s", 0.6))
         for k in self._release_age:
             self._release_age[k] += dt
         full = (1 if self._wheel_signed > 0.0 else -1) if abs(self._wheel_signed) >= 98.0 else 0
@@ -638,17 +526,9 @@ class RacingController(Controller):
         least = self._p("r_lock_min_s", 0.0)
         guarded = bool(d) and self._lock_fresh and least > 0.0 and (
             self._full_time < least if full == d else self._lock_age < 0.25)
-        # ... and while the mat's end is still right ahead or the lane (seen from beside its middle) still
-        # leans into the corner: hardly at all at first when the lock came from the mat's end
-        if d:
-            bend = (look - self._far_ratio * near) * d
-            self._lock_shown = self._lock_shown or bend >= self._p("r_lock_bend", 0.30)
-            lean = self._p("r_lock_lean", 0.0) * (1.0 if self._lock_shown else 0.4)
-            guarded = guarded or 0.0 < lean <= bend or (
-                not self._lock_shown and self._edge_side(edge, 1.3 * lock_edge) == d)
         # a car that cut inside sees the whole lane shifted away from the turn: count part of it
         ahead = look * d + self._p("r_lock_inside", 0.33) * max(0.0, -near * d)
-        if d and ((ahead < self._p("r_lock_release", 0.40) and not guarded) or (armed and lead == -d) or walled(d)):
+        if d and ((ahead < self._p("r_lock_release", 0.40) and not guarded) or (armed and lead == -d)):
             self._lock_dir = 0
             self._release_age[d] = 0.0
             self._spent_dir = self._unwind_dir = d
@@ -657,12 +537,12 @@ class RacingController(Controller):
         if not self._lock_dir and armed:
             self._lock_dir = lead
             self._lock_fresh = self._release_age[lead] >= 0.5
-            self._lock_age, self._lock_shown = 0.0, self._edge_side(edge, 1.3 * lock_edge) != lead
+            self._lock_age = 0.0
             if lead == self._spent_dir:
                 self._spent_dir = 0
         return self._lock_dir
 
-    def _held_curvature(self, cue: float, look: float, dt: float, near: float = 0.0) -> float:
+    def _held_curvature(self, cue: float, look: float, dt: float) -> float:
         """The detector's cue, or a committed turn held for up to ``r_turn_hold_s`` at its peak."""
         hold_s, commit = self._p("r_turn_hold_s", 0.2), self._p("r_curve_feed_from", 0.40)
         if hold_s <= 0.0:
@@ -673,17 +553,13 @@ class RacingController(Controller):
                 return cue  # the lock just finished this turn: act on this frame only
             if d != self._hold_dir or self._hold_left <= 0.0:
                 self._hold_level = 0.0
-            self._hold_dir, self._hold_left, self._hold_out = d, hold_s, 0.0
+            self._hold_dir, self._hold_left = d, hold_s
             self._hold_level = max(self._hold_level, abs(cue))
             return cue
         if self._hold_left <= 0.0:
             return cue
         self._hold_left -= dt
-        # (r_turn_hold_far: the car's own angle, which moves near and far alike, is taken out of the look)
-        ahead = look - self._p("r_turn_hold_far", 0.0) * near
-        straight = ahead * self._hold_dir < self._p("r_turn_hold_exit", 0.15)
-        self._hold_out = self._hold_out + dt if straight else 0.0
-        if self._hold_out > self._p("r_turn_hold_exit_s", 0.0):
+        if look * self._hold_dir < self._p("r_turn_hold_exit", 0.15):
             self._hold_left = 0.0  # the lane ahead is straight again (or lies the other way)
             return cue
         return self._hold_dir * self._hold_level
@@ -697,8 +573,7 @@ class RacingController(Controller):
         side, bend = self._p("r_turn_veto_side", 0.35), self._p("r_turn_veto_bend", 0.30)
         away = bend > 0.0 and ahead <= -bend / 3.0 and ahead - off <= -bend
         if away or (side > 0.0 and min(off, ahead) <= -side):
-            # (live: a car still wide out of the last corner turns in as soon as it is back, not never)
-            if self._hold_dir == d and (away or self._p("r_turn_hold_far", 0.0) <= 0.0):
+            if self._hold_dir == d:
                 self._hold_left = 0.0
             return 0.0
         return curv
@@ -709,7 +584,6 @@ class RacingController(Controller):
         self._prev_e = None  # never differentiate across a gap
         self._d_f = 0.0
         self._integral *= 0.9
-        self._approach_left = 0.0
         self._e_buf.clear()
         self._sev_buf.clear()
         self._good_t = 0.0

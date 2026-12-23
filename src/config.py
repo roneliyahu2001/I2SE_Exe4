@@ -116,7 +116,6 @@ class VisionConfig:
     # Lane rules for the real mat (long bends with only the outer border in view, faint inner lines, sharp
     # corners). Set by the real-car preset; the simulator's round, always visible bends do better without.
     real_course: bool = False
-    mat_end_max_angle: float = 0.4    # car's angle (image half-widths) up to which the mat's end ahead is read
     hop_guard_frames: int = 6         # a clearly seen lane rules out a sideways jump for this many frames
     learn_max_lean: float = 0.25      # no width learning while the lane ahead leans off a straight by this
     bend_lean: float = 0.45           # ... and by this the dashes show a bend, also without a corner cue
@@ -214,21 +213,14 @@ class ControlConfig:
     r_slew: float = 600.0                # per second otherwise
     r_turn_hold_s: float = 0.2           # keep a committed turn through frames that miss it (0 = off)
     r_turn_hold_exit: float = 0.15       # ... while the lookahead still leans this far into it
-    r_turn_hold_exit_s: float = 0.0      # ... for longer than this (0 = one frame ends the turn)
-    r_turn_hold_far: float = 0.0         # ... minus this part of the near offset (the car's own angle)
     r_turn_veto_side: float = 0.35       # ignore a cue when the lane lies this far the other way
     r_turn_veto_bend: float = 0.30
     r_lock_look: float = 0.45
-    # A mat that ends ahead times the lock: not while its end is farther than this many lane widths, and at
-    # once below that for a car already r_lock_outside (near offset, without its angle) outside (0 = off)
-    r_lock_edge: float = 0.0
-    r_lock_outside: float = 0.3
     r_lock_frames: int = 2
     r_lock_cue: float = 0.15
     r_lock_cue_window_s: float = 0.6
     r_lock_bend: float = 0.30            # lookahead - offset that also counts as seeing the corner
     r_lock_release: float = 0.40
-    r_lock_lean: float = 0.0             # ... nor while the lane leans this far into the corner (0 = off)
     r_lock_inside: float = 0.33          # share of an inside offset that counts as turn still to do
     r_max_speed: float = 100.0
     r_min_speed: float = 25.0
@@ -243,66 +235,21 @@ class ControlConfig:
     r_lock_min_s: float = 0.0            # full-lock time before a new corner's lock may let go
     r_int_bend: float = 0.0              # lane beside the car but straight within this: integrate too
     r_straight_calm: float = 0.0         # share of kp taken away at top speed on a straight
-    # Before a corner: line shifted to its outside (the turning circle is wider than a hairpin)
-    r_approach_outside: float = 0.0      # how far, in units of the near offset (0 = off: a car that turns tightly)
-    r_approach_clear: float = 0.0        # only while the outer border is seen at least this many half-lanes away
-    r_approach_keep: float = 0.0         # between two bends, nearer than "clear": hold the line
-    r_approach_limit: float = 100.0      # most wheel (0..100) toward the outside
-    r_approach_ramp_s: float = 0.0       # the shift builds up over this time (no kick from the D term)
-    r_recenter_s: float = 0.0            # after a corner: back to the middle first, for at most this long
-    r_recenter_to: float = 0.15          # ... or until this near the middle
-    r_approach_edge: float = 0.0         # also started by the mat's end this many lane widths ahead (0 = off)
-    r_approach_far: float = 0.0          # beyond this the lane up to the mat's end is still straight
-    r_approach_cue: float = 0.08         # corner cue that starts it (from r_curve_feed_from on the car turns in)
-    r_approach_hold_s: float = 0.4
-    r_approach_counter_s: float = 0.0    # after a bend against the course's direction: line for the next turn
-    r_approach_counter_outside: float = 0.0
-    r_loop_outside: float = 0.0          # permanent shift to the outside of the loop's turning direction
-    # In a turn the inner border is this many half-lanes away: do not steer against the turn (0 = off)
-    r_turn_near_clear: float = 0.0
-    r_turn_near_share: float = 1.0       # ... share of a near offset against the turn that still counts
-    r_lock_wall: float = 0.0             # no full lock toward a border closer than this (half-lanes; 0 = off)
     r_start_confirm_frames: int = 3
-    # Real-car overrides of any r_* value (None = same as above). The physical car steers 2.5 times less
-    # than the simulator's: tuned on the emulated one (src/benchmark/real_car_check.py, PINK_COURSE_CAR).
+    # Real-car overrides of any r_* value (None = same as above). The physical car turns twice as wide as the
+    # simulator's and answers 0.25 s late: brake early, full lock in the corner, no swing to the outside before
+    # it. Checked on its recordings and on src/benchmark/real_car_check.py --real-course.
     live_r_max_speed: Optional[float] = None
     live_r_min_speed: Optional[float] = None
-    live_r_kp: Optional[float] = 200.0
+    live_r_kp: Optional[float] = 75.0
     live_r_ki: Optional[float] = None
-    live_r_kd: Optional[float] = 50.0
-    live_r_d_limit: Optional[float] = 60.0
-    live_r_near_weight: Optional[float] = 0.35
-    live_r_straight_calm: Optional[float] = 0.35
+    live_r_straight_calm: Optional[float] = 0.2
     live_r_curve_gain: Optional[float] = None
-    live_r_commit_floor: Optional[float] = 2.5
-    live_r_brake_from: Optional[float] = 0.18
-    live_r_brake_to: Optional[float] = 0.50
-    live_r_turn_hold_s: Optional[float] = 0.5
-    live_r_turn_hold_exit: Optional[float] = -0.05
-    live_r_turn_hold_exit_s: Optional[float] = 0.07
-    live_r_turn_hold_far: Optional[float] = 0.4
-    live_r_lock_edge: Optional[float] = 2.2
-    live_r_lock_lean: Optional[float] = 0.18
+    live_r_brake_from: Optional[float] = 0.10     # early: the wheels answer 0.25 s late
+    live_r_brake_to: Optional[float] = 0.35
     live_r_lock_min_s: Optional[float] = 0.48
     live_r_peak_memory_s: Optional[float] = 0.5
     live_r_int_bend: Optional[float] = 0.12
-    live_r_lost_hold_s: Optional[float] = 1.0
-    live_r_approach_outside: Optional[float] = 0.7
-    live_r_approach_edge: Optional[float] = 4.6
-    live_r_approach_far: Optional[float] = 2.2
-    live_r_approach_clear: Optional[float] = 0.3
-    live_r_approach_counter_s: Optional[float] = 3.0
-    live_r_approach_counter_outside: Optional[float] = 0.8
-    live_r_approach_keep: Optional[float] = 0.15
-    live_r_approach_limit: Optional[float] = 50.0
-    live_r_approach_ramp_s: Optional[float] = 0.3
-    live_r_recenter_to: Optional[float] = 0.6
-    live_r_recenter_s: Optional[float] = 1.0
-    live_r_loop_outside: Optional[float] = 0.0      # straights are driven in the middle of the lane
-    live_r_turn_near_clear: Optional[float] = 0.35
-    live_r_turn_near_share: Optional[float] = 0.25
-    live_r_lock_wall: Optional[float] = 0.15
-    live_r_turn_veto_side: Optional[float] = 0.65   # on that outside line the lane is always off to one side
     # OPTIONAL lost-lane reverse recovery. Keep OFF for official forward-only grading: with False the
     # autonomous throttle byte is never below 0x80.
     reverse_recovery_enabled: bool = False

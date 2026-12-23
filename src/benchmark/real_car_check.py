@@ -47,13 +47,15 @@ class CarModel:
     camera_forward_m: Optional[float] = None
 
 
-# The physical car on the pink course, measured from its recordings and a bird's-eye video and scaled to
-# the 0.28 m simulator lane: it needs a turning radius of 1.17 lane widths (14 cm on the mat; the outer
-# border of a hairpin has 14.6 cm), pulls to the right (drives straight at 42 % wheel) and turns left
-# about a quarter less than right.
+# The physical car on the two pink mats, measured from its recordings and bird's-eye videos and scaled to
+# the 0.28 m simulator lane. Right turns at full lock: radius 8 - 13 cm from above, median 10 cm; 10.5 cm
+# (0.88 lane widths) is used here. It pulls to the right (drives straight at 42 % wheel), turns left about a
+# quarter less, and answers after 0.24 - 0.28 s. On the loop it does about 24 cm/s on a straight and
+# 15 cm/s in a corner: throttle bytes 0x98..0x9C here (REAL_PACE).
 PINK_COURSE_CAR = CarModel(delay_frames=7, steering_bias=0.16, steering_deadband=0.05, steering_trim=-8.0,
-                           wheelbase_m=0.105, max_steer_rad=0.311, camera_height_m=0.07, camera_pitch_deg=-1.4, camera_forward_m=0.07)
-PINK_COURSE = "pink_course"
+                           wheelbase_m=0.105, max_steer_rad=0.405, camera_height_m=0.07, camera_pitch_deg=-1.4, camera_forward_m=0.07)
+PINK_COURSES = ("pink_course", "pink_loop")  # two hairpins | four bends and an S
+REAL_PACE = (0x98, 0x9C)
 
 
 class RealCarEmulator(FrameSource, CarActuator):
@@ -182,7 +184,7 @@ def with_stack(cfg: AppConfig, stack: str) -> AppConfig:
 
 def _job(args: tuple) -> dict:
     cfg, track, theme, car, duration, seed, throttle = args
-    r = run_check(cfg, track, theme, car, duration, seed, throttle, live_camera=track == PINK_COURSE)
+    r = run_check(cfg, track, theme, car, duration, seed, throttle, live_camera=track in PINK_COURSES)
     return {**asdict(r), "clean": r.clean}
 
 
@@ -196,7 +198,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--config-throttle", action="store_true",
                     help="use hardware.throttle_* from the config instead of 0x94..0x98")
     ap.add_argument("--real-course", action="store_true",
-                    help="the measured pink course and car instead of the generic tracks (one run per seed)")
+                    help="the two measured pink mats and the measured car instead of the generic tracks")
     ap.add_argument("--jobs", type=int, default=6)
     a = ap.parse_args(argv)
     cfg = with_stack(load_config(), a.stack)
@@ -204,8 +206,8 @@ def main(argv: Optional[list[str]] = None) -> int:
              None if a.config_throttle else CHECK_THROTTLE)
             for d in a.delays for b in a.bias for seed in a.seeds for t, th in DEFAULT_CASES]
     if a.real_course:
-        jobs = [(cfg, PINK_COURSE, None, PINK_COURSE_CAR, a.duration, seed,
-                 None if a.config_throttle else CHECK_THROTTLE) for seed in a.seeds]
+        jobs = [(cfg, t, None, PINK_COURSE_CAR, a.duration, seed, None if a.config_throttle else window)
+                for t, window in zip(PINK_COURSES, (CHECK_THROTTLE, REAL_PACE)) for seed in a.seeds]
     print(f"stack: {cfg.vision.detector} + {cfg.control.controller}")
     print(f"{'track':12s}{'theme':13s}{'delay':>6s}{'bias':>7s}{'laps':>6s}{'m':>8s}{'off':>5s}{'stalled':>9s}{'halt s':>8s}")
     from multiprocessing import Pool

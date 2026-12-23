@@ -166,6 +166,15 @@ class Trace:
         return bad + sum(k == DASH for r in near for k in (r.left_kind, r.right_kind))
 
     @property
+    def shifted(self) -> bool:
+        """Followed one line beside the lane: a long solid line in the center (far away dashes may merge
+        into one, near ones do not), or no dash there but dashes where a border should be."""
+        dashes = self.n_true_dash_rows
+        if sum(r.dash_kind == SOLID for r in self.rows) >= max(6, 4 * dashes):
+            return True
+        return not dashes and sum(k == DASH for r in self.rows for k in (r.left_kind, r.right_kind)) >= 3
+
+    @property
     def n_true_dash_rows(self) -> int:
         return sum(r.dash is not None and r.dash_kind == DASH for r in self.rows)
 
