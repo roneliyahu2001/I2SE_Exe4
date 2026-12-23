@@ -139,8 +139,8 @@ hardware:
   throttle_stop_byte: 128           # 0x80
   # Autonomous speed = the web "Autonomous Speed" slider: tightest corners get the MIN byte, straights the
   # MAX byte. Start 148..152 (0x94..0x98), raise the max step by step after clean laps.
-  throttle_min_move_byte: 144       # 0x94: slowest byte that reliably overcomes static friction
-  throttle_max_byte: 146            # 0x98: raise towards 0xA0+ only once verified on the mat
+  throttle_min_move_byte: 148       # 0x94: slowest byte that reliably overcomes static friction
+  throttle_max_byte: 152            # 0x98: raise towards 0xA0+ only once verified on the mat
   manual_power_pct: 16.0            # manual drive slider (% motor power; 16 % = byte 148 = 0x94)
   steer_throttle_boost: 4           # +bytes at full steering lock (friction compensation, 0..0x20)
   steer_deadzone: 0                 # servo deadband compensation in bytes (0 = off)

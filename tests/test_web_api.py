@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import io
+import json
+import re
 import shutil
+import subprocess
 import time
 import zipfile
 from pathlib import Path
@@ -420,3 +423,39 @@ def test_sidebar_telemetry_rest_and_websocket_push(tmp_path: Path) -> None:
             assert session.cfg.hardware.throttle_max_byte == 0x9C and session.running
         finally:
             client.post("/api/race/stop")
+
+
+def test_manual_keys_are_physical_keys_on_any_keyboard_layout() -> None:
+    """With a Hebrew layout the W key sends key="'" (or "/"), code="KeyW": only the code may count."""
+    app_js = (Path(__file__).resolve().parents[1] / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    block = app_js[app_js.index("const keyMap = {"): app_js.index('window.addEventListener("blur"')]
+    assert not re.search(r"keyMap\[[^\]]*e\.key\b", block) and ".toLowerCase()" not in block
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed: handlers checked by their source only")
+    harness = """
+const H = {}, window = { addEventListener: (t, f) => (H[t] = H[t] || []).push(f) };
+const activeKeys = new Set(), state = { manual_active: true }, log = [];
+const syncPadHighlights = () => {}, sendManualState = () => {};
+const triggerEstop = () => log.push("ESTOP"), nudgeMax = (d) => log.push(d);
+%s
+const fire = (type, key, code, more) => { for (const f of H[type])
+  f({ key, code, repeat: false, target: { tagName: "BODY" }, preventDefault() {}, ...more }); };
+const out = {};
+for (const [key, code] of [["'", "KeyW"], ["ש", "KeyA"], ["ד", "KeyS"], ["ג", "KeyD"], ["w", "KeyW"],
+                           ["ArrowUp", "ArrowUp"], ["ArrowLeft", "ArrowLeft"], ["w", "KeyQ"]]) {
+  fire("keydown", key, code); out[key + code] = [...activeKeys].join(""); fire("keyup", key, code);
+  out.left = (out.left || 0) + activeKeys.size;
+}
+fire("keydown", " ", "Space"); fire("keydown", "Escape", "Escape"); fire("keydown", " ", "");
+fire("keydown", " ", "Space", { repeat: true });
+fire("keydown", " ", "Space", { target: { tagName: "INPUT", type: "text" } });
+fire("keydown", "+", "Equal"); fire("keydown", "ף", "BracketLeft");
+console.log(JSON.stringify({ out, log }));
+""" % block
+    done = subprocess.run([node, "-"], input=harness.encode("utf-8"), capture_output=True, timeout=30)
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    result = json.loads(done.stdout.decode("utf-8"))
+    assert result["out"] == {"'KeyW": "w", "שKeyA": "a", "דKeyS": "s", "גKeyD": "d", "wKeyW": "w",
+                             "ArrowUpArrowUp": "w", "ArrowLeftArrowLeft": "a", "wKeyQ": "", "left": 0}
+    assert result["log"] == ["ESTOP", "ESTOP", "ESTOP", 2, -2]

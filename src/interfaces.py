@@ -57,6 +57,14 @@ class LaneDetection:
     found: bool = True               # False = off-mat / rejected frame (never drive on it)
     theme: str = ""                  # "dark" | "light" | "pink" (corridor tracker)
     curve_state: str = ""            # "" | "GUARD" | "RELEASE" | "HOLD"
+    # Room between the car and each solid border beside it, in lane half-widths (1 = the car is in the
+    # middle, 0 = on the border, < 0 = beyond it). None = that border is not seen.
+    left_clearance: Optional[float] = None
+    right_clearance: Optional[float] = None
+    # The mat ends ahead of a straight lane after this many lane widths, so a corner comes before that
+    # (0 = no such end in view); side on which the mat goes on (+1 right, -1 left, 0 = both).
+    mat_end: float = 0.0
+    mat_side: int = 0
 
 
 @dataclass

@@ -72,6 +72,69 @@ def test_lane_widths_are_not_learned_in_a_bend() -> None:
     assert det._in_bend()
 
 
+def _walls(border: np.ndarray, h: int = 100, w: int = 320) -> tuple[np.ndarray, np.ndarray]:
+    """Label image with one solid border (label 1) along the given (x, row) points."""
+    labels = np.zeros((h, w), np.int32)
+    img = np.zeros((h, w), np.uint8)
+    cv2.polylines(img, [border.astype(np.int32)], False, 1, 2)
+    labels[img > 0] = 1
+    return labels, np.array([0, SOLID], np.uint8)
+
+
+def test_solid_border_hides_the_neighbour_lanes_dashes() -> None:
+    det = _detector()
+    # own dashes run up the image; the right border next to them, the neighbour lane's dashes behind it
+    labels, kinds = _walls(np.array([(260, 99), (215, 50), (172, 19)]))
+    own, other = [(158.0, 40.0), (157.0, 30.0), (156.0, 22.0)], [(190.0, 14.0), (212.0, 10.0), (230.0, 7.0)]
+    cents = np.array([(0.0, 0.0), (0.0, 0.0), *other])
+    accepted = np.array([False, False, True, True, True])
+    kinds = np.append(kinds, [DASH] * 3)
+    start = [(160.0, 60.0), (160.0, 52.0), (160.0, 44.0)]
+    walls = det._wall_shadow(labels, kinds)
+    assert det._follow_dashes(start, {99}, labels, cents, accepted) != []  # (without it: hops across)
+    assert det._behind_wall(np.array(start[-1]), np.array(other), walls).all()
+    assert det._follow_dashes(start, {99}, labels, cents, accepted, walls) == []
+    cents[2:] = own
+    assert len(det._follow_dashes(start, {99}, labels, cents, accepted, walls)) == 3  # its own lane goes on
+
+
+def test_wall_shadow_leaves_the_border_itself_and_the_lane_round_the_corner() -> None:
+    labels, kinds = _walls(np.array([(230, 99), (200, 50), (319, 44)]))  # inner border of a right corner
+    solid, shadow = CorridorLaneDetector._wall_shadow(labels, kinds)
+    assert not (solid & shadow).any() and solid.any()  # the corner ridge the sweeps look for stays
+    assert shadow[20, 260] and not shadow[80, 260] and not shadow[:, 100].any()
+    around = np.array([(230.0, 34.0), (262.0, 32.0)])  # the own lane's dashes past the apex ...
+    behind = CorridorLaneDetector._behind_wall
+    assert not behind(np.array([190.0, 38.0]), around, (solid, shadow)).any()  # ... are reached round it
+    assert behind(np.array([260.0, 90.0]), around, (solid, shadow)).all()
+    t0 = time.perf_counter()
+    for _ in range(50):
+        CorridorLaneDetector._wall_shadow(labels, kinds)
+    assert (time.perf_counter() - t0) / 50 < 0.002  # (0.1 ms; generous for a busy test machine)
+
+
+def test_clearances_and_the_mats_end_are_measured() -> None:
+    det = _detector()
+    geo, y = det._tracker.geometry, 60.0
+    rows = [TraceRow(float(r), 160.0, left=160.0 - geo.hl(r), right=None, left_kind=SOLID) for r in range(70, 30, -2)]
+    left, right = det._clearances(Trace(rows), y)
+    assert left == pytest.approx(1.0, abs=0.05) and right is None  # not seen is not the same as free
+
+    def end(rows_from_horizon: int, side_open: bool = False) -> tuple[float, int]:
+        frame = np.full((det.ph, det.pw, 3), (120, 130, 130), np.uint8)
+        top = int(det.y_h) + rows_from_horizon
+        frame[top:] = (130, 80, 220)
+        if side_open:
+            frame[: top + 30, : det.pw // 2 - 40] = (120, 130, 130)
+        frame[top + 8:, det.pw // 2 - 9: det.pw // 2 + 9] = (20, 20, 20)  # a dash right ahead is not the floor
+        hsv = cv2.cvtColor(frame[det.y0:], cv2.COLOR_BGR2HSV)
+        return det._mat_end(frame, cv2.inRange(hsv, (140, 50, 60), (179, 255, 255)), 0.0, 0.0)
+
+    far, near = end(12)[0], end(24)[0]
+    assert far > 1.5 * near > 0.0
+    assert end(16, side_open=True)[1] == 1  # floor on the left: the course goes on to the right
+
+
 def test_corner_is_seen_although_dashes_take_the_borders_place_past_it() -> None:
     """The left border turns left; round the bend the scanlines meet the centre dashes instead of it."""
     labels = np.zeros((80, 320), np.int32)
@@ -158,11 +221,136 @@ def test_lane_lost_on_a_straight_never_yanks_the_wheel() -> None:
 def test_wide_turning_car_enters_a_hairpin_from_the_outside() -> None:
     straight, corner = RacingController(ControlConfig(), live=True), RacingController(ControlConfig(), live=True)
     a = _drive(straight, _d(), 15).wheel
-    b = _drive(corner, _d(0.0, 0.1, 0.2), 15).wheel  # right corner seen, not yet there
+    b = _drive(corner, _seen(0.0, 0.1, 0.2), 15).wheel  # right corner seen, not yet there
     assert b < a - 3.0  # swings out to the left first
-    corner = RacingController(ControlConfig(), live=True)
-    corner._loop_dir = 2.0  # a clockwise course: on straights the car already keeps to the left
-    assert _drive(corner, _d(), 15).wheel < a - 3.0
+
+
+def _seen(offset: float = 0.0, look: float = 0.0, turn: float = 0.0, left: float | None = 1.0,
+          right: float | None = 1.0, end: float = 0.0, side: int = 0) -> LaneDetection:
+    d = _d(offset, look, turn)
+    d.left_clearance, d.right_clearance, d.mat_end, d.mat_side = left, right, end, side
+    return d
+
+
+# -- after a corner and on straights
+
+
+def test_after_a_corner_the_car_goes_back_to_the_middle() -> None:
+    """205534 f700/f1020, 205841 f780, 210314 f280, 210400 f800: beside the left border, wheel straight."""
+    c = RacingController(ControlConfig(), live=True)
+    c._loop_dir = 3.0  # a clockwise course
+    _drive(c, _seen(0.6, 0.9, 0.9, 0.2, None), 30)  # a right corner at full lock ...
+    assert c.state == "LOCK"
+    for left in (0.2, 0.13, 0.28):  # ... and then the straight, still at its left border
+        assert _drive(c, _seen(0.6, 0.23, 0.0, left, 1.8), 12).wheel > 55.0
+        assert _drive(c, _seen(0.6, 0.23, 0.0, left, 1.8, end=4.0, side=1), 3).wheel > 55.0
+
+
+def test_a_straight_has_no_permanent_outside_line() -> None:
+    c = RacingController(ControlConfig(), live=True)
+    c._loop_dir = 5.0
+    assert ControlConfig().live_r_loop_outside == 0.0
+    assert _drive(c, _seen(), 45).wheel == pytest.approx(50.0, abs=0.5)
+
+
+# -- before a corner
+
+
+def test_outside_setup_is_gentle_and_ends_on_the_outside() -> None:
+    def wheel(offset: float, left: float | None) -> float:
+        c = RacingController(ControlConfig(), live=True)
+        return _drive(c, _seen(offset, 0.4 * offset, 0.0, left, 1.0, end=3.0, side=1), 20).wheel
+
+    limit = 50.0 - 0.5 * ControlConfig().live_r_approach_limit
+    assert limit - 0.5 <= wheel(0.0, 1.0) < 45.0  # in the middle: out, but never at full lock
+    assert wheel(0.55, 0.2) > 55.0  # at the outer border already: back inside
+    assert wheel(0.85, 0.35) >= 50.0  # farther out than the line: no more of it
+
+
+def test_no_outside_setup_toward_a_border_that_is_not_seen() -> None:
+    c = RacingController(ControlConfig(), live=True)
+    seen = _drive(c, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.0, side=1), 20).wheel
+    assert seen < 45.0 and c._approach_level < 0.0
+    c.compute(_seen(0.0, 0.0, 0.0, None, 1.0, end=3.0, side=1), DT)  # the outer border is gone
+    assert c._approach_level == 0.0  # at once
+    assert _drive(c, _seen(0.0, 0.0, 0.0, None, 1.0, end=3.0, side=1), 10).wheel == pytest.approx(50.0, abs=1.5)
+    never = RacingController(ControlConfig(), live=True)
+    assert _drive(never, _seen(0.0, 0.0, 0.2, None, 1.0), 20).wheel >= 49.0
+
+
+def test_line_between_two_bends_is_held_beside_the_border() -> None:
+    """After a left bend, slightly too close to the border: no farther out, but no swing back in either."""
+    straight = RacingController(ControlConfig(), live=True)  # (an ordinary straight: back to the middle)
+    _drive(straight, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.5, side=1), 15)
+    assert _drive(straight, _seen(0.6, 0.24, 0.0, 0.25, 1.8, end=3.5, side=1), 12).wheel > 60.0
+    c = RacingController(ControlConfig(), live=True)
+    c._loop_dir, c._release_age[-1] = 3.0, 0.7
+    _drive(c, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.5, side=1), 15)
+    assert c._approach_level == -1.0
+    held = _drive(c, _seen(0.6, 0.24, 0.0, 0.25, 1.8, end=3.5, side=1), 12).wheel
+    assert c._approach_level < 0.0 and 45.0 <= held <= 60.0
+    back = _drive(c, _seen(0.6, 0.24, 0.0, 0.1, 1.8, end=3.5, side=1), 12).wheel  # right beside it
+    assert c._approach_level == 0.0 and back > 60.0
+
+
+def test_lock_at_the_mats_end_cancels_the_outside_setup_and_lasts_until_the_corner_shows() -> None:
+    c = RacingController(ControlConfig(), live=True)
+    _drive(c, _seen(0.0, 0.0, 0.0, 1.0, 1.0, end=3.5, side=1), 15)
+    assert c._approach_level < 0.0
+    near_end = _seen(0.62, 0.35, 0.0, 0.4, 1.3, end=2.1, side=1)
+    assert _drive(c, near_end, 4).wheel == pytest.approx(100.0)  # 2000 %/s: at full lock within 4 frames
+    assert c.state == "LOCK" and c._approach_level == 0.0
+    # turning in, the lane still looks straight ahead and slides to the inside: no letting go in mid-corner
+    assert _drive(c, _seen(-0.3, 0.02, 0.0, 1.3, 0.7, end=2.7, side=1), 40).wheel == pytest.approx(100.0)
+    one_cue = _seen(-0.4, -0.05, 0.6, 1.5, 0.6)
+    assert _drive(c, one_cue, 1).wheel == pytest.approx(100.0)
+    assert _drive(c, _seen(-0.4, -0.05, 0.0, 1.5, 0.6), 10).wheel == pytest.approx(100.0)
+    _drive(c, _seen(0.6, 0.9, 0.9, 0.3, None), 10)  # the corner itself, and its end
+    assert _drive(c, _seen(0.1, 0.04), 20).wheel < 70.0 and c.state == "TRACK"
+
+
+# -- in a corner
+
+
+def test_near_offset_does_not_fight_a_turn_with_room_inside() -> None:
+    def target(room: float) -> float:
+        c = RacingController(ControlConfig(), live=True)
+        _drive(c, _seen(-0.4, 0.1, 0.0, 1.5, room), 8)
+        _drive(c, _seen(-0.4, 0.1, 0.42, 1.5, room), 4)
+        return c.terms["p"]
+
+    assert target(0.6) > target(0.1) + 5.0  # inner border far enough away | right beside the car
+
+
+def test_no_full_lock_into_a_border_on_the_wrong_side() -> None:
+    wrong = _seen(-0.6, 0.5, 0.0, 1.7, 0.1)  # right border right beside the car, the lane is to the left
+    c = RacingController(ControlConfig(), live=True)
+    _drive(c, _seen(-0.2, 0.5, 0.2, 1.2, 0.8), 1)
+    _drive(c, wrong, 10)
+    assert c._lock_dir == 0
+    held = RacingController(ControlConfig(), live=True)
+    _drive(held, _seen(0.3, 0.8, 0.8, 0.6, 1.2), 10)
+    assert held._lock_dir == 1
+    held.compute(wrong, DT)
+    assert held._lock_dir == 0
+
+
+def test_one_noisy_frame_does_not_end_a_held_turn() -> None:
+    def after(noisy: int) -> float:
+        c = RacingController(ControlConfig(), live=True)
+        _drive(c, _seen(0.5, 0.05, -0.9, 0.5, 1.6), 5)  # a left bend, clearly seen
+        _drive(c, _seen(0.5, 0.45, -0.1, 0.5, 1.6), noisy)
+        return c._held_curvature(-0.1, 0.05, DT, 0.5)
+
+    assert after(1) <= -0.9 and after(2) <= -0.9
+    assert after(3) == -0.1  # three in a row: the lane really is straight again
+
+
+def test_a_turn_seen_while_still_wide_is_postponed_not_forgotten() -> None:
+    c = RacingController(ControlConfig(), live=True)
+    _drive(c, _seen(0.85, 0.3, -0.6, 0.1, 1.8), 4)  # left bend seen, but the lane lies to the right
+    assert c.compute(_seen(0.85, 0.3, -0.6, 0.1, 1.8), DT).wheel > 50.0
+    assert _drive(c, _seen(0.55, 0.15, -0.1, 0.4, 1.5), 3).wheel < 10.0
 
 
 def test_loop_direction_is_learned_from_full_turns() -> None:

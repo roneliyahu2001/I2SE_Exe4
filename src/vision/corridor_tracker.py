@@ -181,6 +181,7 @@ class CorridorLaneDetector(LaneDetector):
         self.f_offset = SignalFilter(0.65, 0.35)
         self.f_look = SignalFilter(0.55, 0.35)
         self.f_curv = SignalFilter(0.75, 0.30, release=0.30)
+        self._mat_ends: list[tuple[float, int]] = []  # last raw readings of ``_mat_end``
         self._bend_dir = 0      # bend the car is in (last clear turn cue), forgotten when dashes are followed
         self._uturn_dir = 0
         self._uturn_left = 0
@@ -519,10 +520,39 @@ class CorridorLaneDetector(LaneDetector):
         major = np.maximum((sxx + syy) / 2 + root, 0.0)
         return np.column_stack([np.cos(angle), np.sin(angle)]), np.sqrt(major / minor)
 
+    @staticmethod
+    def _wall_shadow(labels: np.ndarray, kinds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(solid, shadow)`` masks: pixels of solid borders, and every pixel straight beyond (above) one.
+        A dash in the shadow may belong to a neighbour lane; the border itself is not part of it."""
+        solid = (kinds == KIND_SOLID)[labels]
+        return solid, np.maximum.accumulate(solid[::-1], axis=0)[::-1] & ~solid
+
+    @staticmethod
+    def _behind_wall(pos: np.ndarray, cands: np.ndarray, walls: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+        """Candidates in a border's shadow that ``pos`` can only reach across that border. (Seen from inside
+        a lane its borders lean outward, so all beyond them is in their shadow. Round a corner so are the lane's
+        own dashes, but there no border lies between one dash and the next.)"""
+        solid, shadow = walls
+        h, w = solid.shape
+        at = np.round(cands).astype(int)
+        out = shadow[np.clip(at[:, 1], 0, h - 1), np.clip(at[:, 0], 0, w - 1)].copy()
+        for i in np.flatnonzero(out):
+            vec = cands[i] - pos
+            n = int(np.abs(vec).max()) - 3  # one sample per pixel, without both dashes' own ends
+            if n <= 2:
+                out[i] = False
+                continue
+            line = np.round(pos + np.linspace(0.0, 1.0, n + 4)[2:-2, None] * vec).astype(int)
+            x, y = np.clip(line[:, 0], 0, w - 2), np.clip(line[:, 1], 0, h - 1)
+            out[i] = bool((solid[y, x] | solid[y, x + 1]).any())
+        return out
+
     def _follow_dashes(self, centers: list[tuple[float, float]], used: set, labels: np.ndarray, cents: np.ndarray,
-                       accepted: np.ndarray) -> list[tuple[float, float]]:
+                       accepted: np.ndarray, walls: Optional[tuple[np.ndarray, np.ndarray]] = None,
+                       ) -> list[tuple[float, float]]:
         """Hop from dash to dash past the last traced dash (sideways lane in a bend). The first hop
-        may follow the trace or the last dash's own axis; the longest chain wins."""
+        may follow the trace or the last dash's own axis; the longest chain wins. With ``walls``
+        (``_wall_shadow``) no hop crosses a solid border into a neighbour lane."""
         ids = np.array([i for i in np.flatnonzero(accepted) if int(i) not in used], int)
         if ids.size == 0 or not centers:
             return []
@@ -541,7 +571,7 @@ class CorridorLaneDetector(LaneDetector):
             if axis @ starts[0] < 0.25:  # dash across the trace: the lane may turn either way
                 starts.append(-axis)
         free = cands[:, 1] < pos[1] + 4.0
-        chains = [[] if d[1] > 0.5 else self._hop(cands, axes, long_, free.copy(), pos, d) for d in starts]
+        chains = [[] if d[1] > 0.5 else self._hop(cands, axes, long_, free.copy(), pos, d, walls) for d in starts]
         if len(chains) == 3 and len(chains[1]) >= 2 and len(chains[2]) >= 2:
             chains = chains[:1]  # dashes both ways: a junction, don't turn
         return max(chains, key=self._chain_score)
@@ -555,7 +585,7 @@ class CorridorLaneDetector(LaneDetector):
         d = np.hypot(pts[:, None, 0] - old[None, :, 0], pts[:, None, 1] - old[None, :, 1]).min(axis=1)
         return len(chain) - float(np.mean(d)) / (0.05 * self.pw)
 
-    def _hop(self, cands, axes, long_, free, pos, direction) -> list[tuple[float, float]]:
+    def _hop(self, cands, axes, long_, free, pos, direction, walls=None) -> list[tuple[float, float]]:
         """Greedy dash-to-dash walk: max 50 deg per hop, 100 deg in total, never back to the car.
         A hop's angle may pass in the image OR on the ground: perspective makes the first dash of a
         bend look like a 60-70 deg kink although the lane turns by ~30 deg there."""
@@ -597,6 +627,8 @@ class CorridorLaneDetector(LaneDetector):
                          & ((gvec @ ginit) / gdist >= cos_total) & (gdist <= 1.1 * slope))
             ok = free & (dist >= 1.0) & (dist <= max_gap) & (vec[:, 1] <= 0.25 * dist) & (in_image | on_ground)
             cos = np.where(on_ground, np.maximum(cos, gcos), cos)
+            if walls is not None and ok.any():
+                ok[ok] = ~self._behind_wall(pos, cands[ok], walls)
             if not ok.any():
                 break
             k = int(np.argmin(np.where(ok, dist / max_gap + 2.0 * (1.0 - cos), np.inf)))
@@ -633,6 +665,55 @@ class CorridorLaneDetector(LaneDetector):
             return float(xs[0])
         slope, icpt = fit_line(rows, xs)
         return slope * float(np.clip(y_near, rows.min(), rows.max())) + icpt
+
+    def _clearances(self, trace: Trace, y_near: float) -> tuple[Optional[float], Optional[float]]:
+        """Room from the car (image centre) to the left and right border at the near row, in lane
+        half-widths; None for a border the trace does not see near the car."""
+        geo, half = self._tracker.geometry, 0.5 * self.pw
+        lane = 0.5 * (geo.hl(y_near) + geo.hr(y_near))
+        limit = geo.horizon_row + 0.35 * (y_near - geo.horizon_row)
+        out: list[Optional[float]] = []
+        for attr, sign in (("left", -1.0), ("right", 1.0)):
+            pts = [(t.row, getattr(t, attr)) for t in trace.rows if t.row >= limit and getattr(t, attr) is not None
+                   and getattr(t, attr + "_kind") != KIND_DASH][:10]
+            if len(pts) < 3 or lane <= 1.0:
+                out.append(None)
+                continue
+            slope, icpt = fit_line(np.array([p[0] for p in pts]), np.array([p[1] for p in pts]))
+            out.append(float(sign * (slope * y_near + icpt - half) / lane))
+        return out[0], out[1]
+
+    def _mat_end(self, frame: np.ndarray, sheet: np.ndarray, near: float, look: float) -> tuple[float, int]:
+        """``LaneDetection.mat_end`` and ``mat_side`` of a pink mat: the foam against the floor is a large,
+        high-contrast edge that shows the end of a straight long before the thin line across it does."""
+        H, W = frame.shape[:2]
+        top = int(math.ceil(self.y_h)) + 3
+        # Where a straight lane meets the horizon: the car's angle shifts near and far rows alike
+        ahead_x = near + (look - near) / 0.6
+        if top >= self.y0 or abs(ahead_x) > float(getattr(self.cfg, "mat_end_max_angle", 0.4)):
+            return 0.0, 0
+        band = cv2.resize(frame[top * H // self.ph:self.y0 * H // self.ph], (self.pw, 2 * (self.y0 - top)),
+                          interpolation=cv2.INTER_AREA)  # (half rows: one row is far on the ground up there)
+        hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+        far = cv2.bitwise_or(cv2.inRange(hsv, (140, 50, 60), (179, 255, 255)),
+                             cv2.inRange(hsv, (0, 50, 60), (8, 255, 255)))
+        mat = np.vstack([far, np.repeat(sheet, 2, axis=0)])
+
+        def end(x: float) -> float:
+            """Rows below the horizon where the mat ends around column ``x`` (0 = it goes on past view)."""
+            x0 = int(np.clip(x - 12, 0, self.pw - 24))
+            solid = np.count_nonzero(mat[:, x0:x0 + 24], axis=1) >= 12
+            # from the top down to the first 4 half rows of foam (farther down only the black lines interrupt it)
+            foam = np.flatnonzero(solid[:-3] & solid[1:-2] & solid[2:-1] & solid[3:])
+            first = int(foam[0]) if foam.size else len(solid)
+            return float(0.5 * first + top - self.y_h) if first else 0.0
+
+        x = self.cx * (1.0 + ahead_x)
+        ahead, left, right = end(x), end(x - 70.0), end(x + 70.0)
+        closed = (left >= ahead + 6.0) - (right >= ahead + 6.0)  # +1: floor on the left only
+        if not ahead or (left >= ahead + 6.0 and right >= ahead + 6.0):
+            return 0.0, 0
+        return self.focal / ahead / float(getattr(self.cfg, "width_slope", 4.0)), int(closed)
 
     @staticmethod
     def _along_path(path: np.ndarray, near_x: float, y_near: float, y_far: float, horizon_row: float, focal: float,
@@ -843,7 +924,13 @@ class CorridorLaneDetector(LaneDetector):
             debug["reject"] = reject
         if trace is None:
             return self._finish_lost(theme, reject, debug, t0)
-        return self._finish(trace, theme, debug, val, bh, labels, kinds, blobs, rh, W, H, t0)
+        det = self._finish(trace, theme, debug, val, bh, labels, kinds, blobs, rh, W, H, t0)
+        if self._real and theme == "pink":
+            self._mat_ends = (self._mat_ends + [self._mat_end(frame, sheet, det.lateral_offset, det.lookahead)])[-5:]
+            det.mat_end = float(np.median([m[0] for m in self._mat_ends]))
+            det.mat_side = int(np.median([m[1] for m in self._mat_ends]))
+            det.latency_ms = self.last_latency_ms = debug["latency_ms"] = (time.perf_counter() - t0) * 1000.0
+        return det
 
     def _finish_lost(self, theme, reject, debug, t0) -> LaneDetection:
         """No lane this frame. A missed frame right after a steady lane repeats the last result;
@@ -907,7 +994,8 @@ class CorridorLaneDetector(LaneDetector):
         centers = [(t.center, t.row) for t in trace.rows]
         last_dash = max((i for i, t in enumerate(trace.rows) if t.dash is not None), default=len(centers) - 1)
         used = {t.dash_label for t in trace.rows if t.dash_label}
-        chain = self._follow_dashes(centers[: last_dash + 1], used, labels, cents, accepted) if used else []
+        walls = self._wall_shadow(labels, kinds) if self._real and used else None
+        chain = self._follow_dashes(centers[: last_dash + 1], used, labels, cents, accepted, walls) if used else []
         noise = percentile_u8(bh[::2, ::2], 50)
         # (paper / foam mats only: the dark mat's borders have a kerb, not asphalt, on their outside)
         sheet_like = None if theme == "dark" else (
@@ -931,6 +1019,7 @@ class CorridorLaneDetector(LaneDetector):
         off_raw = float(np.clip((near_x - half) / half, -1.0, 1.0))
         look_raw = float(np.clip((far_x - half) / half, -1.0, 1.0))
         offset, look = self.f_offset.update(off_raw), self.f_look.update(look_raw)
+        room_l, room_r = self._clearances(trace, y_near) if self._real else (None, None)
         turn_raw, hairpin, info = self._turn_signal(sweeps, trace, look, rh)
         turn = float(np.clip(self.f_curv.update(turn_raw), -1.0, 1.0))
         held = self._hairpin_hold(turn, hairpin, offset, look)
@@ -967,7 +1056,8 @@ class CorridorLaneDetector(LaneDetector):
         debug.update(
             rows=[(t.row + self.y0, t.left, t.dash, t.right, 1.0) for t in trace.rows],
             centers=[(x, r + self.y0) for x, r in centers], chain=[(x, r + self.y0) for x, r in chain],
-            path=path_arr, sweeps=sweeps, curv_state=state, offset=offset, lookahead=look, curvature=turn,
+            shadow=walls[1] if walls else None, path=path_arr, sweeps=sweeps, curv_state=state,
+            offset=offset, lookahead=look, curvature=turn,
             offset_raw=off_raw, lookahead_raw=look_raw, curvature_raw=turn_raw, found=True, trace=trace,
             apex_q=info["apex_q"], wall_q=float(getattr(c, "wall_q", 0.6)), near=(near_x, y_near + self.y0),
             target=(far_x, far_row + self.y0), n_dash=int(np.count_nonzero(kinds == KIND_DASH)), latency_ms=lat,
@@ -996,6 +1086,8 @@ class CorridorLaneDetector(LaneDetector):
             found=True,
             theme=theme or "auto",
             curve_state=state,
+            left_clearance=room_l,
+            right_clearance=room_r,
         )
         self._last_det = det
         return det

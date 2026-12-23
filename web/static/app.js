@@ -499,7 +499,15 @@ for (const btn of document.querySelectorAll("#dpad .pad-btn")) {
   btn.addEventListener("pointercancel", release);
 }
 
-const keyMap = { w: "w", arrowup: "w", s: "s", arrowdown: "s", a: "a", arrowleft: "a", d: "d", arrowright: "d" };
+// Physical keys (event.code), not letters: they work the same with a Hebrew (or any other) keyboard layout.
+const keyMap = {
+  KeyW: "w", ArrowUp: "w", KeyS: "s", ArrowDown: "s", KeyA: "a", ArrowLeft: "a", KeyD: "d", ArrowRight: "d",
+};
+// (event.code is empty for some on-screen keyboards: the stop keys then still work by their name)
+const keyCode = (e) => e.code || { " ": "Space", Escape: "Escape" }[e.key] || "";
+const isStopKey = (e) => ["Space", "Escape"].includes(keyCode(e));
+const FASTER = ["Equal", "NumpadAdd", "BracketRight"];
+const SLOWER = ["Minus", "NumpadSubtract", "BracketLeft"];
 
 function isTyping(e) {
   const t = e.target;
@@ -510,31 +518,31 @@ function isTyping(e) {
 
 // Global shortcuts: Space / Esc = E-STOP, +/- and ]/[ = drive speed (not while typing)
 window.addEventListener("keydown", (e) => {
-  if (isTyping(e) || e.repeat && (e.key === " " || e.key === "Escape")) return;
-  if (e.key === " " || e.key === "Escape") { e.preventDefault(); triggerEstop(); return; }
+  if (isTyping(e) || e.repeat && isStopKey(e)) return;
+  if (isStopKey(e)) { e.preventDefault(); triggerEstop(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === "+" || e.key === "=" || e.key === "]") { e.preventDefault(); nudgeMax(2); return; }
-  if (e.key === "-" || e.key === "_" || e.key === "[") { e.preventDefault(); nudgeMax(-2); }
+  if (FASTER.includes(keyCode(e))) { e.preventDefault(); nudgeMax(2); return; }
+  if (SLOWER.includes(keyCode(e))) { e.preventDefault(); nudgeMax(-2); }
 });
 
 window.addEventListener("keydown", (e) => {
   if (!state || !state.manual_active) return;
   if (isTyping(e)) return;
-  const lk = e.key.toLowerCase();
-  if (lk === "x") {
+  const code = keyCode(e);
+  if (code === "KeyX") {
     e.preventDefault(); activeKeys.clear(); syncPadHighlights(); sendManualState(true); return;
   }
-  if (lk === "c") {
+  if (code === "KeyC") {
     e.preventDefault(); activeKeys.delete("a"); activeKeys.delete("d"); syncPadHighlights(); sendManualState(true); return;
   }
-  const mapped = keyMap[lk];
+  const mapped = keyMap[code];
   if (mapped) {
     e.preventDefault();
     if (!activeKeys.has(mapped)) { activeKeys.add(mapped); syncPadHighlights(); sendManualState(true); }
   }
 });
 window.addEventListener("keyup", (e) => {
-  const mapped = keyMap[e.key.toLowerCase()];
+  const mapped = keyMap[keyCode(e)];
   if (mapped && activeKeys.has(mapped)) { activeKeys.delete(mapped); syncPadHighlights(); sendManualState(true); }
 });
 window.addEventListener("blur", () => {

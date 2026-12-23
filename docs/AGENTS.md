@@ -687,3 +687,84 @@ The plugged-in stress run predates the last vision edit; compared on the same po
 5. Start on a straight, on the dashes, *Record* on. Keep a thumb on E-STOP. Raise the max speed by 2 only after clean laps.
 
 Checks: `python -m src.benchmark.real_car_check --real-course` and `python -m src.benchmark.live_stress --duration 25`.
+
+
+## 16. Final polish (2026-12-22/23, dev-ran): verified offline only, NOT yet driven on the car
+
+### What was wrong (recordings `20261222_2055..2104` + the bird's-eye videos)
+After a right turn the car stayed on the left border of the straight and swung further left before the next right turn. The driver
+did this on purpose: a permanent outside line (`live_r_loop_outside` 0.28) plus an ungated outside swing, with the near offset
+counting only 10 %. All fixes below act only with the real-car preset; the simulator's car drives exactly as before.
+
+### What changed
+1. **Straights: the middle of the lane.** `live_r_loop_outside: 0`, `live_r_near_weight: 0.35`, gain reduced with speed on straights.
+   After a corner the car first comes back in (`live_r_recenter_*`).
+2. **Outside setup only when it is safe:** the outer border must be seen, at least 0.3 half-lanes away; at most 50 % wheel
+   (never below 25); not from the outside line outward; at once 0 when the border is lost. Between the left bend and the
+   second hairpin there is no room to swing twice: there the line is held (`live_r_approach_keep`).
+3. **Corner timing from the mat's end.** Every straight ends 2.5-4.5 lane widths before a hard corner, and the foam/floor edge is
+   visible long before the thin line across it (`LaneDetection.mat_end`, `mat_side`). Full lock when the end is 2.2 lane widths away.
+4. **No fighting in a turn:** cutting inside with room left does not steer against the turn; no full lock into a border right beside the
+   car; a turn seen while still wide is postponed, not forgotten; one noisy frame no longer ends a held turn.
+5. **Wall mask** (`_wall_shadow`, `_behind_wall`): the dash chain never crosses a solid border into a neighbour lane. The corner search
+   (`sweeps`) does not use the mask. The debug view dims the masked area.
+6. **Manual keys** use the physical key (`event.code`): WASD works with a Hebrew layout.
+
+### Measured (offline)
+Wheel on recorded frames, before -> now (50 = straight, 100 = full right):
+
+| Situation | Frame | Before | Now |
+|---|---|---|---|
+| After a corner, on the left border | 205534 f700 / f1020 | 26 / 52 | 75 / 100 |
+| | 205841 f780 | 48 | 83 |
+| | 210314 f280 | 55 | 100 |
+| | 210400 f800 | 55 | 91 |
+| Right corner ahead, already on the left border | 205534 f1380 | 15 | 100 |
+| | 210400 f920 | 47 | 100 |
+| | 210314 f640 | 24 | 76 |
+| Right corner ahead, in the middle | 205534 f40-160, then f200 | 38-51, 0; 100 | 25; 100 |
+| | 210400 f160-200, then f220 | 46-59; 100 | 25; 100 |
+| | 143646 f30-50, then f54 | 26-0; 40 | 25; 89 |
+| | 144219 f440-488, then f504 | 0-36; 100 | 25; 100 |
+| Wheel at 0-2 %, all frames | 205534 / 205841 / 210008 | 10.5 / 23.1 / 15.0 % | 7.6 / 19.9 / 11.7 % |
+| | 210314 / 210400 | 25.7 / 6.0 % | 21.8 / 0.7 % |
+| | 143646 / 144219 | 9.2 / 7.4 % | 0 / 0 % |
+
+`210314 f424-560` steers full left before and now, and that is right: the car's own lane bends left there (checked by eye).
+
+Emulated car on the measured course, 38 s, 148-152 (margin = distance to the lane border at mat scale):
+
+| Car | Seeds | Section 15 code | Now |
+|---|---|---|---|
+| Measured car, trim -8 | 42, 1-11 (gate) | 8/12 clean | **12/12**, 12 laps, margin 4.3-10.4 mm |
+| Measured car, trim -5 (the default) | 42, 1-11 | - | 12/12, margin 0.6-10.9 mm |
+| Measured car, trim -8 | 12-25 (unseen) | - | 13/14 |
+| Car pulling right less (0.10, not 0.16), trim -5 | 42, 1-11 | **11/12** | **8/12** (seeds 12-25: 10/14) |
+
+| Other checks | Result |
+|---|---|
+| `live_stress --duration 25`, plugged in, 3 runs | vision 4.65-4.72 ms mean, 0 skipped, 1:1 frames (section 15 code: 4.3-4.5 ms) |
+| Simulator 3 x 3, actuation lag 1 and 7 | 18/18: 0 violations, every run finishes at least a lap (16.9-20.5 m in 40 s, so no long stop) |
+| `real_car_check` (generic, delays 0 / 6 / 8) | 18/18 clean |
+| Simulator car against the code before section 15, 9 pairs, lag 7 | identical (differences below 1e-14) |
+| `pytest` | 165 passed |
+
+### Not met / open
+- **The outside setup is larger than the 0.22-0.32 half-lanes first asked for.** The car's right circle (about 14 cm) needs an entry
+  about 0.65-0.75 half-lanes outside to get round a hairpin. With less it leaves the lane.
+- **Sensitive to the turning circle.** With an outer wheel angle only a little smaller (last row above) the car runs wide in the hairpins,
+  more often than with the section 15 code, which always kept outside. If the real car runs wide there: set
+  `control.live_r_approach_outside: 0.8` and `live_r_approach_counter_outside: 0.9` (that car: 22/26 instead of 18/26; the measured
+  car: 10/12 instead of 12/12). The real cure is more servo travel, see section 15.
+- One earlier stress run read 5.03 ms: the 5 ms limit holds on mains power with little else running, with 0.3 ms to spare.
+- In 1 of 26 runs of the measured car a badly angled corner exit makes the car lock too early and leave the lane at the first hairpin.
+
+### Race-day checklist
+1. Laptop on mains power, other programs closed. Fresh car battery. Connect to the car's Wi-Fi.
+2. `.venv\Scripts\python.exe -m src.cli web`, open the printed address.
+3. *Live RC Car*, *Mock hardware* off, driver *racing*, reverse recovery off, speed window 148-152 (0x94-0x98).
+4. *Gentle Forward* on a straight: it must run straight. Else change the steering trim by 1-2 (default -5; more negative = more left).
+5. Manual drive: W / A / S / D and Space (stop) must react.
+6. Full right lock, one circle: the radius should be about 14 cm. Larger: see "Sensitive to the turning circle".
+7. Start in the middle of a straight, *Record* on, a thumb on E-STOP. One slow lap first. Raise the max speed by 1-2 only after clean laps.
+8. Keep the bundle in `runs/` of every run, also of the bad ones.
