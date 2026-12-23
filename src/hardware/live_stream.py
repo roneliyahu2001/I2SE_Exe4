@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 
 from src.interfaces import FramePacket, FrameSource
+from src.realtime import boost_child
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,7 @@ class FFmpegPipeVideoSource(_LatestFrameSource):
             bufsize=0,
             **_detached_popen_kwargs(),
         )
+        boost_child(self._proc)
         self._stderr_thread = threading.Thread(target=self._stderr_loop, name="ffmpeg-stderr", daemon=True)
         self._stderr_thread.start()
 

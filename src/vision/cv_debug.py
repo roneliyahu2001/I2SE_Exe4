@@ -67,6 +67,10 @@ def render_cv_debug(state: Optional[dict[str, Any]], out_w: int = 320, out_h: in
         m = (labels > 0) & (np.asarray(kinds)[lab] > 0)
         img[m] = colored[m]
 
+    shadow = state.get("shadow")
+    if shadow is not None and shadow.shape == img.shape[:2]:  # beyond a solid border: dimmed
+        img[shadow] = img[shadow] // 2
+
     def p(x: float, y: float) -> tuple[int, int]:
         return int(round(x)), int(round(y - roi_y0))
 

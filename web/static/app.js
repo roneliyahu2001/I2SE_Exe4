@@ -134,8 +134,8 @@ async function loadOptions() {
   }
   $("trimOut").textContent = Number(cal.steering_trim).toFixed(1);
   $("roiChk").checked = cal.show_roi_frame !== false;
-  if (st.autonomous_speed) showSpeed(st.autonomous_speed, true);
   if (st.throttle_range) showThrottle(st.throttle_range);
+  if (cal.manual_power_pct != null) { $("manualSpeed").value = cal.manual_power_pct; showManualPower(); }
   if (st.autonomy) $("stackSel").value = st.autonomy.stack;
 }
 
@@ -150,49 +150,46 @@ $("stackSel").addEventListener("change", async (e) => {
   catch (err) { msg(err.message, true); }
   const st = await api("/api/status");
   $("stackSel").value = st.autonomy.stack;
-  showSpeed(st.autonomous_speed, true);
 });
 
-// ---- live throttle byte window ----
-function showThrottle(t) {
-  $("thrMin").textContent = t.min_hex; $("thrMax").textContent = t.max_hex;
-  $("cal_throttle_min_move_byte").value = t.min_byte;  // keep the calibration form in step
-  $("cal_throttle_max_byte").value = t.max_byte;
-}
-for (const b of document.querySelectorAll("[data-thr]")) b.addEventListener("click", async () => {
-  try {
-    showThrottle(await api("/api/throttle", "POST", { [`${b.dataset.thr}_delta`]: parseInt(b.dataset.step, 10) }));
-    showSpeed(await api("/api/autonomous/speed"), true);
-  } catch (e) { msg(e.message, true); }
-});
+// ---- speed: % of motor power, 0 % = stop byte 0x80, 100 % = 0xFF ----
+const powerOf = (b) => ((b - 128) / 127) * 100;
+const byteOf = (p) => Math.round(128 + (p / 100) * 127);
+const powerLabel = (b) => `${Math.round(powerOf(b))}% · 0x${b.toString(16).toUpperCase()}`;
 
-// ---- autonomous speed dial (live) ----
-let spdDragging = false;
-let spdTimer = null;
-function showSpeed(sp, syncSlider) {
-  if (!spdDragging) $("spdScale").textContent = Math.round(sp.scale);
-  $("spdTop").textContent = sp.effective_max_speed.toFixed(0);
-  $("spdByte").textContent = `${sp.throttle_ceiling_hex} (${sp.throttle_ceiling_byte})`;
-  if (syncSlider && !spdDragging) $("spdSlider").value = sp.scale;
-  const presets = sp.presets || {};
-  for (const b of document.querySelectorAll("[data-preset]")) {
-    b.classList.toggle("active", Math.abs((presets[b.dataset.preset] ?? -1) - sp.scale) < 0.5);
-  }
+// autonomous: one window, min = tightest corners, max = straights (live, also mid-race)
+let thrTimer = null;
+let thrPending = null;  // the user's latest values until the server confirms them (status refreshes wait)
+function showThrottle(t, confirmed = false) {
+  if (thrPending && !confirmed) return;
+  $("spdMin").value = t.min_byte; $("spdMax").value = t.max_byte;
+  $("spdMinOut").textContent = powerLabel(t.min_byte);
+  $("spdMaxOut").textContent = powerLabel(t.max_byte);
 }
-async function setSpeed(body) {
-  try { showSpeed(await api("/api/autonomous/speed", "POST", body), true); }
-  catch (e) { msg(e.message, true); }
+function sendThrottle(lo, hi) {
+  thrPending = { min_byte: lo, max_byte: hi };
+  clearTimeout(thrTimer);  // one request per ~80 ms while dragging
+  thrTimer = setTimeout(async () => {
+    const sent = thrPending;
+    try {
+      const t = await api("/api/throttle", "POST", sent);
+      if (thrPending === sent) { thrPending = null; showThrottle(t, true); }
+    } catch (e) { thrPending = null; msg(e.message, true); }
+  }, 80);
 }
-$("spdMinus").addEventListener("click", () => setSpeed({ delta: -1 }));
-$("spdPlus").addEventListener("click", () => setSpeed({ delta: 1 }));
-for (const b of document.querySelectorAll("[data-preset]")) b.addEventListener("click", () => setSpeed({ preset: b.dataset.preset }));
-$("spdSlider").addEventListener("input", (e) => {
-  spdDragging = true;
-  $("spdScale").textContent = e.target.value;
-  clearTimeout(spdTimer);  // light debounce while dragging: one request per ~80 ms
-  spdTimer = setTimeout(() => setSpeed({ scale: parseFloat(e.target.value) }), 80);
-});
-$("spdSlider").addEventListener("change", (e) => { spdDragging = false; setSpeed({ scale: parseFloat(e.target.value) }); });
+function onThrottleInput(moved) {
+  let lo = +$("spdMin").value, hi = +$("spdMax").value;
+  if (lo > hi) { if (moved === "min") hi = lo; else lo = hi; }  // min never above max
+  $("spdMin").value = lo; $("spdMax").value = hi;
+  $("spdMinOut").textContent = powerLabel(lo); $("spdMaxOut").textContent = powerLabel(hi);
+  sendThrottle(lo, hi);
+}
+$("spdMin").addEventListener("input", () => onThrottleInput("min"));
+$("spdMax").addEventListener("input", () => onThrottleInput("max"));
+function nudgeMax(step) {
+  $("spdMax").value = Math.min(255, Math.max(+$("spdMin").value, +$("spdMax").value + step));
+  onThrottleInput("max");
+}
 $("roiChk").addEventListener("change", async (e) => {
   try { await api("/api/view/roi", "POST", { show: e.target.checked }); } catch (err) { msg(err.message, true); }
 });
@@ -233,6 +230,7 @@ function renderLive(lv) {
   if (lv.skipped != null) diag.push(`skipped ${lv.skipped}`);
   if (lv.post_backlog) diag.push(`post q ${lv.post_backlog}`);
   $("mDiag").textContent = diag.join(" · ");
+  $("powerWarn").classList.toggle("hidden", !(lv.power && lv.power.on_battery));
   // steering wheel: 0% = -135 deg, 50% = 0, 100% = +135 deg
   const w = Math.max(0, Math.min(100, Number(lv.wheel)));
   $("wheelRot").style.transform = `rotate(${((w - 50) / 50) * 135}deg)`;
@@ -247,10 +245,6 @@ function renderLive(lv) {
   $("aSpeedNum").textContent = `${Math.round(sp)}%`;
   $("aSpeed").textContent = `${sp.toFixed(1)}%`;
   $("aSpeedHex").textContent = lv.throttle_hex || "";
-  if (!spdDragging && lv.speed_scale != null && document.activeElement !== $("spdSlider")) {
-    $("spdScale").textContent = Math.round(lv.speed_scale);
-    $("spdSlider").value = lv.speed_scale;
-  }
 }
 
 let telWs = null, telFails = 0, telPoll = null;
@@ -268,7 +262,7 @@ function startTelemetry() {
 }
 
 function render(st) {
-  if (st.autonomous_speed) showSpeed(st.autonomous_speed, true);
+  if (st.throttle_range) showThrottle(st.throttle_range);
   state = st;
   const t = st.telemetry;
   const live = st.mode === "live";
@@ -284,6 +278,10 @@ function render(st) {
   $("start").disabled = (st.running && !st.manual_active) || st.estop_latched;
   $("stop").disabled = !st.running || st.manual_active;
   $("manualStart").disabled = busy;
+  // the driver can only change while the car stands still (the server refuses it mid-race)
+  $("stackSel").disabled = st.running;
+  $("stackSel").title = st.running ? "Stop the race to change the driver" : "";
+  $("stackHint").hidden = !st.running;
   $("manualStop").disabled = !st.manual_active;
   $("dpad").classList.toggle("disabled", !st.manual_active);
   const mb = $("manualBadge");
@@ -353,8 +351,7 @@ function calPayload() {
     polarity_mode: $("cal_polarity_mode").value,
     invert_steering: $("cal_invert_steering").checked,
     steering_trim: parseFloat($("cal_steering_trim").value),
-    throttle_min_move_byte: parseInt($("cal_throttle_min_move_byte").value, 10),
-    throttle_max_byte: parseInt($("cal_throttle_max_byte").value, 10),
+    manual_power_pct: parseFloat($("manualSpeed").value),
     reverse_recovery_enabled: $("cal_reverse_recovery_enabled").checked,
   };
 }
@@ -430,7 +427,7 @@ const activeKeys = new Set();
 let lastManualSent = "";
 
 function computeManualCmd() {
-  const speedPct = parseFloat($("manualSpeed").value) || 55;
+  const speedPct = parseFloat($("manualSpeed").value) || 0;  // % of motor power
   let wheel = 50.0;
   if (activeKeys.has("a") && !activeKeys.has("d")) wheel = 12.0;
   else if (activeKeys.has("d") && !activeKeys.has("a")) wheel = 88.0;
@@ -456,9 +453,13 @@ async function sendManualState(force = false) {
 }
 
 $("carCheck").addEventListener("click", checkCar);
-$("manualSpeed").addEventListener("input", (e) => {
-  $("manualSpeedOut").textContent = e.target.value;
+function showManualPower() { $("manualSpeedOut").textContent = powerLabel(byteOf(+$("manualSpeed").value)); }
+$("manualSpeed").addEventListener("input", () => {
+  showManualPower();
   if (activeKeys.size > 0) sendManualState(true);
+});
+$("manualSpeed").addEventListener("change", async (e) => {  // remembered by the server (and by Save Config)
+  try { await api("/api/calibration", "POST", { manual_power_pct: parseFloat(e.target.value) }); } catch (err) { msg(err.message, true); }
 });
 $("manualStart").addEventListener("click", async () => {
   try {
@@ -498,7 +499,15 @@ for (const btn of document.querySelectorAll("#dpad .pad-btn")) {
   btn.addEventListener("pointercancel", release);
 }
 
-const keyMap = { w: "w", arrowup: "w", s: "s", arrowdown: "s", a: "a", arrowleft: "a", d: "d", arrowright: "d" };
+// Physical keys (event.code), not letters: they work the same with a Hebrew (or any other) keyboard layout.
+const keyMap = {
+  KeyW: "w", ArrowUp: "w", KeyS: "s", ArrowDown: "s", KeyA: "a", ArrowLeft: "a", KeyD: "d", ArrowRight: "d",
+};
+// (event.code is empty for some on-screen keyboards: the stop keys then still work by their name)
+const keyCode = (e) => e.code || { " ": "Space", Escape: "Escape" }[e.key] || "";
+const isStopKey = (e) => ["Space", "Escape"].includes(keyCode(e));
+const FASTER = ["Equal", "NumpadAdd", "BracketRight"];
+const SLOWER = ["Minus", "NumpadSubtract", "BracketLeft"];
 
 function isTyping(e) {
   const t = e.target;
@@ -509,31 +518,31 @@ function isTyping(e) {
 
 // Global shortcuts: Space / Esc = E-STOP, +/- and ]/[ = drive speed (not while typing)
 window.addEventListener("keydown", (e) => {
-  if (isTyping(e) || e.repeat && (e.key === " " || e.key === "Escape")) return;
-  if (e.key === " " || e.key === "Escape") { e.preventDefault(); triggerEstop(); return; }
+  if (isTyping(e) || e.repeat && isStopKey(e)) return;
+  if (isStopKey(e)) { e.preventDefault(); triggerEstop(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === "+" || e.key === "=" || e.key === "]") { e.preventDefault(); setSpeed({ delta: 5 }); return; }
-  if (e.key === "-" || e.key === "_" || e.key === "[") { e.preventDefault(); setSpeed({ delta: -5 }); }
+  if (FASTER.includes(keyCode(e))) { e.preventDefault(); nudgeMax(2); return; }
+  if (SLOWER.includes(keyCode(e))) { e.preventDefault(); nudgeMax(-2); }
 });
 
 window.addEventListener("keydown", (e) => {
   if (!state || !state.manual_active) return;
   if (isTyping(e)) return;
-  const lk = e.key.toLowerCase();
-  if (lk === "x") {
+  const code = keyCode(e);
+  if (code === "KeyX") {
     e.preventDefault(); activeKeys.clear(); syncPadHighlights(); sendManualState(true); return;
   }
-  if (lk === "c") {
+  if (code === "KeyC") {
     e.preventDefault(); activeKeys.delete("a"); activeKeys.delete("d"); syncPadHighlights(); sendManualState(true); return;
   }
-  const mapped = keyMap[lk];
+  const mapped = keyMap[code];
   if (mapped) {
     e.preventDefault();
     if (!activeKeys.has(mapped)) { activeKeys.add(mapped); syncPadHighlights(); sendManualState(true); }
   }
 });
 window.addEventListener("keyup", (e) => {
-  const mapped = keyMap[e.key.toLowerCase()];
+  const mapped = keyMap[keyCode(e)];
   if (mapped && activeKeys.has(mapped)) { activeKeys.delete(mapped); syncPadHighlights(); sendManualState(true); }
 });
 window.addEventListener("blur", () => {

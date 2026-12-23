@@ -6,8 +6,9 @@ Control thread (hot path), per frame and nothing else:
 
 Overlay rendering, MP4/CSV logging and UI updates run on a ``_PostProcessor`` worker. In live
 mode (``async_post``) its queue is unbounded so the control thread never waits; under backlog it
-reuses the previous overlay instead of re-rendering, yet still logs EVERY frame to original.mp4,
-overlay.mp4, telemetry.csv and diagnostics.csv so the bundle stays frame-synchronized.
+reuses the previous overlay for at most ``MAX_OVERLAY_AGE_S`` instead of re-rendering, yet still logs
+EVERY frame to original.mp4, overlay.mp4, telemetry.csv and diagnostics.csv so the bundle stays
+frame-synchronized. Live mode measures the time between frames; offline modes use the source FPS.
 """
 
 from __future__ import annotations
@@ -37,6 +38,12 @@ from src.recording.overlay_and_recorder import (
     RecordingMetadata,
     render_hud_overlay,
 )
+from src.recording.video_writer import MAX_WIDTH
+from src.realtime import boost_process, boost_thread
+
+MAX_OVERLAY_AGE_S = 0.2   # an overlay is never reused longer than this: the view cannot freeze
+MAX_LIVE_DT_S = 0.2       # controller time step limits in live mode (stalls are not driven time)
+MIN_LIVE_DT_S = 0.01
 
 
 @dataclass
@@ -104,6 +111,7 @@ class _PostProcessor:
         self.post_times_ms: list[float] = []
         self._last_overlay: Optional[np.ndarray] = None
         self._last_redraw = -1e9
+        self._last_render = -1e9
         self._error: list[BaseException] = []
         self._closed = False
         self._q: "queue.Queue[Optional[tuple]]" = queue.Queue(maxsize=max(0, int(max_queue)))
@@ -163,13 +171,14 @@ class _PostProcessor:
             self.reuse_overlays
             and self._last_overlay is not None
             and self._q.qsize() >= self.max_backlog
+            and t0 - self._last_render < MAX_OVERLAY_AGE_S
         )
         if reuse:
             overlay = self._last_overlay
             self.overlays_reused += 1
         else:
             overlay = self.render_fn(packet, detection, command, hud, stats)
-            self._last_overlay = overlay
+            self._last_overlay, self._last_render = overlay, t0
             self.overlays_rendered += 1
         if self.recorder is not None:
             self.recorder.write(packet, overlay, command)  # every frame, reused overlay or not
@@ -287,6 +296,7 @@ class AutonomousPipeline:
             show_roi=bool(getattr(self.config.recording, "show_roi_frame", True)),
             vision_config=self.config.vision,
             diag_lines=live_diag_lines(hud, stats) if self.async_post else None,
+            max_width=MAX_WIDTH,
         )
 
     def _set_metrics(self, row: dict) -> None:
@@ -349,7 +359,11 @@ class AutonomousPipeline:
                 max_redraw_hz=self.max_redraw_hz if self.async_post else 0.0,
             )
 
-            dt = 1.0 / max(1.0, self.source.fps)
+            nominal_dt = dt = 1.0 / max(1.0, self.source.fps)
+            prev_received = 0.0
+            if self.async_post:
+                boost_process()
+                boost_thread()
             speed_hint = getattr(self.detector, "set_speed_hint", None)
             last_speed = 0.0
             send = self.actuator.send
@@ -365,6 +379,11 @@ class AutonomousPipeline:
 
                 if max_duration_sec is not None and packet.timestamp_sec >= max_duration_sec:
                     break
+
+                if self.async_post:  # the camera slows down and skips: count the time that really passed
+                    gap = packet.received - prev_received if prev_received else nominal_dt
+                    dt = min(MAX_LIVE_DT_S, max(MIN_LIVE_DT_S, gap))
+                    prev_received = packet.received
 
                 # ---- hot path: vision -> control -> UDP out ------------------------------
                 t0 = time.perf_counter()

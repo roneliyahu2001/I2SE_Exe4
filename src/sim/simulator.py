@@ -164,7 +164,9 @@ class FPVSimulator(FrameSource, CarActuator):
             self._step_physics(1.0 / max(1.0, self.cfg.fps))
 
         # Render pure FPV camera image (zero ground-truth hints!)
-        frame = self.renderer.render(self._x, self._y, self._yaw, self._speed_mps)
+        fwd = self.cfg.camera_forward_m  # the pose is the rear axle, where the car pivots
+        frame = self.renderer.render(self._x + fwd * math.cos(self._yaw), self._y + fwd * math.sin(self._yaw),
+                                     self._yaw, self._speed_mps)
         pkt = FramePacket(
             frame=frame,
             frame_index=self._frame_idx,

@@ -104,9 +104,6 @@ details[open] > summary { margin-bottom: 8px; }
 /* ---- buttons ---- */
 .roi-toggle { margin-top: 8px; font-size: 13px; align-items: center; }
 .roi-toggle small { margin-left: 4px; }
-.sd-row { display: flex; align-items: center; gap: 10px; margin: 4px 0 8px; }
-.sd-row input[type=range] { flex: 1; accent-color: var(--yellow); height: 28px; }
-.sd-btn { min-width: 44px; min-height: 40px; font-size: 22px; line-height: 1; padding: 0 10px; }
 .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .row.opts { justify-content: space-between; align-items: center; }
 .btn { flex: 1; padding: 12px 10px; border-radius: 12px; border: 1px solid var(--line); background: #232a36;
@@ -171,12 +168,6 @@ details[open] > summary { margin-bottom: 8px; }
 .gauge-arc { stroke: var(--green); transition: stroke-dasharray 90ms linear, stroke 150ms; }
 .gauge-num { fill: var(--text); font-size: 22px; font-weight: 800; text-anchor: middle; font-variant-numeric: tabular-nums; }
 .gauge-lbl { fill: var(--muted); font-size: 9px; font-weight: 700; letter-spacing: .14em; text-anchor: middle; }
-.sd-pct { font-size: 20px; color: var(--yellow); font-variant-numeric: tabular-nums; }
-.presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 4px 0 8px; }
-.preset { padding: 8px 2px; font-size: 13px; line-height: 1.15; }
-.preset small { display: block; font-size: 11px; color: var(--muted); font-weight: 600; }
-.preset.active { background: #3a2f05; border-color: var(--yellow); color: var(--yellow); }
-.preset.active small { color: var(--yellow); }
 
 @media (min-width: 720px) {
   main { padding: 16px; gap: 14px; }
@@ -191,6 +182,7 @@ details[open] > summary { margin-bottom: 8px; }
 .cv-wrap { margin-bottom: 10px; }
 .cv-wrap canvas, .cv-wrap img { display: block; width: 100%; aspect-ratio: 2 / 1; border-radius: 8px; background: #121620; }
 .cv-driver { display: block; font-size: 0.85rem; }
-.thr-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.thr-row span { flex: 1; font-size: 0.85rem; }
-.thr-row b { min-width: 3.2em; text-align: center; }
+
+.spd { display: block; margin: 6px 0; font-size: 0.85rem; }
+.spd b { float: right; color: var(--yellow); font-variant-numeric: tabular-nums; }
+.spd input[type=range] { width: 100%; accent-color: var(--yellow); height: 28px; }

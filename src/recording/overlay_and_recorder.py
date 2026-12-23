@@ -1,13 +1,13 @@
 """HUD overlay renderer and synchronized race bundle recorder.
 
 Every run produces a synchronized bundle:
-  1. original.mp4   -- raw unmodified frames (QuickTime/browser-playable H.264 avc1)
+  1. original.mp4   -- camera frames without overlay (H.264, playable on phones / macOS / Windows)
   2. overlay.mp4    -- annotated frames with YELLOW lane centerline + Wheel/Speed HUD
   3. telemetry.csv  -- exact columns `time,frame,wheel,speed` (1 row per video frame at exact FPS)
   (+ diagnostics.csv -- per-frame stage timings & stream freshness, written by the pipeline)
 
-``RaceRecorder.write()`` only enqueues: both MP4 encoders and the CSV run on the recorder's own
-background writer thread, in submission order, so all files stay frame-synchronized.
+``RaceRecorder.write()`` only enqueues: the recorder's writer thread feeds the CSV and two ffmpeg encoder
+processes in submission order, so all files stay frame-synchronized. Without ffmpeg OpenCV encodes.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import csv
 import queue
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -26,38 +26,27 @@ import numpy as np
 
 from src.config import RecordingConfig, VisionConfig, resolve_repo_path
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
+from src.recording.video_writer import H264PipeWriter, ffmpeg_available, fit_frame, output_size
 
 # Cache the first working codec per preference tuple so FFmpeg never spams errors on retries
 _WORKING_CODEC_CACHE: dict[tuple[str, ...], str] = {}
 
 
 def _smooth_curve(points: list[tuple[int, int]], samples: int = 40) -> np.ndarray:
-    """Fit a smooth quadratic/linear curve x(y) through lane points to eliminate jagged polylines."""
+    """Evenly resampled, lightly smoothed polyline along the points (follows hairpins that bend back)."""
     if len(points) < 3:
         return np.array(points, dtype=np.int32).reshape((-1, 1, 2))
     arr = np.asarray(points, dtype=np.float64)
-    # Sort bottom-to-top by y (descending) and deduplicate y values
-    order = np.argsort(-arr[:, 1])
-    arr = arr[order]
-    ys = arr[:, 1]
-    xs = arr[:, 0]
-    y_min, y_max = float(np.min(ys)), float(np.max(ys))
-    if y_max - y_min < 6.0:
+    step = np.hypot(*np.diff(arr, axis=0).T)
+    arr, step = arr[np.r_[True, step > 0]], step[step > 0]
+    if len(arr) < 3:
         return np.round(arr).astype(np.int32).reshape((-1, 1, 2))
-
-    deg = 2 if len(arr) >= 4 else 1
-    try:
-        coeffs = np.polyfit(ys, xs, deg)
-        y_grid = np.linspace(y_max, y_min, samples)
-        x_grid = np.polyval(coeffs, y_grid)
-        # Keep fitted curve within reasonable bounds of observed points
-        x_lo = float(np.min(xs)) - 20.0
-        x_hi = float(np.max(xs)) + 20.0
-        x_grid = np.clip(x_grid, x_lo, x_hi)
-        pts = np.column_stack([np.round(x_grid), np.round(y_grid)]).astype(np.int32)
-        return pts.reshape((-1, 1, 2))
-    except (np.linalg.LinAlgError, ValueError):
-        return np.round(arr).astype(np.int32).reshape((-1, 1, 2))
+    s = np.r_[0.0, np.cumsum(step)]
+    grid = np.linspace(0.0, s[-1], samples)
+    pts = np.column_stack([np.interp(grid, s, arr[:, 0]), np.interp(grid, s, arr[:, 1])])
+    pad = np.vstack([2 * pts[0] - pts[2:0:-1], pts, 2 * pts[-1] - pts[-2:-4:-1]])  # mirrored ends stay put
+    out = (pad[:-4] + 2 * pad[1:-3] + 3 * pad[2:-2] + 2 * pad[3:-1] + pad[4:]) / 9.0
+    return np.round(out).astype(np.int32).reshape((-1, 1, 2))
 
 
 def _drop_edge_pinned(points: list[tuple[int, int]], w: int, margin: int = 4) -> list[tuple[int, int]]:
@@ -185,15 +174,34 @@ def render_hud_overlay(
     show_roi: bool = True,
     vision_config: VisionConfig | None = None,
     diag_lines: Optional[Sequence[str]] = None,
+    max_width: Optional[int] = None,
 ) -> np.ndarray:
     """Render yellow centerline, subtle lane boundaries, and Wheel/Speed HUD onto a copy of frame.
 
     ``show_roi`` draws the exact region the detector analyses (ROI crop band from
     ``vision_config`` + IPM trapezoid) and lightly dims everything it ignores.
     ``diag_lines`` (live mode) are drawn bottom-left: PC latency, stream FPS, frame age, decoder.
+    ``max_width`` renders a smaller overlay (cheaper; the recording and the phone are smaller anyway).
     """
     cfg = config or RecordingConfig()
-    out = frame.copy()
+    if max_width is not None and frame.shape[1] > max_width:
+        fw, fh = frame.shape[1], frame.shape[0]
+        out = fit_frame(frame, output_size((fw, fh), max_width))
+        kx, ky = out.shape[1] / fw, out.shape[0] / fh
+
+        def fit(pts: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+            return [(int(round(x * kx)), int(round(y * ky))) for x, y in pts]
+
+        target = detection.target_point
+        detection = replace(
+            detection,
+            centerline_points=fit(detection.centerline_points),
+            left_boundary_points=fit(detection.left_boundary_points),
+            right_boundary_points=fit(detection.right_boundary_points),
+            target_point=None if target is None else fit([target])[0],
+        )
+    else:
+        out = frame.copy()
     h, w = out.shape[:2]
     scale = max(0.55, min(2.6, w / 848.0))  # HUD grows with resolution (crisp on 1080p too)
     if show_roi:
@@ -431,7 +439,7 @@ class RaceRecorder:
     ) -> None:
         self.cfg = config or RecordingConfig()
         self.fps = float(fps) if fps > 0 else 25.0
-        self.frame_size = (int(frame_size[0]), int(frame_size[1]))
+        self.frame_size = output_size(frame_size)
 
         if output_dir is not None:
             self.bundle_dir = Path(output_dir)
@@ -464,7 +472,13 @@ class RaceRecorder:
 
     def _open_writer(
         self, path: Path, forced_codec: Optional[str] = None
-    ) -> tuple[cv2.VideoWriter, str]:
+    ) -> tuple[Any, str]:
+        if forced_codec in (None, H264PipeWriter.codec) and ffmpeg_available():
+            try:
+                return H264PipeWriter(path, self.fps, self.frame_size), H264PipeWriter.codec
+            except OSError:
+                if forced_codec:
+                    raise
         if forced_codec:
             codecs = [forced_codec]
         else:
@@ -507,7 +521,6 @@ class RaceRecorder:
         self._q.put((packet.frame, overlay_frame, float(command.wheel), float(command.speed), index))
 
     def _writer_loop(self) -> None:
-        w, h = self.frame_size
         while True:
             item = self._q.get()
             if item is None:
@@ -516,12 +529,8 @@ class RaceRecorder:
                 continue  # keep draining so write()/close() never block forever
             orig, over, wheel, speed, index = item
             try:
-                if orig.shape[1] != w or orig.shape[0] != h:
-                    orig = cv2.resize(orig, (w, h))
-                if over.shape[1] != w or over.shape[0] != h:
-                    over = cv2.resize(over, (w, h))
-                self._orig_writer.write(orig)
-                self._over_writer.write(over)
+                self._orig_writer.write(fit_frame(orig, self.frame_size))
+                self._over_writer.write(fit_frame(over, self.frame_size))
                 # Exact frame-rate-aligned timestamp (1 row per frame, zero drift/drops)
                 self._csv_writer.writerow([f"{index / self.fps:.6f}", index, f"{wheel:.2f}", f"{speed:.2f}"])
             except BaseException as exc:  # noqa: BLE001
@@ -536,10 +545,11 @@ class RaceRecorder:
             self._closed = True
             self._q.put(None)  # drain every queued frame, then stop
             self._writer_thread.join()
-            self._orig_writer.release()
-            self._over_writer.release()
-            self._csv_file.flush()
-            self._csv_file.close()
+            for close in (self._orig_writer.release, self._over_writer.release, self._csv_file.close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 - close the other files, then report
+                    self._writer_error.append(exc)
             if self._writer_error:
                 raise self._writer_error[0]
 

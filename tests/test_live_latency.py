@@ -386,6 +386,9 @@ def test_udp_keepalive_20hz_and_deadman_stop_with_real_heartbeat() -> None:
     drive_pkt = command_to_packet(drive, cfg)
     ad.start()
     try:
+        ready = time.monotonic() + 1.0  # (on a busy PC the heartbeat thread may start later than the first command)
+        while not tr.snapshot() and time.monotonic() < ready:
+            time.sleep(0.001)
         # Fresh identical commands every 10 ms for 0.5 s: ~1 immediate + ~10 keep-alives (20 Hz)
         t_end = time.monotonic() + 0.5
         while time.monotonic() < t_end:
