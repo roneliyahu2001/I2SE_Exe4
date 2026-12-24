@@ -13,7 +13,7 @@ This document defines the functional, non-functional, interface, safety, and acc
 
 ### 1.2 Operating Modes
 The software MUST execute one unified control loop across three interchangeable modes:
-1. **Video Replay Mode** (Preliminary Gate 1): Offline/real-time playback of recorded FPV videos from `data/raw_videos/`.
+1. **Video Replay Mode** (Preliminary Gate 1): Playback of FPV videos from `data/raw_videos/`, of recorded races and of videos uploaded by the user.
 2. **FPV Simulation Mode** (Preliminary Gate 2): Closed-loop autonomous driving inside a low-angle FPV simulator with configurable track layouts and domain randomization.
 3. **Live Hardware Mode** (Race Day): Real-time RTSP video ingestion and UDP actuation of the physical Wi-Fi FPV RC car (with a software mock mode for safe desk testing).
 
@@ -43,7 +43,7 @@ The software MUST execute one unified control loop across three interchangeable 
 
 ### 2.4 FPV Car Simulation (`FR-SIM`)
 - **FR-SIM-01 (FPV Visual & Kinematic Fidelity):** Render a low-mounted wide-FOV perspective camera matching the physical mini RC car (horizon ~50–55%), driven by a kinematic bicycle model with steering limits and configurable actuation latency.
-- **FR-SIM-02 (Configurable Tracks & Themes):** Load closed-loop track layouts from YAML (`oval`, `s_curve`, `hairpin`, and the two measured pink mats `pink_course`, `pink_loop`) and render dark-mat, white-board and pink-mat styles with optional lighting/noise domain randomization.
+- **FR-SIM-02 (Configurable Tracks & Themes):** Load closed-loop track layouts from YAML (`oval`, `s_curve`, `hairpin`, and the three measured pink mats `pink_course`, `pink_loop`, `pink_hairpins`) and render dark-mat, white-board and pink-mat styles with optional lighting/noise domain randomization.
 - **FR-SIM-03 (1-Minute Race Scoring):** Accurately count completed laps and track lane boundary departures over a 60-second autonomous run using the exact same `LaneDetector` and `Controller`.
 
 ### 2.5 Physical RC Car Integration (`FR-HW`)
@@ -54,6 +54,7 @@ The software MUST execute one unified control loop across three interchangeable 
 ### 2.6 KISS Smartphone Web Application (`FR-WEB`)
 - **FR-WEB-01 (Mobile-First Control):** Serve a zero-build mobile-friendly web UI on local Wi-Fi with a terminal QR code at startup.
 - **FR-WEB-02 (Live Monitoring & Mode Control):** Display the live FPV + overlay stream, live Wheel/Speed gauges, lap timer, mode switcher (`Video` / `Simulation` / `Live RC Car`), Start/Stop controls, and one-tap ZIP download of race bundles.
+- **FR-WEB-04 (Own Videos):** In Video Replay the user can upload an FPV video (MP4, MOV, AVI, MKV or WebM, up to 500 MB) and see it with the overlay. Files that cannot be played are refused with a clear message, existing videos are never overwritten, and uploading is blocked while a race runs.
 - **FR-WEB-03 (Race-Day Calibration Panel):** Expose the track mat, `invert_steering`, `steering_trim`, the autonomous speed window (throttle bytes) and short safe pulse-test buttons (pulse left / pulse right / gentle forward) for rapid 30-second trackside calibration.
 
 ---

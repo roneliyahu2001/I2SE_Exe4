@@ -40,16 +40,16 @@ Before placing the car on the live track, open the **Mode** card → select **Li
 3. **Straight run** (`Gentle Forward`): put the car on a straight. It rolls for 1 s at the slowest autonomous speed (never above `0xA0`) and must stay straight.
    - *It hums but does not move:* raise the slowest speed (**Autonomous Speed**, min) by 1-2 bytes.
    - *It drifts:* change **Steering trim** by 1-2 (more negative = more left). The saved default is **-5**, the best value of 23 Dec 2026. Trim moves only straight-ahead; both full locks stay.
-4. **Speed window** (**Autonomous Speed**): tightest corners get the min byte, straights the max byte. The saved default is **146-148** (`0x92`-`0x94`), for the sharp mat. The easy course ran best at 148-153 (`0x94`-`0x99`, 23 Dec 2026). Raise the max by 1-2 only after clean laps. It can be moved during a race.
+4. **Speed window** (**Autonomous Speed**): tightest corners get the min byte, straights the max byte. **Settings of the filmed races:** white board (easy course) **14-20 %** (bytes 146-153), pink mat (difficult course) **13-15 %** (bytes 145-147), steering trim **-5** on both. Raise the max by 1-2 only after clean laps. It can be moved during a race.
 5. **Reverse recovery** stays **off** for a graded run: the car then never drives backwards.
 
 **Measuring the turning circle:** in manual drive hold **Shift** with `A` / `D`. Without Shift the keys stop at 88 % wheel, about three quarters of the lock.
 
-**Sharp mat: a tighter circle first.** The turning circle is set by `steering_min_byte` / `steering_max_byte` in `config/default.yaml` (restart the web app after a change). The saved default is **40/216**: about 22 cm across to the right (estimate, measure it first). At 48/208 it was about 24 cm; the sharp mat's tightest hairpin needs 23 cm or less.
+**Sharp mat: a tighter circle first.** The turning circle is set by `steering_min_byte` / `steering_max_byte` in `config/default.yaml` (restart the web app after a change). The saved default is **40/216**: about 22 cm across to the right (estimate). The three laps on the pink mat were driven with it. At 48/208 it was about 24 cm; the sharp mat's tightest hairpin needs 23 cm or less.
    - Still too wide: change both limits by the same amount, next step 32/224.
    - Tap `Test Left` / `Test Right`, then measure the circle with **Shift** + `D`. Aim for **22 cm**.
    - *The servo buzzes at full lock, or the circle does not get smaller:* go back one step. The servo is at its stop.
-   - Drive the sharp mat at **146-148** (`0x92`-`0x94`). In the emulator 148-151 lost the last corner in 3 of 12 runs.
+   - Drive the sharp mat at **13-15 %**. In the emulator 148-151 lost the last corner in 3 of 12 runs.
 
 6. **Persist Settings:** Tap **`💾 Save Config`**: mat, trim and speed window are kept in `config/default.yaml` for the next runs.
 
@@ -69,7 +69,17 @@ Before placing the car on the live track, open the **Mode** card → select **Li
 
 ---
 
-## 5. Verifying & Exporting the Mandatory 3-File Bundle
+## 5. Showing a Video Without the Car
+
+1. Choose **Video Replay**.
+2. Pick a race from the list, or tap **⬆ Upload your own video** and choose a video filmed by the car's camera (MP4, MOV, AVI, MKV or WebM, up to 500 MB).
+3. Tap **▶ Start Autonomous Race**. The lane centre, wheel and speed are drawn over the video; with *Record bundle* on, the three files are saved.
+
+This needs neither the car nor its Wi-Fi. A video from above does not work: the program expects the view from the car. A script for the class demo is in [`FRAMEWORK_RESULTS.md`](FRAMEWORK_RESULTS.md#7-class-demo).
+
+---
+
+## 6. Verifying & Exporting the Mandatory 3-File Bundle
 
 1. **One-Tap Phone Download:** Expand **Recordings** in the Web UI → tap **`↻ Refresh`** → tap **`⬇ ZIP`** next to the latest `web_live_car` (or `live_car`) run to download `<run_name>.zip` containing:
    - `original.mp4` — raw unmodified FPV camera video (`avc1` H.264)
@@ -83,7 +93,7 @@ Before placing the car on the live track, open the **Mode** card → select **Li
 
 ---
 
-## 6. Fast Troubleshooting
+## 7. Fast Troubleshooting
 
 | Symptom | Cause | Immediate Fix |
 | :--- | :--- | :--- |

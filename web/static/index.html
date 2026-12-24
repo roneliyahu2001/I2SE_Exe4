@@ -169,6 +169,11 @@
       <h2>Source</h2>
       <div class="mode-opts" data-for="video">
         <label>Video <select id="videoSel"></select></label>
+        <button id="uploadBtn" class="btn upload">⬆ Upload your own video</button>
+        <input type="file" id="uploadFile" accept="video/*,.mp4,.mov,.m4v,.avi,.mkv,.webm" hidden />
+        <progress id="uploadBar" max="100" value="0" hidden></progress>
+        <p id="uploadMsg" class="muted small" role="status">A video filmed by the car's own camera (FPV), up to 500 MB: MP4, MOV, AVI, MKV or WebM.
+          A video of the car from above shows no lane to follow.</p>
       </div>
       <div class="mode-opts" data-for="sim mock">
         <label>Track <select id="trackSel"></select></label>

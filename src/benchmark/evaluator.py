@@ -31,9 +31,10 @@ from src.realtime import full_speed
 
 TRACKS = ["config/tracks/oval.yaml", "config/tracks/s_curve.yaml", "config/tracks/hairpin.yaml",
           "config/tracks/pink_course.yaml", "config/tracks/pink_loop.yaml"]
-# Clean real-track runs recorded with the car itself (recordings are not in git: absent ones are skipped)
-REAL_RUNS = ("20261223_184441", "20261223_184814", "20261223_191953", "20261223_192821")
-CONTACT_SHEETS = {"8": "contact_sheet_fpv_video.jpg", "20261223_192821": "contact_sheet_real_car.jpg"}
+# Clean real-track runs recorded with the car itself (absent ones are skipped)
+REAL_RUNS = ("20261223_184441", "20261223_184814", "20261223_191953", "20261223_192821", "20261224_210751")
+CONTACT_SHEETS = {"8": "contact_sheet_fpv_video.jpg", "20261223_191953": "contact_sheet_real_car.jpg",
+                  "20261224_210751": "contact_sheet_pink_mat.jpg"}
 NO_TRACK = {"20260629103348"}  # a bare laboratory floor: every lane found there is a false one
 MARK_START, MARK_END = "<!-- benchmark:start -->", "<!-- benchmark:end -->"
 

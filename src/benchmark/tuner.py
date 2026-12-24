@@ -241,7 +241,7 @@ def _plot_candidates(ranked: list[CandidateScore], path: Path) -> None:
     for i, v in enumerate(vals):
         ax.text(v + 0.01, i, f"{v:.2f}", va="center", fontsize=8)
     ax.set_xlabel("Projected laps / minute (mean over 3 tracks, short rollouts)")
-    ax.set_title("Auto-tuner Stage 1 screening (red = disqualified by lane violation, blue = baseline)")
+    ax.set_title("Tuner screening (blue: current gains, red: left the lane)", fontsize=11)
     ax.grid(axis="x", alpha=0.3)
     fig.tight_layout()
     fig.savefig(path, dpi=120)

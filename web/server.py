@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -47,6 +47,7 @@ from src.sim.simulator import FPVSimulator
 from src.video_source import NoOpActuator, RealtimePacer, VideoFileSource
 from src.vision.corridor_tracker import THEMES, build_lane_detector
 from web.cv_view import CvDebugWorker
+from web.uploads import MAX_UPLOAD_MB, list_videos, replay_name, save_upload, uploads_dir
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MODES = ("video", "sim", "live")
@@ -137,9 +138,10 @@ class ManualControlRequest(BaseModel):
 class RaceSession:
     """Owns the single active pipeline thread, latest frames, telemetry, E-STOP latch and adapter."""
 
-    def __init__(self, cfg: AppConfig, runs_root: Path) -> None:
+    def __init__(self, cfg: AppConfig, runs_root: Path, uploads: Optional[Path] = None) -> None:
         self.cfg = cfg
         self.runs_root = runs_root
+        self.uploads = uploads or uploads_dir()
         self.cfg.recording.output_root = str(runs_root)
         self.lock = threading.RLock()
 
@@ -202,10 +204,8 @@ class RaceSession:
             "_lap_start": 0.0,
         }
 
-    @staticmethod
-    def list_videos() -> list[str]:
-        root = resolve_repo_path("data/raw_videos")
-        return sorted(p.relative_to(resolve_repo_path(".")).as_posix() for p in root.rglob("*.mp4"))
+    def list_videos(self) -> list[str]:
+        return [v["id"] for v in list_videos(self.uploads)]
 
     @staticmethod
     def list_tracks() -> list[str]:
@@ -444,11 +444,11 @@ class RaceSession:
         try:
             if self.mode == "video":
                 if not self.video:
-                    raise RuntimeError("No video available in data/raw_videos/")
+                    raise RuntimeError("No video to replay: upload one first")
                 vp = resolve_repo_path(self.video)
                 source = VideoFileSource(vp)
                 actuator = NoOpActuator()
-                label, run_name = "VIDEO", f"web_video_{vp.stem}"
+                label, run_name = "VIDEO", f"web_video_{replay_name(vp)}"
             elif self.mode == "sim":
                 sim = FPVSimulator(
                     str(resolve_repo_path(self.track)), config=cfg.simulator,
@@ -866,12 +866,13 @@ def create_app(
     cfg: Optional[AppConfig] = None,
     config_path: Optional[Path] = None,
     runs_root: Optional[Path] = None,
+    uploads_root: Optional[Path] = None,
 ) -> FastAPI:
     cfg_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     cfg = cfg or load_config(cfg_path)
     root = Path(runs_root) if runs_root is not None else resolve_repo_path(cfg.recording.output_root)
     root.mkdir(parents=True, exist_ok=True)
-    session = RaceSession(cfg, root)
+    session = RaceSession(cfg, root, uploads_root)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):  # pragma: no cover - exercised by uvicorn
@@ -922,9 +923,11 @@ def create_app(
 
     @app.get("/api/options")
     def options() -> dict[str, Any]:
+        videos = list_videos(session.uploads)
         return {
             "modes": list(MODES),
-            "videos": session.list_videos(),
+            "videos": [v["id"] for v in videos],
+            "video_labels": {v["id"]: v["label"] for v in videos},
             "tracks": session.list_tracks(),
             "themes": ["dark_mat", "white_board", "pink_mat"],
             "mats": ["auto", *THEMES],
@@ -934,6 +937,24 @@ def create_app(
     def set_mode(req: ModeRequest) -> dict[str, Any]:
         session.set_mode(req)
         return session.status()
+
+    @app.post("/api/videos/upload")
+    async def upload_video(request: Request, name: str) -> dict[str, Any]:
+        """The file itself is the request body, so even a long video never has to fit in memory."""
+        def refuse_while_driving() -> None:  # writing and checking a file must never slow a race down
+            if session.running:
+                raise HTTPException(409, "Stop the race or live feed before uploading a video")
+
+        refuse_while_driving()
+        if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_MB * 1_000_000:
+            raise HTTPException(413, f"The video is larger than {MAX_UPLOAD_MB} MB")
+
+        async def chunks():
+            async for chunk in request.stream():
+                refuse_while_driving()
+                yield chunk
+
+        return await save_upload(session.uploads, name, chunks())
 
     @app.post("/api/race/start")
     def start(req: StartRequest) -> dict[str, Any]:

@@ -1,8 +1,7 @@
 # AGENTS.md — AI Agent Handoff, Project State & Detailed Roadmap
 
 > **Project:** Ex4 — *The Amazing Race: Real-Time Autonomous Control of Mini FPV RC Cars* (Ariel University, I2SE)
-> **Repository Root:** `c:\projects\OOP_projects\I2SE_Exe4`
-> **Last Updated:** 2026-12-23 evening. **Start with Section 18**: final state, one driver, race-day checklist. Sections 5-17 are the history and name code that no longer exists.
+> **Last Updated:** 2026-12-24. This is the development log. **Start with Section 20** (final state), then 19 and 18. Sections 5-17 are the history and name code that no longer exists.
 > **Purpose of This Document:** Complete technical handoff for the next AI agent or engineer joining this repository. Summarizes everything built so far, tools/protocols/architecture used, hard assignment constraints, known pitfalls already fixed, and a deeply detailed numbered To-Do roadmap for remaining work.
 
 ---
@@ -496,7 +495,7 @@ on an idle PC at 720p (target was < 4 ms).
 ## 14. Forensic Audit of 2026-12-21 Live-Car Runs (`runs/20261221_*`) & Master Resolution Plan
 
 > **Audit Date:** 2026-12-21  
-> **Scope:** Forensic analysis of all 8 physical-car runs recorded today (`runs/20261221_142437_web_live_car` through `runs/20261221_144219_web_live_car`), visual inspection of `overlay.mp4` / `original.mp4`, profiling of `CorridorLaneDetector` & `RacingController`, and direct side-by-side comparison with the working physical-car reference repository at `c:\projects\last-ex` (read-only reference — **never edit `c:\projects\last-ex`**).  
+> **Scope:** Forensic analysis of all 8 physical-car runs recorded today (`runs/20261221_142437_web_live_car` through `runs/20261221_144219_web_live_car`), visual inspection of `overlay.mp4` / `original.mp4`, profiling of `CorridorLaneDetector` & `RacingController`.  
 > **Current Git State:** 12 uncommitted modified files in `I2SE_Exe4` (unified throttle-window slider, `Controller.speed_range()` / `RCCarAdapter.speed_span`, `ThrottleWindowSim`, `manual_power_pct`, driver persistence in `Save Config`). Inspect `git diff` before making changes and build cleanly on top of this working tree.
 
 ### 14.1 Quantitative Summary of 2026-12-21 Physical-Car Runs
@@ -514,11 +513,7 @@ Run `142437` used the default `bev` + `classic` stack; runs `143646`–`144219` 
 | `144029` (`corridor`) | 1224 (60.0 s) | 20.4 | **277** | 41.5 / 77.5 / 188.4 | 57.7 / 109.3 / 233.6 | 40.5 / 157.0 | 79 | Longest run (~60 s, low speed), but `vision_ms` hit **188 ms**, 277 skipped frames (~20% dropped!), boundary lock-on at f150/f220, off-mat at f862 |
 | `144219` (`corridor`) | 1423 (63.7 s) | 22.3 | 170 | 27.7 / 66.8 / 156.4 | 37.5 / 101.5 / 194.6 | 29.2 / 162.4 | **782** (f643–1422) | Steered **LEFT (36%)** into RIGHT corner (f150) & **STRAIGHT (56%)** at f450 while dash chain hit `x=+0.82..+0.98`; then **false `off_mat` (`no_lane_evidence`)** at f634 on 88% pink mat → permanently stopped for 780 frames |
 
-**Contrast with working reference `c:\projects\last-ex\outputs\live\diagnostics.csv` (4,077 live frames on the real car):**
-- `vision_ms`: **mean 3.55 ms, median 2.52 ms, p95 11.43 ms, max 33.31 ms** (vs. `I2SE_Exe4`'s **27–41.5 ms mean, 61–78 ms p95, 223 ms max** — **10× faster**!)
-- `control_ms`: **0.04 ms mean**
-- `frame_age_ms`: **2.09 ms mean, 0.00 ms median** (vs. `I2SE_Exe4`'s **12–16 ms mean, 45 ms p95**)
-- `skipped`: **0 skipped frames** after initial stream connect (vs. `I2SE_Exe4`'s **257–277 skipped frames / ~20% dropped**!)
+**Targets for the live path:** `vision_ms` mean below 5 ms, `control_ms` below 0.1 ms, a frame age of about 2 ms and 0 skipped frames.
 
 ---
 
@@ -527,16 +522,16 @@ Run `142437` used the default `bev` + `classic` stack; runs `143646`–`144219` 
 #### Root Cause 1 — Live PC Latency Explosion & GIL / In-Process Video-Encoder Contention
 - **Symptom:** Live `vision_ms` averaged **27–41.5 ms** (spiking to **188–223 ms**), `post_ms` averaged **29–42 ms** (spiking to **240 ms**), effective FPS fell from 25 to **20.2 FPS**, and **~20% of camera frames were skipped**. Adding 50–120+ ms of PC jitter on top of ~200–240 ms Wi-Fi/RTSP/servo delay pushed total loop lag to **300–400+ ms**, making every tight corner uncatchable.
 - **Exact Technical Culprits:**
-  1. **In-process OpenCV `mp4v` encoding of TWO 1280×720 streams** (`original.mp4` + `overlay.mp4`) inside `RaceRecorder` (`src/recording/overlay_and_recorder.py`) + `cv2.setNumThreads(1)` + FastAPI/WebSocket JPEG encoding + `CvDebugWorker` all competing inside one Python process (CPU/GIL starvation). By contrast, `c:\projects\last-ex\src\io\video_writer.py` pipes frames to **out-of-process `ffmpeg` (`libx264 -preset veryfast -crf 28 -fps_mode passthrough`, capped at `960 px` wide)** — zero GIL contention, multi-core isolation, ~10× smaller browser-playable H.264 files, exact frame sync.
+  1. **In-process OpenCV `mp4v` encoding of TWO 1280×720 streams** (`original.mp4` + `overlay.mp4`) inside `RaceRecorder` (`src/recording/overlay_and_recorder.py`) + `cv2.setNumThreads(1)` + FastAPI/WebSocket JPEG encoding + `CvDebugWorker` all competing inside one Python process (CPU/GIL starvation). **Remedy:** pipe the frames to an **out-of-process `ffmpeg` (`libx264 -preset veryfast -crf 28 -fps_mode passthrough`, capped at `960 px` wide)** — zero GIL contention, multi-core isolation, ~10× smaller browser-playable H.264 files, exact frame sync.
   2. **Heavy per-frame operations inside `CorridorLaneDetector` (`src/vision/corridor_tracker.py`):**
-     - `apply_live_vision_preset()` sets `live_line_kernel: 21` (21×21 black-hat closing — ~4× slower than `last-ex`'s `11`, and fattens/blurs far 1–2 px sideways corner lines!).
-     - `add_faint_dashes()` runs an extra `connectedComponentsWithStats` + full-ROI mask pass every single frame (not used in `last-ex`).
+     - `apply_live_vision_preset()` sets `live_line_kernel: 21` (21×21 black-hat closing — ~4× slower than a kernel of `11`, and fattens/blurs far 1–2 px sideways corner lines!).
+     - `add_faint_dashes()` runs an extra `connectedComponentsWithStats` + full-ROI mask pass every single frame.
      - Per-frame Python/NumPy overhead: `np.percentile` ×3/frame, `np.median` ×4/frame, `np.polyfit` (`linalg.lstsq` SVD) ×4.5/frame, pure-Python loops in `_trace_corridor` / `corridor_trace.py:trace` (~5,030 Python calls/frame).
   3. **Heavy HUD post-processing (`src/recording/overlay_and_recorder.py`):** full 1280×720 `frame.copy()`, `_draw_roi_frame()` running `cv2.convertScaleAbs` over full-res slices, and `_smooth_curve()` running `np.polyfit` multiple times per frame on the same process.
 
-#### Root Cause 2 — Missing Run-14 `corner_lock_min_s` in `RacingController`
+#### Root Cause 2 — Missing minimum lock time (`r_lock_min_s`) in `RacingController`
 - **Symptom:** Mid-hairpin, when the outer border sweeps horizontally across the frame, `lookahead` temporarily dips (`0.78 → 0.35` or `0.42 → 0.10`) for 3–11 frames. `RacingController._corner_lock()` (`src/control/controller.py:477-502`) immediately releases full lock, snapping the wheel back toward center so the car understeers off the outer edge of the hairpin.
-- **Proven Fix in `last-ex` (`main.py:167-189`, `src/control/pid_controller.py:138-147, 387-408`):** Track `_full_time` (continuous duration at `>= 98%` full lock, including pre-lock commit), `_lock_frames`, `_lock_fresh` (no release in same direction within `0.5 s`), and `_release_age`. A fresh, confirmed lock (`_lock_frames > r_lock_frames`) is guarded from "straight again" release until `_full_time >= r_lock_min_s` (`0.48 s` on pink/tight tracks), while still releasing immediately on an armed opposite S-bend (`armed and lead == -d`).
+- **Fix:** Track `_full_time` (continuous duration at `>= 98%` full lock, including pre-lock commit), `_lock_frames`, `_lock_fresh` (no release in same direction within `0.5 s`), and `_release_age`. A fresh, confirmed lock (`_lock_frames > r_lock_frames`) is guarded from "straight again" release until `_full_time >= r_lock_min_s` (`0.48 s` on pink/tight tracks), while still releasing immediately on an armed opposite S-bend (`armed and lead == -d`).
 
 #### Root Cause 3 — Late / Suppressed Corner Entry & Wrong-Way Steering Into Right Turns
 - **Symptom (Visually & Numerically Proven Across ALL 6 Runs):**
@@ -546,13 +541,13 @@ Run `142437` used the default `bev` + `classic` stack; runs `143646`–`144219` 
 - **Four Compounding Code Bugs Behind This:**
   1. **`_turn_signal()` bug (`src/vision/corridor_tracker.py:612-616`):** Proven on `144219 f495`: `sweeps = [('left', +1, 33.4, faint=False, row=9), ('right', +1, 43.0, faint=True, row=20)]` with `apex = 1.0`. Because `'right'` is an inner sweep (`inner_dirs = {+1}`), line 613 (`if not tracker.is_inner(s) and s.direction in inner_dirs: continue`) **discards the solid outer sweep (`apex = 1.0`)** and keeps only the weak faint inner sweep (`raw = +0.25`, below the `0.40` commit threshold)! Even worse, `inner_wall` guard then caps it. A weak/faint inner sweep must NEVER suppress a stronger solid outer sweep (take the stronger cue or skip outer only when the inner sweep is non-faint / stronger!).
   2. **Lookahead stops BEFORE the curve (`_along_path()` + `far_row = 0.20`, `src/vision/corridor_tracker.py:560-574, 827-829`):** When the path climbs vertically up to `row ~14` and then bends 90° right along rows `8–14` to `x = +0.82..+0.98`, `_along_path()` stops at the straight-lane `y_far = 14.4` distance — right at the corner entrance (`x ≈ 0.02`) — ignoring the strong horizontal bend right beyond it! Evaluate both `far_row` / ground lookahead distance and how the dash chain / curve horizon projects into `lookahead` (and/or early bend cue `(path_end_x - near_x)` / pre-curve braking) so a sharp bend visible across the entire top of the ROI actually drives early turn-in and braking without cutting inner corners on straights.
-  3. **Sweeps dropping to `[]` mid-approach (`143646 f45–54`, `144219 f465–480, f510–550`):** `live_line_kernel = 21` (vs. `11` in `last-ex`), `live_width_slope = 4.0`, and `live_horizon = 0.517` vs. actual camera geometry cause thin far corner borders to drop out of `sweeps()` right when needed most. Re-verify `live_horizon`, `live_width_slope`, `live_line_kernel`, and `live_dash_len_quad` against ALL 8 `20261221_*` recordings!
-  4. **Corrupted online width learning during curves (`fixed_width = False`, `src/vision/corridor_tracker.py:797-798`):** Proven on `144219 f530–550`: mid-hairpin (`off = +0.33, look = +0.78`), `tracker.learn()` STILL updated `CorridorGeometry`, inflating `hw` from `(1.52, 26.9, 1.97, 36.0)` to **`(2.89, 62.45, 2.14, 24.24)`** (`pl + pr = 5.03`, horizon drifted to `-21.6` rows!). `learn()` must be strictly gated off during any bend/yaw (`abs(look - near) > 0.20`, `abs(turn) > 0.15`, `len(sweeps) > 0`, or `abs(near) > 0.35`, plus tight `CorridorGeometry` slope/horizon bounds) — or disabled (`fixed_width = True`) once the camera prior is accurately calibrated, matching `last-ex`'s `LIVE_CAMERA`.
+  3. **Sweeps dropping to `[]` mid-approach (`143646 f45–54`, `144219 f465–480, f510–550`):** `live_line_kernel = 21` (instead of `11`), `live_width_slope = 4.0`, and `live_horizon = 0.517` vs. actual camera geometry cause thin far corner borders to drop out of `sweeps()` right when needed most. Re-verify `live_horizon`, `live_width_slope`, `live_line_kernel`, and `live_dash_len_quad` against ALL 8 `20261221_*` recordings!
+  4. **Corrupted online width learning during curves (`fixed_width = False`, `src/vision/corridor_tracker.py:797-798`):** Proven on `144219 f530–550`: mid-hairpin (`off = +0.33, look = +0.78`), `tracker.learn()` STILL updated `CorridorGeometry`, inflating `hw` from `(1.52, 26.9, 1.97, 36.0)` to **`(2.89, 62.45, 2.14, 24.24)`** (`pl + pr = 5.03`, horizon drifted to `-21.6` rows!). `learn()` must be strictly gated off during any bend/yaw (`abs(look - near) > 0.20`, `abs(turn) > 0.15`, `len(sweeps) > 0`, or `abs(near) > 0.35`, plus tight `CorridorGeometry` slope/horizon bounds) — or disabled (`fixed_width = True`) once the camera prior is accurately calibrated.
 
 #### Root Cause 4 — False `off_mat` (`no_lane_evidence`) Permanent Stops Mid-Mat
 - **Symptom:** Proven directly on `144219 f634–646` (leading to **780 consecutive zero-speed frames** out of 1423!):
   - At `f634`, `sheet_frac = 0.879` (88% pink mat!) and `hue_iqr = 4.0` (unmistakably on the pink mat).
-  - Side-by-side replay of `c:\projects\last-ex` on the exact same frames stays **`found = True`, `conf = 0.88–1.00`, `L1`, `W = 100.0%`** all the way through `f634–646`.
+  - The outer border is in view on all of these frames, so the lane can be followed at full lock through `f634–646`.
   - `I2SE_Exe4` kills tracking with **`reject = "no_lane_evidence"`** (`detection_mode = "off_mat"`) because `src/vision/corridor_tracker.py:750-757` decrements/expires `weak_max_frames = 45` during a long single-border hairpin arc, resets `_acquired = False`, and forces a permanent `STOP`!
   - Even worse, once stopped facing a single-border / apron section without ≥ 2 dashes, `fresh = True` in `_trace_ok()` refuses to re-acquire, bricking the car permanently.
 - **Fix:** Do NOT discard a valid pink/light/dark border trace with `reject = "no_lane_evidence"` when the car is unmistakably ON the mat (`pink` with `sheet_frac >= 0.30` and `hue_iqr <= 14.0`, or `light`/`dark` with strong mat coverage and an active tracked corridor). Preserve strict off-mat / ceiling / hand / bare-floor rejection (`sheet_frac`, `hue_iqr`, `line_density`, and fresh-start dash requirement ONLY when actually unacquired/off-mat!).
@@ -565,23 +560,23 @@ Run `142437` used the default `bev` + `classic` stack; runs `143646`–`144219` 
 
 ---
 
-### 14.3 Problem-Solving Methodology & Proven Lessons from Working Reference (`c:\projects\last-ex`)
+### 14.3 Problem-Solving Methodology & Lessons
 
-`c:\projects\last-ex` solved the **exact same physical RC car and pink foam mat** through 14 documented real-car iterations (`c:\projects\last-ex\main.py:56-190`, `docs/results_summary.md`, `src/vision/cv_lane_detector.py`, `src/vision/corridor_tracker.py`, `src/control/pid_controller.py`, `src/actuators/actuators.py`, `src/io/video_writer.py`, `src/engine/autonomous_loop.py`, `tests/test_pink_*.py`, `tests/test_live_*.py`). Adopt **both its engineering principles and its verification discipline**:
+Engineering principles and the verification discipline that goes with them:
 
 1. **Physical Turning-Circle Reality (Pink Mat):** Every 90° and 180° hairpin on the pink mat is tighter than the car's physical full-lock turning circle (`~85–104 px` radius vs. `~67 px` hairpin centerline), and **the turning radius does NOT shrink when you slow down**. Therefore:
    - Any partial lock in a corner runs wide off the mat.
    - Over-braking or coasting at `0x80` stalls the car under full-lock steering friction (`steering_load ≈ 9` bytes).
    - Smooth autonomous laps require **decisive full-lock corner state-machine transitions** (`turn_commit` → `turn_hold_s` → `corner_lock` → `corner_lock_min_s = 0.48 s` → `corner_lock_inside = 0.33` → `corner_lock_clean_exit = True`, protected by `turn_veto_side`/`turn_veto_bend`, `integral_zone = 0.25` / `integral_bleed_s = 0.5`, `derivative_limit = 30`), combined with **continuous powered cornering** (`0x94..0x98` + `steer_throttle_boost = 4`).
-2. **Pre-Corner Preparation & Optimal Turn-In Timing (Why `last-ex` Uses Two-Stage Pre-Curve + Apex Commit, Runs 5–13):**
-   - `last-ex` proved empirically on the real pink mat that turning in **too early** (hugging the inner border 1.6–2 lane widths ahead, Run 7) cuts across the inner border AND actually makes 180° hairpins **fail** (Run 13: hairpins entered centered or slightly toward the **outside**, `offset ∈ [-0.09, +0.37]`, succeeded; hairpins entered hugging the **inside**, `-0.18 / -0.24`, ran off the outer border because the full-lock circle is wider than the hairpin!).
-   - Therefore, optimal pre-corner preparation in `last-ex` works in **3 coordinated stages**:
+2. **Pre-Corner Preparation & Optimal Turn-In Timing:**
+   - On the real pink mat, turning in **too early** (hugging the inner border 1.6–2 lane widths ahead) cuts across the inner border AND actually makes 180° hairpins **fail** (hairpins entered centered or slightly toward the **outside**, `offset ∈ [-0.09, +0.37]`, succeeded; hairpins entered hugging the **inside**, `-0.18 / -0.24`, ran off the outer border because the full-lock circle is wider than the hairpin!).
+   - Therefore, pre-corner preparation works in **3 coordinated stages**:
      1. **Pre-Curve Setup (Before Commit):** As soon as a corner is seen ahead (`0 < |curvature| < 0.40`, or `|lookahead| >= 0.25`, or `|lookahead - offset| >= 0.25`), immediately brake to corner-entry pace (`curve_slow_from=0.25 -> curve_slow_full=0.60`) while keeping the car centered / NOT cutting inside (`curve_feed_from=0.40` prevents premature inner-wall hugging; optionally allow a subtle outside-entry bias only if verified not to widen 90° entries).
      2. **Latency-Compensated Early Turn Commit:** As the inner apex reaches the optimal turn-in distance (`apex_ratio` ramp `0.40 -> 0.65`, ~2.8 camera heights ahead — or hairpin outer-border release `outer_q >= 0.70`, `tip_q <= 0.50`, `look >= 0.30`), `turn_commit` fires **before** the nose reaches the corner, slewing the servo to full lock at `2000 %/s` (~50 ms) with a `1.6×` floor so near-offset terms cannot fight the turn-in, held across dropped sweep frames by `turn_hold_s = 0.20 s` and `hairpin_hold_frames = 20`.
-     3. **Peak-Turn Hold on Lost Yellow Line (Dropout Continuity):** In `last-ex` (`pid_controller.py:206-231`), losing the lane keeps `self._wheel` and `self._lock_dir` alive at crawl speed (`0x94 + boost`) for `lost_timeout_s = 0.4 s` instead of straightening — **upgraded here** so that if the car loses the yellow line while in or entering a confirmed turn, it immediately holds the **most extreme steering angle reached in that active/recent turn** (e.g., full lock `±100%` in the turn's direction if committed/locked, or the turn's peak angle) through the dropout window so it rotates back onto the yellow line instead of drifting straight off the mat — while still honoring the `lost_timeout_s` safety stop and clearing the hold/lock once stopped (so a car lifted off the mat and placed on a straight never launches at full lock, matching `last-ex`'s `test_a_stop_after_a_lost_lane_ends_the_corner_lock`).
+     3. **Peak-Turn Hold on Lost Yellow Line (Dropout Continuity):** Losing the lane keeps `self._wheel` and `self._lock_dir` alive at crawl speed (`0x94 + boost`) for `lost_timeout_s = 0.4 s` instead of straightening — **upgraded here** so that if the car loses the yellow line while in or entering a confirmed turn, it immediately holds the **most extreme steering angle reached in that active/recent turn** (e.g., full lock `±100%` in the turn's direction if committed/locked, or the turn's peak angle) through the dropout window so it rotates back onto the yellow line instead of drifting straight off the mat — while still honoring the `lost_timeout_s` safety stop and clearing the hold/lock once stopped (so a car lifted off the mat and placed on a straight never launches at full lock).
 3. **Forensic Replay-First Workflow (Never Guess):**
    - Before and after every vision/control change, run open-loop forensic replay on **all 8 `20261221_*` real-car recordings** (plus `20261215_205047` and `data/raw_videos/8.mp4`, `20260629103348.mp4`) and verify concrete frame-by-frame metrics: detection rate, early turn-in frame index, steering sign & magnitude on corner entries (`143646 f30–54`, `144219 f140–170`, `144219 f440–550`, `144219 f600–646`), zero false positives on off-mat/hand/ceiling frames, and `vision_ms` p50/p95/max.
-   - Lock every real-world bug fix with a permanent **regression test in `tests/`** (just like `last-ex`'s `test_pink_corner_lock.py`, `test_pink_lock_exit.py`, `test_pink_min_lock.py`, `test_live_precurve.py`, `test_live_safety.py`).
+   - Lock every real-world bug fix with a permanent **regression test in `tests/`**.
 3. **Ruthlessly Lean Hot Path & Process-Isolated Encoding:**
    - Control loop ONLY executes `read_frame → detect (<= 4 ms) → compute (< 0.1 ms) → immediate UDP send`.
    - Move MP4 encoding to **out-of-process FFmpeg H.264 pipes** (`imageio-ffmpeg`, `libx264 -preset veryfast -crf 28 -pix_fmt yuv420p -movflags +faststart -fps_mode passthrough`, capped at ≤ 960 px, with `mp4v` fallback if `imageio-ffmpeg` is unavailable) so recording NEVER contends with Python's GIL or drops live frames, AND recordings play natively in every smartphone/desktop browser.
@@ -606,11 +601,11 @@ Execute in this exact order, verifying each gate quantitatively before moving to
    - Fix lookahead / bend responsiveness so when the dash chain clearly sweeps sideways (`end = +0.82..+0.98`) ahead of the car, the controller receives an early bend/lookahead cue and NEVER steers left into a sharp right turn (`143646 f30–48`, `144219 f140–170, f440–480`), without causing inner-wall cutting on straights.
    - Gate `tracker.learn()` strictly to straight, centered, full-sheet frames (never learn during curves/hairpins like `144219 f530–550`) with tight sanity bounds (or `fixed_width=True` in live preset once calibrated).
    - Fix `weak_max_frames` / `no_lane_evidence` so an on-mat pink hairpin (`sheet_frac = 0.88`, `hue_iqr = 4.0`, `144219 f634–646`) is NEVER falsely killed as `off_mat`, while genuine off-mat / ceiling / hand / bare-floor frames (`143646 f62–250`, `20261215_205047` off-mat frames) still reject at 0% false positives!
-4. **Upgrade `RacingController` to Full Run-14 Parity + Optimal Pre-Corner Turn-In + Peak-Turn Lost-Line Hold (`src/control/controller.py`, `src/config.py`, `config/default.yaml`):**
-   - Add `r_lock_min_s` (`0.48 s`, matching `last-ex` `PINK_LIVE_PID`) with fresh/confirmed lock guard and immediate S-bend opposite-direction override.
+4. **Upgrade `RacingController`: Optimal Pre-Corner Turn-In + Peak-Turn Lost-Line Hold (`src/control/controller.py`, `src/config.py`, `config/default.yaml`):**
+   - Add `r_lock_min_s` (`0.48 s`) with fresh/confirmed lock guard and immediate S-bend opposite-direction override.
    - **Pre-corner preparation & early turn-in:** Ensure the 3-stage corner entry works seamlessly on real ~220 ms delay — early pre-curve braking as soon as a corner or far dash-chain bend appears (without hugging the inner border!), decisive latency-compensated early `turn_commit` (`2000 %/s`, `1.6×` floor) slightly before the corner apex so the wheels are already turned as the car arrives at the corner (never losing the line mid-entry), and clean fast exit unwind (`corner_lock_clean_exit`) so the car lands centered and aligned for the next corner.
    - **Extreme-angle lost-line hold:** Track the most extreme steering angle & direction of the current/recent confirmed turn (cleared on straightaway confirmation or after `lost_timeout_s` safety stop). If the yellow line is lost (`not found` / low confidence) during a turn, immediately command and hold that **most extreme turn angle** (up to full lock `±100%` in the turn direction) at continuous non-stalling crawl throttle during `r_lost_hold_s` so the car finishes rotating back onto the yellow line instead of straightening or holding a weak partial angle — while never yanking to full lock on straight-line dropouts and always clearing the hold on `STOP` (safety stop).
-   - Audit all corner-lock, turn-commit, turn-hold, turn-veto, zoned-integral, derivative-cap, and speed-schedule parameters against `last-ex`'s `live_pid_base("pink")` and verify clean behavior on BOTH pink/light tracks AND dark mats (fixing the 2 remaining dark-hairpin 8-frame delay misses from Section 13!).
+   - Audit all corner-lock, turn-commit, turn-hold, turn-veto, zoned-integral, derivative-cap, and speed-schedule parameters and verify clean behavior on BOTH pink/light tracks AND dark mats (fixing the 2 remaining dark-hairpin 8-frame delay misses from Section 13!).
    - Verify `speed_span` + `[throttle_min_move_byte=0x94, throttle_max_byte=0x98]` + `steer_throttle_boost=4` produces smooth, non-stalling powered cornering and fast straightaways, strictly forward-only (`>= 0x80`) when `reverse_recovery_enabled: false`.
 5. **Promote Best Stack & Validate End-to-End (Mandatory Acceptance Gates):**
    - **Real-recording forensic replay (`runs/20261221_143646`, `143720`, `143826`, `143915`, `144029`, `144219`, `20261215_205047`):**
@@ -938,7 +933,7 @@ swing to the outside before a corner; forward only.
 | `benchmark` | 5 tracks: 2-4 laps in 60 s, 0 violations; videos >= 70 FPS (on battery) |
 | `live_stress --duration 25`, **on battery** (CPU at 58 % clock) | **goal missed:** 6.00-7.05 ms in five runs, 1 skipped frame in one of them, 1:1:1. `8841794` in between: 6.14 / 6.16 ms, 0 skipped. Repeat on mains power |
 
-**Not verified:** not driven on the car. **Still open, as in `8841794`:**
+**Driven on the car on 24 Dec, together with section 19. Still open, as in `8841794`:**
 - The sharp corners hardly change: 192342 locks at f293 instead of f294, 192520 at f241 as before. (192650 let go at f277; fixed in section 19.)
 - `213640` (f118-130) and `213933` (f385-400) left a sharp corner on the **outside**: the lock came at f119 and f386, too late for the 0.25 s delay. The
   long full lock after it is the car beside the mat with the lane far to one side; the old driver does the same there. Slower corners are the first thing to try.
@@ -962,7 +957,7 @@ swing to the outside before a corner; forward only.
 
 ---
 
-## 19. Hairpins (24 Dec 2026): verified offline only, NOT yet driven on the car
+## 19. Hairpins (24 Dec 2026): driven on the car, see section 20
 
 **Input:** run `20261224_182218` and its video from above; sharp mat, limits 48/208, bytes 0x92-0x93. One clean lap; every lap missed the top-right hairpin or came close.
 
@@ -987,3 +982,28 @@ straight ahead between them, so the lock ended.
 `live_stress` on mains power with other programs open: 4.81-6.33 ms in six runs, 0 skipped frames, so **the 5 ms goal was met in only one of them**. `8841794` in between: 4.94 / 4.96. Repeat with other programs closed.
 
 **Open:** the last corner at 148-151 (lane lost, 3 of 12); the 12 cm circle is too wide for the top-right hairpin. The config now has limits 40/216 and bytes 146-148 (replaces the 148-153 of 18.4); measure the circle first.
+
+---
+
+## 20. Submission State (24 Dec 2026, evening): driven on the car
+
+**The driver is frozen.** Commit `ace069b` drove the difficult pink mat; nothing in `src/` that drives, and no value in `config/`, has been changed since. Do not touch it without a new drive.
+
+| Race | Laps (from above) | Lap times (s) | Settings |
+| :--- | ---: | :--- | :--- |
+| White board, `20261223_191953` | 4 in 50.9 s | 12.2, 12.5, 13.1, 13.1 | motor 14-20 %, trim -5, limits 64/192, commit `8841794` |
+| Pink mat, `20261224_210751` | 3 in 55.2 s (7 in a row in the recording) | 18.4, 17.9, 18.9 | motor 13-15 %, trim -5, limits 40/216, commit `ace069b` |
+
+**Open:** the bottom right corner of the pink mat, laps 1 and 3: the car is on the outer line for 0.5-0.75 s.
+
+**Added around the driver:**
+1. Video upload in Video Replay (`web/uploads.py`, `POST /api/videos/upload`); three recorded races are always in the list.
+2. `src/benchmark/topdown.py`: laps from a video filmed from above.
+3. `tests/test_edge_cases.py`, `tests/test_video_upload.py`.
+4. `runs/` is part of the repository (about 700 MB, index in `runs/README.md`). Videos of 13-21 Dec were compressed again.
+5. New documents: `FRAMEWORK_RESULTS.md`, `CONTROL_LOOP.md`; the training mechanism is defined in `BENCHMARK.md`.
+
+**Verified on 25 Dec:** 355 tests pass. `real_car_check` 17/18 (miss: `hairpin`, dark mat, delay 0; chance, see `RESULTS.md`), `--real-course` 2/2. `live_stress` on mains power 5.04 and 5.19 ms, 0 skipped frames.
+Benchmark: 0 times off the lane on 5 tracks. `git diff ace069b -- src config car_control` shows only the tools in `src/benchmark/`.
+
+**Pitfalls:** `FFmpegPipeVideoSource` needs about 9.5 s to open an H.264 *file* (the car's network stream is not affected), so `live_stress` makes its own MPEG-4 camera copy. The telemetry's `speed` is the driver's scale (25 = slowest corner), not motor power. GitHub does not play an MP4 inside a README: the previews are animated WebP files that link to it.

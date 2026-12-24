@@ -109,11 +109,11 @@ function makeStreamPlayer({ canvas, img, viewFn, onFrame, mjpeg = true }) {
 const mainPlayer = makeStreamPlayer({ canvas: $("streamCanvas"), img: $("stream"), viewFn: () => view });
 function setStream() { mainPlayer.connect(); }
 
-function fill(select, items, current) {
+function fill(select, items, current, labels = {}) {
   select.innerHTML = "";
   for (const it of items) {
     const o = document.createElement("option");
-    o.value = it; o.textContent = it.split("/").pop();
+    o.value = it; o.textContent = labels[it] || it.split("/").pop();
     if (it === current) o.selected = true;
     select.appendChild(o);
   }
@@ -122,7 +122,7 @@ function fill(select, items, current) {
 async function loadOptions() {
   const opts = await api("/api/options");
   const st = await api("/api/status");
-  fill($("videoSel"), opts.videos, st.video);
+  fill($("videoSel"), opts.videos, st.video, opts.video_labels);
   fill($("trackSel"), opts.tracks, st.track);
   $("themeSel").value = st.theme || "";
   $("mockChk").checked = !!st.mock;
@@ -391,6 +391,49 @@ for (const b of document.querySelectorAll("#viewSeg button")) b.addEventListener
   view = b.dataset.view;
   for (const x of document.querySelectorAll("#viewSeg button")) x.classList.toggle("active", x === b);
   setStream();
+});
+
+// ---- video replay: upload your own video (XMLHttpRequest, because fetch() cannot report progress) ----
+function sendVideo(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/videos/upload?name=${encodeURIComponent(file.name)}`);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress((100 * e.loaded) / e.total); };
+    xhr.onerror = () => reject(new Error("Upload failed: connection lost"));
+    xhr.onload = () => {
+      let body = {};
+      try { body = JSON.parse(xhr.responseText); } catch (_) {}
+      if (xhr.status === 200) resolve(body); else reject(new Error(body.detail || `Upload failed (${xhr.status})`));
+    };
+    xhr.send(file);
+  });
+}
+function uploadMsg(text, isErr = false) {
+  $("uploadMsg").textContent = text;
+  $("uploadMsg").classList.toggle("err", isErr);
+}
+$("uploadBtn").addEventListener("click", () => $("uploadFile").click());
+$("uploadFile").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";  // the same file can be chosen again
+  if (!file) return;
+  if (file.size > 500e6) { uploadMsg("The video is larger than 500 MB", true); return; }
+  $("uploadBtn").disabled = true;
+  $("uploadBar").hidden = false; $("uploadBar").value = 0;
+  uploadMsg(`Uploading ${file.name}…`);
+  try {
+    const v = await sendVideo(file, (p) => {
+      $("uploadBar").value = p;
+      uploadMsg(p < 100 ? `Uploading ${file.name}… ${Math.round(p)}%` : "Checking the video…");
+    });
+    const opts = await api("/api/options");
+    fill($("videoSel"), opts.videos, v.id, opts.video_labels);
+    await changeMode("video");
+    if (v.seconds > 0) $("duration").value = Math.max(5, Math.min(600, Math.ceil(v.seconds)));
+    uploadMsg(`Ready: ${v.name} · ${v.width}×${v.height} · ${v.fps} FPS · ${v.seconds} s. Press Start to see the overlay.`);
+  } catch (err) { uploadMsg(err.message, true); }
+  $("uploadBtn").disabled = false;
+  $("uploadBar").hidden = true;
 });
 
 // ---- calibration ----

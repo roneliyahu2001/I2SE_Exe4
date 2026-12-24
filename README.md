@@ -1,40 +1,57 @@
 # Ex4: The Amazing Race — Real-Time Autonomous Mini FPV RC Car Framework
 
-A production-clean, real-time autonomous driving framework for mini Wi-Fi FPV RC cars built for **Ex4: The Amazing Race**. Designed around a single decoupled perception-and-control pipeline shared identically across **FPV Video Replay**, **FPV 3D Simulation**, and the **Physical Wi-Fi RC Car**—paired with a **KISS smartphone web app** so any student (CS or non-CS) can launch, calibrate, monitor, and record autonomous races in under 5 minutes.
+A mini Wi-Fi car with a camera on its roof drives laps on its own: it sees the lane, steers and sets its speed, and nobody touches the controls. The same program analyses FPV videos,
+drives a simulated car and drives the real one. It is operated from a phone.
+
+---
+
+## The Race
+
+### White board, easy course: 4 laps in a minute
+
+[![White board race, from above and through the car's camera](docs/assets/preview_white_board.webp)](docs/videos/white_board_race_side_by_side.mp4)
+
+Four full laps in 50.9 s (12.2, 12.5, 13.1 and 13.1 s), inside the lane all the way. **Motor power 14-20 %, steering trim -5.**
+Videos: [side by side](docs/videos/white_board_race_side_by_side.mp4) · [from above](docs/videos/white_board_race_topdown.mp4) · [car camera with overlay](docs/videos/white_board_race_overlay.mp4)
+
+### Pink mat, difficult course: 3 laps in a minute
+
+[![Pink mat race, from above and through the car's camera](docs/assets/preview_pink_mat.webp)](docs/videos/pink_mat_race_side_by_side.mp4)
+
+Three full laps in 55.2 s (18.4, 17.9 and 18.9 s) with two tight U-turns. **Motor power 13-15 %, steering trim -5.** In laps 1 and 3 the car touches the outer line in one corner and
+returns by itself; lap 2 stays inside the lane.
+Videos: [side by side](docs/videos/pink_mat_race_side_by_side.mp4) · [from above](docs/videos/pink_mat_race_topdown.mp4)
+
+*Left half: filmed from above. Right half: the car's own camera with the lane centre in yellow, wheel and speed. Click a picture for the full video. All videos are muted.*
+
+**Full analysis:** [`docs/FRAMEWORK_RESULTS.md`](docs/FRAMEWORK_RESULTS.md). **All 127 recorded runs** with original video, overlay and CSV: [`runs/`](runs/README.md).
 
 ---
 
 ## Table of Contents
-1. [Headline Results & Visual Proof](#headline-results--visual-proof)
+1. [Results in Numbers](#results-in-numbers)
 2. [Problem Definition & Scope](#problem-definition--scope)
 3. [System Architecture](#system-architecture)
 4. [5-Minute KISS Quick-Start](#5-minute-kiss-quick-start)
 5. [Usage Modes (Video / Sim / Live Car / Web App / Tune / Benchmark)](#usage-modes)
 6. [Mandatory Race Recording Bundle](#mandatory-race-recording-bundle)
-7. [Engineering Documentation](#engineering-documentation)
+7. [Assignment Checklist](#assignment-checklist)
+8. [Engineering Documentation](#engineering-documentation)
 
 ---
 
-## Headline Results & Visual Proof
+## Results in Numbers
 
 | What | Measured | Assignment target |
 | :--- | :--- | :--- |
-| **Real FPV videos** (car's own camera, white and pink mats) | ≥ 70 FPS with six videos at once, laptop on battery; a usable lane in 98.0-100 % of the frames | ≥ 30 FPS, yellow centreline |
-| **60 s simulator races** (5 tracks, camera only) | 2-4 laps on every track | ≥ 1 lap in < 60 s |
-| **Lane departures in those races** | **0** | 0 |
-| **Live loop, 25 s stress run** (720p camera, recording, phone view) | on mains power 4.95 ms vision on average (23 Dec, three runs: 4.75-5.28), 0 skipped frames; on battery 6.0-7.1 ms, 1 skipped frame in five runs; 3 files in sync | real time |
-| **Physical car** | full 60 s autonomous runs on 23 Dec 2026 (see [results](docs/RESULTS.md#the-physical-car)) | ≥ 1 lap |
-| **Test suite** (`pytest -v`) | 178 passed, 0 skipped | — |
+| **Real car, white board** | **4 laps in 50.9 s** | ≥ 1 lap in < 60 s |
+| **Real car, pink mat** | **3 laps in 55.2 s** | ≥ 1 lap in < 60 s |
+| **Simulator races**, 60 s, 6 tracks, camera only | 2-4 laps on every track, **0** times off the lane | ≥ 1 lap, stay in the lane |
+| **Real FPV videos** | a usable lane in 98-100 % of the frames, at least 59 FPS with five videos at once | yellow centre line in real time |
+| **During the two races** | 5-6 ms vision per frame, 0 skipped camera frames | real time |
+| **Tests** (`pytest`) | 355 passed | — |
 
-**The physical car on the white mat** (12 evenly spaced overlay frames of one 60 s autonomous run):
-
-![Overlay frames, physical car](docs/assets/contact_sheet_real_car.jpg)
-
-**An FPV video of the course** (`data/raw_videos/8.mp4`):
-
-![Overlay frames, FPV video](docs/assets/contact_sheet_fpv_video.jpg)
-
-*(Per-video tables, simulator charts, the tuner's results and the limits of the real car are in [`docs/RESULTS.md`](docs/RESULTS.md).)*
+The laps were measured in the videos from above ([how](docs/FRAMEWORK_RESULTS.md#3-how-the-laps-were-measured)). More tables and the limits of the car: [`docs/RESULTS.md`](docs/RESULTS.md).
 
 ---
 
@@ -101,6 +118,14 @@ flowchart LR
 Designed so anyone can run it on macOS, Linux, or Windows in minutes:
 
 ### 1. Setup (One-Time)
+The recorded races take about 700 MB. To get the project without them:
+```bash
+git clone --filter=blob:none --no-checkout https://github.com/roneliyahu2001/I2SE_Exe4.git
+cd I2SE_Exe4
+git sparse-checkout set --no-cone '*' '!runs/*/*'
+git checkout
+```
+Then:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate        # On Windows: .venv\Scripts\activate
@@ -108,11 +133,11 @@ pip install -r requirements.txt
 ```
 
 ### 2. Preliminary Requirement 1 — Process a Real FPV Video
-Run the autonomous vision, yellow centerline overlay, and telemetry CSV recorder on any video in `data/raw_videos/`:
+Run the lane detection, the yellow centreline overlay and the CSV recorder on any FPV video, here on a recorded race:
 ```bash
-python3 -m src.cli video --input data/raw_videos/8.mp4
+python3 -m src.cli video --input runs/20261223_191953_web_live_car/original.mp4
 # The mat is detected; it can also be given:
-python3 -m src.cli video --input data/raw_videos/8.mp4 --mat light
+python3 -m src.cli video --input runs/20261223_191953_web_live_car/original.mp4 --mat light
 ```
 Outputs are automatically saved to `runs/<timestamp>_video_<name>/` containing `original.mp4`, `overlay.mp4`, and `telemetry.csv`.
 
@@ -169,6 +194,9 @@ python3 -m src.cli web
 ```
 Scan the **ASCII QR code** printed in your terminal with any smartphone on the same Wi-Fi network to view the live FPV overlay, switch between `Video Replay` / `FPV Simulator` / `Live RC Car`, run race-day steering/throttle pulse tests, trigger the giant red **E-STOP**, or download recorded race `.zip` bundles in one tap.
 
+**Your own video:** select **Video Replay** → **⬆ Upload your own video** → **Start Autonomous Race**. Any video from the car's camera works (MP4, MOV, AVI, MKV or WebM, up to 500 MB). The lane centre, wheel and speed are
+drawn over it, and with *Record bundle* on, the three files are saved. Three recorded races are in the list too, so this mode works right after cloning.
+
 **Physical car on the track:** select **Live RC Car** → the app probes the car (`172.16.11.1`) and shows *"Car not reachable … check Wi-Fi connection"* if the laptop is not on the car's Wi-Fi (it never silently swaps in the simulator). **Start Live Feed** shows the real RTSP camera with a **Vision Overlay / Raw Camera** toggle so you can verify the yellow centerline on the actual track, drive manually (WASD / arrows / D-pad, speed slider, E-STOP), then press **Start Autonomous Race**. Manual driving exists only for the physical car; the *Bench options → Mock hardware* checkbox is an explicit, clearly labelled bench-test path.
 
 ---
@@ -179,14 +207,15 @@ Scan the **ASCII QR code** printed in your terminal with any smartphone on the s
 | :--- | :--- | :--- |
 | **Unified `MODE` Run** | `MODE=SIMULATION\|REAL_CAR python3 -m src.cli run` | Single entry point driven by `MODE` (`.env`, OS env, `config/default.yaml`, or `--mode`), routing the identical autonomy pipeline to either the simulator or the physical car. |
 | **Manual Starter Control** | `python3 car_control/beginner_car_control.py` *(or `python3 -m src.cli manual`)* | Official starter keyboard driver from `naomital/my-car-control` (`A/D` steer, `C` center, `W/S` drive, `SPACE` stop, `X` full stop, `Q/ESC` quit) for quick Wi-Fi & hardware verification. |
-| **Video Replay** | `python3 -m src.cli video --input <path.mp4>` | Runs real-time lane detection, control calculation, yellow centerline HUD, and synchronized bundle recording on recorded FPV footage. Add `--batch` to process all videos in `data/raw_videos/`. |
+| **Video Replay** | `python3 -m src.cli video --input <path.mp4>` | Runs real-time lane detection, control calculation, yellow centerline HUD, and synchronized bundle recording on recorded FPV footage. Add `--batch` to process all videos in `data/raw_videos/`. In the web app you can also upload a video. |
 | **FPV Simulation** | `python3 -m src.cli sim --track <track.yaml> --duration 60` | Runs the strict vision-only closed-loop controller inside the low-angle FPV 3D simulator, counting completed laps and lane violations. |
 | **Live RC Car** | `python3 -m src.cli live --real` *(or `--mock` offline)* | Connects to the physical car's RTSP stream (`172.16.11.1`) and UDP control port (`23458`) with a 20 Hz heartbeat, 0.5 s frame-stall watchdog, and auto-fallback to byte-level mock hardware when offline. |
 | **Web App** | `python3 -m src.cli web` | Starts the FastAPI mobile-first controller: autonomous Simulator / Video races, **physical-car live feed + manual drive** (Live RC Car only), race-day calibration, giant red E-STOP, and `.zip` bundle downloader (with terminal LAN URL + ASCII QR code). |
 | **Auto-Tuner** | `python3 -m src.cli tune` | Tries a few steps on six `RacingController` gains in short races, then checks the best one against the current gains in full 60 s races; leaving the lane disqualifies. `--apply` writes an improvement to the config. The real car's `live_r_*` values are never touched. |
-| **Benchmark** | `python3 -m src.cli benchmark` | Speed, detection quality, laps and lane departures on the real FPV videos and all 5 simulator tracks. Writes the charts in `docs/assets/` and the tables in [`docs/RESULTS.md`](docs/RESULTS.md). |
+| **Benchmark** | `python3 -m src.cli benchmark` | Speed, detection quality, laps and lane departures on the real FPV videos and 5 simulator tracks. Writes the charts in `docs/assets/` and the tables in [`docs/RESULTS.md`](docs/RESULTS.md). |
 | **Real-Car Check** | `python3 -m src.benchmark.real_car_check [--real-course]` | The same driver against an emulated car with the real one's delay, turning circle, camera and throttle bytes. |
-| **Live Stress** | `python3 -m src.benchmark.live_stress --duration 25` | The whole live path with a 720p RTSP camera, recording and a phone watching: latency, skipped frames, file sync. |
+| **Lap Measurement** | `python3 -m src.benchmark.topdown` | Lap times of the real car, measured in the two videos filmed from above. |
+| **Live Stress** | `python3 -m src.benchmark.live_stress --duration 25` | The whole live path with a replayed 720p camera, recording and a phone watching: latency, skipped frames, file sync. |
 
 ---
 
@@ -202,27 +231,39 @@ Every recorded run (Video, Simulation, Live Car, or Web App) creates a directory
 
 ## Assignment Checklist
 
-| # | Assignment item | Where |
+| # | To-do item | Where |
 | ---: | :--- | :--- |
-| 1 | Repository, problem and scope | this file |
-| 2 | Requirements | [`docs/SRS.md`](docs/SRS.md) |
-| 3 | Review of simulators | [`docs/SIMULATION_REVIEW.md`](docs/SIMULATION_REVIEW.md) |
-| 4, 5 | FPV simulation and one control loop | `src/sim/`, `src/pipeline.py`, `python3 -m src.cli sim --all-tracks` |
-| 6 | Real FPV video with yellow centreline, wheel and speed | `python3 -m src.cli video --input data/raw_videos/8.mp4` |
-| 7 | Tuning and benchmark | [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
-| 8 | Testing strategy | [`docs/TESTING_STRATEGY.md`](docs/TESTING_STRATEGY.md) |
-| 9 | Recorded races (three files, original FPS) | [Mandatory Race Recording Bundle](#mandatory-race-recording-bundle) |
-| 10 | Class demo and phone app | [`docs/DEMO_GUIDE.md`](docs/DEMO_GUIDE.md) |
-| 11 | Results and conclusions | [`docs/RESULTS.md`](docs/RESULTS.md) |
+| 1 | Repository, problem and scope | this file, [Problem Definition & Scope](#problem-definition--scope) |
+| 2 | Software requirements (SRS) | [`docs/SRS.md`](docs/SRS.md) |
+| 3 | Short technical review of simulators | [`docs/SIMULATION_REVIEW.md`](docs/SIMULATION_REVIEW.md) |
+| 4 | Simulation close to the real video and control | `src/sim/`, [choice and comparison with the real car](docs/SIMULATION_REVIEW.md#4-architecture-decision) |
+| 5 | Control loop framework in the simulation | [`docs/CONTROL_LOOP.md`](docs/CONTROL_LOOP.md) |
+| 6 | Overlay on the real video: lane centre, wheel, speed | [`docs/videos/`](docs/videos/), *Video Replay* in the web app, `python3 -m src.cli video` |
+| 7 | Training mechanism and benchmark, simulation and real videos | [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
+| 8 | Testing strategy | [`docs/TESTING_STRATEGY.md`](docs/TESTING_STRATEGY.md), `tests/` |
+| 9 | Set of recorded races: original, overlay, CSV at the original frame rate | [`runs/`](runs/README.md), [analysis](docs/FRAMEWORK_RESULTS.md#5-all-recorded-races) |
+| 10 | Class demo | [script](docs/FRAMEWORK_RESULTS.md#7-class-demo), [setup](docs/DEMO_GUIDE.md) |
+| 11 | Conclusions and description of the results | [`docs/FRAMEWORK_RESULTS.md`](docs/FRAMEWORK_RESULTS.md#8-conclusions) |
+
+| Guideline | How it is met |
+| :--- | :--- |
+| One full loop in under a minute, in the lane | 12-13 s per lap on the white board, 17.9 s for the clean lap on the pink mat |
+| No human in the loop | the driver gets the camera image only; a person starts and stops the race |
+| Lane centre in yellow, wheel and speed on the FPV video | overlay on every recording |
+| An FPV simulation close to the real car | same camera geometry, mats and commands; a second version with the real car's delay and turning circle |
+| Start from `naomital/my-car-control` | its script is kept in `car_control/`; a test checks that our packets are equal byte for byte |
+| Simple enough for any student | one install, one command, then everything on the phone |
 
 ---
 
 ## Engineering Documentation
 
-- [AI Agent Handoff & Master To-Do Roadmap (`docs/AGENTS.md`)](docs/AGENTS.md)
+- [Framework Results: races, analysis, conclusions (`docs/FRAMEWORK_RESULTS.md`)](docs/FRAMEWORK_RESULTS.md)
+- [Control Loop Framework (`docs/CONTROL_LOOP.md`)](docs/CONTROL_LOOP.md)
 - [Software Requirements Specification (`docs/SRS.md`)](docs/SRS.md)
 - [Technical Review of FPV/RC Simulators (`docs/SIMULATION_REVIEW.md`)](docs/SIMULATION_REVIEW.md)
+- [Training & Benchmark (`docs/BENCHMARK.md`)](docs/BENCHMARK.md)
 - [Testing & Verification Strategy (`docs/TESTING_STRATEGY.md`)](docs/TESTING_STRATEGY.md)
-- [Auto-Tuning & Benchmark Methodology (`docs/BENCHMARK.md`)](docs/BENCHMARK.md)
-- [Final Quantitative Results & Visual Proof (`docs/RESULTS.md`)](docs/RESULTS.md)
-- [Live Class Demo & Race-Day Runbook (`docs/DEMO_GUIDE.md`)](docs/DEMO_GUIDE.md)
+- [Tables per video and track, limits of the car (`docs/RESULTS.md`)](docs/RESULTS.md)
+- [Class Demo & Race-Day Runbook (`docs/DEMO_GUIDE.md`)](docs/DEMO_GUIDE.md)
+- [Development log (`docs/AGENTS.md`)](docs/AGENTS.md)

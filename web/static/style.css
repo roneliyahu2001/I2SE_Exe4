@@ -120,7 +120,7 @@ details[open] > summary { margin-bottom: 8px; }
 .banner { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #5c1212; border: 1px solid var(--red);
   display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 700; }
 .msg { margin-top: 10px; color: var(--muted); font-size: 13px; min-height: 1.2em; }
-.msg.err, #pulseMsg.err { color: #fca5a5; }
+.msg.err, #pulseMsg.err, #uploadMsg.err { color: #fca5a5; }
 
 .v.good { color: #4ade80; } .v.warn { color: #fbbf24; } .v.bad { color: #f87171; }
 
@@ -186,3 +186,7 @@ details[open] > summary { margin-bottom: 8px; }
 .spd { display: block; margin: 6px 0; font-size: 0.85rem; }
 .spd b { float: right; color: var(--yellow); font-variant-numeric: tabular-nums; }
 .spd input[type=range] { width: 100%; accent-color: var(--yellow); height: 28px; }
+
+/* ---- video upload ---- */
+.btn.upload { width: 100%; margin-top: 10px; }
+#uploadBar { width: 100%; margin-top: 8px; accent-color: var(--blue); }

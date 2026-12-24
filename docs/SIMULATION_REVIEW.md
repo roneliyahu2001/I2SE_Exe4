@@ -66,8 +66,11 @@ We select **Option D: Custom Lightweight Projective 3D FPV Simulator** under `sr
 
 ## 5. What was added after the first races
 
-The physical course turned out to be a **pink foam mat** with black lines, so the simulator has a third style (`pink_mat`) and two
-tracks measured from bird's-eye videos of the course: `pink_course` (two hairpins) and `pink_loop` (four bends and an S).
+The physical course turned out to be a **pink foam mat** with black lines, so the simulator has a third style (`pink_mat`) and three
+tracks measured from bird's-eye videos of the course: `pink_course` (two hairpins), `pink_loop` (four bends and an S) and
+`pink_hairpins` (the difficult course, with its real borders).
+
+![Simulated camera on three tracks, with overlay](assets/simulator_tracks.jpg)
 
 The simulator's own car turns tighter and reacts faster than the physical one. `src/benchmark/real_car_check.py` therefore wraps the
 simulator in a car that is driven by the **real 16-byte packets** and has the measured turning circle (10.5 cm to the right), camera

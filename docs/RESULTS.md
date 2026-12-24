@@ -1,12 +1,20 @@
 # Results
 
+Tables and details. The two races on video, their analysis and the conclusions are in [`FRAMEWORK_RESULTS.md`](FRAMEWORK_RESULTS.md).
+
 State of 24 December 2026. The simulator and video tables are written by `python -m src.cli benchmark`; everything outside the two
 markers is written by hand.
 
 ## The physical car
 
-Runs on the real course, printed once on a pink and once on a white mat; 25 FPS camera, autonomous from start to end. The best settings that
-evening were a speed window of 148-153 (`0x94`-`0x99`) and a steering trim of -5. The defaults since 24 December are 146-148 and steering limits 40/216, for the sharp mat (not driven yet).
+**White board: 4 laps in 50.9 s. Difficult pink mat: 3 laps in 55.2 s.** Both measured in videos from above. 25 FPS camera, autonomous from start to end.
+
+| | White board (easy) | Pink mat (difficult) |
+| :--- | :--- | :--- |
+| Recording | 191953, 23 December | 210751, 24 December |
+| Motor power | 14-20 % (bytes 146-153) | 13-15 % (bytes 145-147) |
+| Steering trim | -5 | -5 |
+| Steering limits | 64/192 | 40/216 |
 
 | Recording | Mat | Length | Frames with a lane | Mean vision time | Skipped frames |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -14,14 +22,16 @@ evening were a speed window of 148-153 (`0x94`-`0x99`) and a steering trim of -5
 | 184814 | pink | 60.0 s | 100 % | 5.1 ms | 0 |
 | 191953 | white | 64.8 s | 99.7 % | 4.9 ms | 0 |
 | 192821 | white | 64.3 s | 98.1 % | 5.3 ms | 0 |
+| 210751 | pink, difficult | 131.5 s | 98.9 % | 5.6 ms | 0 |
 
-Each has the three files with the same number of frames at 25 FPS. The software does not count laps on the real car.
+Each has the three files with the same number of frames at 25 FPS. The software does not count laps on the real car; they are
+measured [from above](BENCHMARK.md#4-the-real-car-laps-from-above-topdownpy).
 
-On 24 December, with the steering limits widened to 48/208 and speed bytes `0x92`-`0x93`, the car drove the **sharp** pink mat (recording 182218, 110 s): one lap
-was clean, the others left the mat at the same hairpin (see below).
+Earlier on 24 December (18:22), with the steering limits widened to 48/208 and speed bytes `0x92`-`0x93`, the car drove the **sharp** pink mat (recording 182218, 110 s): one lap
+was clean, the others left the mat at the same hairpin. After the change described below the car drove 7 laps in a row (recording 210751).
 
-These four runs were driven with the version of commit `8841794`. The driver described here behaves almost exactly like it (see below), but **has not
-been driven on the car itself yet**.
+The four runs of 23 December were driven with the version of commit `8841794`, recording 210751 with the final one. On easy corners both behave almost
+exactly alike (see below).
 
 ### Sharp turns: what was tried, and what stayed
 
@@ -103,7 +113,7 @@ borders of a lane straight ahead. The wheel opened to 30-60 %, or even pointed t
 
 ## Live path under load
 
-`python -m src.benchmark.live_stress --duration 25`: 720p RTSP stream, recording, a phone view and the CV view at the same time.
+`python -m src.benchmark.live_stress --duration 25`: replayed 720p camera, recording, a phone view and the CV view at the same time.
 
 | Run | Vision mean / P95 (ms) | Camera frame to command, mean (ms) | Skipped | Frames in original / overlay / telemetry |
 | :--- | ---: | ---: | ---: | ---: |
@@ -119,28 +129,34 @@ These three runs are from 23 Dec, before the last change to the corner rules. Re
 **missed the goal**: 6.33, 6.21, 6.00, 7.05 and 6.21 ms, one skipped frame in the fourth run, files equal in length. `8841794` measured 6.14 and 6.16 ms in between. The new
 border flags cost 0.06 ms per frame. Race on mains power.
 
+Final version on mains power, 25 December, two runs: **5.04 and 5.19 ms** on average (P95 8.4 and 8.7), 0 skipped frames, three files of equal length. That is just above our own goal of 5 ms;
+a camera frame arrives every 40 ms.
+
 ## Emulated real car
 
 | Check | Clean runs |
 | :--- | ---: |
 | Measured car on `pink_course` and `pink_loop`, delay 6 and 8 frames, 5 random seeds, 45 s, bytes 148-153 | **20 of 20** |
 | `real_car_check --real-course` | **2 of 2** |
-| `real_car_check --delays 0 6 8` (generic car, 3 tracks x 2 mats) | **18 of 18** |
+| `real_car_check --delays 0 6 8` (generic car, 3 tracks x 2 mats) | **17 of 18** |
 | Simulator car, 3 tracks x 3 mats, delay 1 and 7 frames, 40 s | **18 of 18** |
 
-Clean means: never off the lane and never standing still for more than 1.5 s.
+Clean means: never off the lane and never standing still for more than 1.5 s. The two `real_car_check` rows were repeated with the final version and the steering limits 40/216.
+
+**The one miss** is the `hairpin` track on the dark mat without any delay, which no real car has. The corner is tight enough for chance to matter, so it was driven again with four random starts each:
+without delay 3 of 4 runs were clean (2 of 4 with the old limits 64/192), with a delay of 6 frames 4 of 4, with 8 frames 3 of 4.
 
 ## Benchmark
 
 <!-- benchmark:start -->
-_Generated by `python -m src.cli benchmark` on 2026-12-24 00:42 (Windows AMD64, Python 3.12.4), 6
+_Generated by `python -m src.cli benchmark` on 2026-12-25 00:06 (Windows AMD64, Python 3.12.4), 5
 processes at once, so a single run is faster than the FPS shown._
 
 | Metric | Result | Required |
 | :--- | ---: | ---: |
-| Real FPV videos with a track in view | **5** | — |
-| Slowest vision + control rate on them | **70 FPS** | ≥ 30 FPS |
-| Mean share of frames with a usable lane | **99.5%** | — |
+| Real FPV videos with a track in view | **6** | — |
+| Slowest vision + control rate on them | **59 FPS** | ≥ 30 FPS |
+| Mean share of frames with a usable lane | **99.4%** | — |
 | Simulator tracks | **5** | — |
 | Fewest laps in 60 s | **2** | ≥ 1 |
 | Times off the lane, all tracks | **0** | 0 |
@@ -149,19 +165,22 @@ processes at once, so a single run is faster than the FPS shown._
 
 | Video | Mat | Frames | Vision + control FPS | Vision ms (mean / P95) | Usable lane | Mean confidence | Mean wheel change per frame (%) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `8` | light | 1455 | 70 | 13.4 / 21.2 | 99.9% | 0.98 | 2.74 |
-| `20261223_184441` | pink | 1500 | 76 | 12.3 / 17.4 | 100.0% | 1.00 | 1.68 |
-| `20261223_184814` | pink | 1500 | 75 | 12.5 / 18.4 | 100.0% | 0.99 | 1.67 |
-| `20261223_191953` | light | 1621 | 80 | 11.7 / 16.4 | 99.6% | 0.99 | 2.65 |
-| `20261223_192821` | light | 1608 | 80 | 11.6 / 16.6 | 98.0% | 0.97 | 2.77 |
+| `8` | light | 1455 | 59 | 15.9 / 24.5 | 99.9% | 0.98 | 2.58 |
+| `20261223_184441` | pink | 1500 | 65 | 14.4 / 19.8 | 100.0% | 1.00 | 1.68 |
+| `20261223_184814` | pink | 1500 | 65 | 14.5 / 21.4 | 100.0% | 0.99 | 1.67 |
+| `20261223_191953` | light | 1621 | 69 | 13.5 / 19.0 | 99.6% | 0.99 | 2.59 |
+| `20261223_192821` | light | 1608 | 123 | 7.5 / 11.7 | 98.0% | 0.97 | 2.77 |
+| `20261224_210751` | pink | 3288 | 147 | 6.4 / 10.0 | 98.8% | 0.97 | 2.36 |
 
-`20260629103348` shows a bare floor without a track. The detector falsely reported a lane on 50.2% of its 1505 frames (see the limits above). It is left out of the averages.
+`20260629103348` shows a bare floor without a track. The detector falsely reported a lane on 50.0% of its 1505 frames (see the limits above). It is left out of the averages.
 
 Overlay frames (yellow = detected centreline, cyan = lane borders, orange = the point the driver aims at):
 
 ![Overlay frames of 8](assets/contact_sheet_fpv_video.jpg)
 
-![Overlay frames of 20261223_192821](assets/contact_sheet_real_car.jpg)
+![Overlay frames of 20261223_191953](assets/contact_sheet_real_car.jpg)
+
+![Overlay frames of 20261224_210751](assets/contact_sheet_pink_mat.jpg)
 
 ![Throughput](assets/bench_video_fps.png)
 
@@ -173,17 +192,17 @@ Overlay frames (yellow = detected centreline, cyan = lane borders, orange = the 
 
 | Track | Mat | Car | Laps | Off the lane | Distance / lap (m) | CTE RMSE (cm) | Worst CTE / half lane (cm) | Vision + control FPS |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `oval` | dark_mat | simulator car | **3** | **0** | 30.5 / 8.2 | 1.6 | 3.7 / 14 | 103 |
-| `s_curve` | white_board | simulator car | **3** | **0** | 28.8 / 9.0 | 2.2 | 4.7 / 14 | 95 |
-| `hairpin` | dark_mat | simulator car | **2** | **0** | 27.8 / 11.6 | 2.7 | 6.9 / 14 | 103 |
-| `pink_course` | pink_mat | measured real car | **2** | **0** | 15.1 / 7.3 | 4.7 | 11.8 / 14 | 92 |
-| `pink_loop` | pink_mat | measured real car | **4** | **0** | 24.7 / 5.6 | 3.2 | 8.6 / 14 | 94 |
+| `oval` | dark_mat | simulator car | **3** | **0** | 30.5 / 8.2 | 1.6 | 3.7 / 14 | 124 |
+| `s_curve` | white_board | simulator car | **3** | **0** | 28.8 / 9.0 | 2.2 | 4.7 / 14 | 112 |
+| `hairpin` | dark_mat | simulator car | **2** | **0** | 27.8 / 11.6 | 2.7 | 6.9 / 14 | 123 |
+| `pink_course` | pink_mat | measured real car | **2** | **0** | 14.8 / 7.3 | 5.2 | 13.0 / 14 | 110 |
+| `pink_loop` | pink_mat | measured real car | **4** | **0** | 25.0 / 5.6 | 3.0 | 8.2 / 14 | 111 |
 
 ![Simulator races](assets/bench_sim_traces.png)
 
 ### Tuner
 
-6 candidates x 3 tracks x 20 s, then the best one against the current gains in full 60 s races (473 s in total). Only the simulator car's gains are tuned, never `live_r_*`.
+12 candidates x 3 tracks x 20 s, then the best one against the current gains in full 60 s races (468 s in total). Only the simulator car's gains are tuned, never `live_r_*`.
 
 | Candidate | Status | Laps/min (projected) | CTE RMSE (cm) |
 | :--- | ---: | ---: | ---: |
@@ -192,7 +211,13 @@ Overlay frames (yellow = detected centreline, cyan = lane borders, orange = the 
 | r_kp x1.2 | clean | 3.11 | 1.75 |
 | r_near_weight -0.1 | clean | 3.07 | 2.17 |
 | baseline | clean | 3.07 | 2.17 |
+| r_brake_from +0.1 | clean | 3.07 | 2.38 |
+| r_kd x0.5 | clean | 3.06 | 2.19 |
+| r_near_weight +0.1 | clean | 3.03 | 2.22 |
+| r_brake_from -0.1 | clean | 3.03 | 2.07 |
+| r_kp x0.8 | clean | 2.99 | 2.90 |
 | r_kd x1.5 | clean | 2.78 | 1.98 |
+| r_max_speed -10 | clean | 2.61 | 2.01 |
 
 | Full race | Track | Laps | Off the lane | Distance (m) | CTE RMSE (cm) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
