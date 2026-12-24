@@ -1,81 +1,84 @@
 # Testing & Verification Strategy
 
-## 1. Philosophy
-Autonomous robotics fails silently when perception, control, recording, or hardware safety drifts out of sync. Our verification strategy follows a **5-layer testing pyramid** that validates every component deterministically in CI/local `pytest` runs as well as empirically on real course FPV videos and live hardware.
+## 1. Idea
+
+A driving stack can fail without an error message: the line is drawn beside the lane, the lock lets go too early, one file is a frame short.
+So every layer is tested on its own, then together, and every failure seen on the real car becomes a test with the recorded frames or
+signals of that run.
 
 ```mermaid
 flowchart TB
-    L5["Layer 5: Live Track & Race-Day Checklist\n(Physical RC Car + Pulse Calibration + E-STOP Verification)"]
-    L4["Layer 4: Real-Video Replay Validation\n(Dark Printed Mat + White Marker Board FPV Corpus)"]
-    L3["Layer 3: Closed-Loop Simulation Regression\n(1-Min Race: >= 1 Lap, 0 Lane Departures, Multi-Track)"]
-    L2["Layer 2: Integration & API Safety Tests\n(Unified Pipeline, Synchronized Bundle, FastAPI & E-STOP)"]
-    L1["Layer 1: Fast Unit Tests\n(Vision Polarity/Accuracy, Controller Directionality, UDP Checksum)"]
-
+    L5["5. The car on the mat\n(DEMO_GUIDE: pulses, straight run, E-STOP, one slow lap)"]
+    L4["4. Recordings and stress\n(benchmark, real_car_check, live_stress)"]
+    L3["3. Closed loop\n(60 s races: at least a lap, never off the lane)"]
+    L2["2. Integration\n(pipeline, recording bundle, web API, E-STOP)"]
+    L1["1. Units\n(detector, driver, packets)"]
     L1 --> L2 --> L3 --> L4 --> L5
 ```
 
 ---
 
-## 2. Testing Layers & Concrete Assertions
+## 2. What is tested where
 
-### Layer 1: Unit Tests (`tests/test_vision.py`, `tests/test_controller.py`, `tests/test_hardware.py`)
-- **Vision Centerline Accuracy (`test_vision.py`):**
-  - Synthesize calibrated FPV frames for **both** Dark Printed Mat (white dashed centerline) and White Marker Board (black dashed centerline) at known lateral offsets (left, center, right) and headings.
-  - Verify polarity auto-detection (`dark_road` vs. `light_road`), centerline tracking RMSE within acceptable pixel tolerance, confidence score > 0.5 on clean frames, and graceful low-confidence reporting on blank/occluded frames.
-- **Controller Directionality & Safety (`test_controller.py`):**
-  - Lane centered & straight → `wheel ≈ 50.0%` (± 2%).
-  - Lane shifted right / curving right → `wheel > 50.0%`.
-  - Lane shifted left / curving left → `wheel < 50.0%`.
-  - `speed` ALWAYS constrained to `[0.0, 100.0]` (never negative / no reverse).
-  - High curvature produces strictly lower `speed` than straightaway.
-  - Consecutive lost-lane frames (`>= lost_lane_stop_frames`) force `speed == 0.0%`.
-  - Slew-rate limiter prevents sudden step spikes in `wheel`.
-- **Hardware Protocol & Safety (`test_hardware.py`):**
-  - Verify 16-byte UDP packet structure matches `naomital/my-car-control`: header bytes, `packet[9]` steering, `packet[10]` throttle, and `packet[14] == packet[9] ^ packet[10] ^ packet[11]`.
-  - Verify `wheel=50%, speed=0%` produces `(0x80, 0x80)` stop+center.
-  - Verify `invert_steering`, `steering_trim`, and `throttle_min_move` calibration mappings.
-  - Verify watchdog triggers stop+center after timeout and `emergency_stop()` latches cleanly.
+| File | Covers |
+| :--- | :--- |
+| `test_vision.py` | A centred and a shifted car on all three mats, blank frame, full-HD speed; the mat vote on real frames in dim light; the end of the traced path at a real corner; the inner border beside the car |
+| `test_controller.py` | Direction and centring, braking before a bend, slow speed-up, lost lane, slew limit, speed dial; **recorded corners of 23 Dec 2026**: approach and exit equal to the version that drove cleanly, no early lock while the inner border runs beside the car, prompt release, lock at a sharp apex, calm straights |
+| `test_corridor_racing.py` | Line extraction, tracing, border sweeps, vetoes, corner lock, throttle window, optional reverse recovery (off by default), the emulated car, the CV view |
+| `test_real_course.py` | Real camera frames on which the line once sat beside the lane; real-car preset; no outside swing before a corner; both mats with the emulated real car |
+| `test_hardware.py` | **`test_starter_repo_protocol_byte_parity`** (packets equal to the starter script's, byte by byte), **`test_strict_forward_only_throttle_clamping`** (no throttle byte below `0x80`), trim, inversion, watchdog, E-STOP |
+| `test_recorder.py` | Three files, header `time,frame,wheel,speed`, one row per frame, equal frame counts and FPS, overlay drawing |
+| `test_live_latency.py` | Decoder flags and fallback, latest-frame slot, sending before drawing, keep-alive and dead-man stop |
+| `test_simulator_e2e.py` | 60 s races on `oval`, `s_curve` and `hairpin`: at least one lap, 0 departures |
+| `test_edge_cases.py` | Extreme situations, see section 3 |
+| `test_video_upload.py` | Uploading a video in the web app: listed, replayed and recorded frame by frame; broken, empty, too large and wrongly named files |
+| `test_web_api.py` | Modes, calibration and saving, pulses, race start and stop, streams, manual drive, E-STOP latch, ZIP download |
 
-### Layer 2: Integration, Recording & Web API Tests (`tests/test_recorder.py`, `tests/test_web_api.py`)
-- **Synchronized Race Bundle (`test_recorder.py`):**
-  - Run pipeline on a multi-frame clip; verify all 3 files exist (`original.mp4`, `overlay.mp4`, `telemetry.csv`).
-  - Verify `telemetry.csv` exact header is `time,frame,wheel,speed`.
-  - Verify `len(csv_rows) == original_frame_count == overlay_frame_count` and FPS matches source.
-  - Verify timestamps are monotonically increasing (`t_i = i / fps`) and `wheel, speed ∈ [0, 100]`.
-  - Verify both MP4 files reopen cleanly with OpenCV and decode valid frames.
-- **Web API & E-STOP (`test_web_api.py`):**
-  - Use FastAPI `TestClient` (`httpx`) to verify `/api/status`, mode switching, live calibration parameter updates (`invert_steering`, `steering_trim`, `throttle_min_move`), bounded manual pulse test endpoints, ZIP bundle export, and immediate `/api/estop` latch + recovery.
+Real frames and signals live in `tests/data/`. They are small, so the tests need no recording from `runs/`.
 
-### Layer 3: Closed-Loop Simulation Regression (`tests/test_simulator_e2e.py`)
-- Execute full **60-second autonomous races** in the FPV simulator across multiple track geometries (`oval`, `s_curve`, `hairpin`) and visual themes (`dark_mat`, `white_board`).
-- **Hard Pass Assertions:**
-  - `completed_laps >= 1` within `60.0s` (target: multiple laps).
-  - `lane_departures == 0` (car never leaves lane boundaries).
-  - Synchronized bundle integrity passes Layer 2 checks.
+## 3. Extreme situations and edge cases (מקרי קצה)
 
-### Layer 4: Performance & Real-Video Replay Validation (`src/benchmark/evaluator.py`)
-- Batch-run the vision + control + recorder pipeline across real FPV recordings in `data/raw_videos/` spanning both Dark Printed Mat (`20261108112*.mp4`) and White Marker Board (`Ex4_FPV/*.mp4`).
-- **Quantitative Gates:**
-  - Mean processing speed **≥ 30 FPS** on standard laptop CPU (mean latency ≤ 33.3 ms, P95 latency tracked).
-  - High valid-detection rate across both track types.
-  - Steering smoothness (mean absolute wheel delta / jerk) stays bounded without high-frequency oscillation.
-  - Visual spot-check of rendered `overlay.mp4` frames confirms the yellow centerline locks onto the real dashed centerline and HUD commands match turn direction.
+The rule behind all of them: **whatever happens, the outputs stay valid, the car never drives backwards, and without a lane it stops.**
 
-### Layer 5: Live Class Demo & Hardware Pre-Flight (`docs/DEMO_GUIDE.md`)
-- Wheels-up bench test using the smartphone Calibration Panel's bounded pulse buttons (`Left`, `Right`, `Forward`) to verify `invert_steering`, `steering_trim`, and `throttle_min_move` in < 30 seconds.
-- Live E-STOP response check before placing the car on the track.
+| Situation | What is tried | Expected |
+| :--- | :--- | :--- |
+| **No lane in the picture** | black, white, grey, pink without lines, noise, checkerboard, stripes | the car does not start |
+| **Unusual pictures** | 160×90 up to 3840×2160, odd sizes, portrait, a size that changes in the middle of a race | accepted, no crash |
+| **Bad light, bad camera** | dark, over-exposed, noise, motion blur, low contrast, JPEG artefacts, glare, tilted camera | valid wheel and speed |
+| **One broken frame** | black, white or noise in the middle of a good lane | the car does not stop, the wheel does not jump |
+| **Camera covered** | hand over the lens during a race, then away | stops after 0.4 s, drives on once the lane is back |
+| **Lane that flickers** | missing in every third frame | the car does not start |
+| **Impossible values** | random signals; wheel and speed far below 0 and above 100; extreme trim | limited; never a reverse byte |
+| **Lost Wi-Fi** | the network fails while sending | no crash |
+| **Program hangs** | no command for more than 0.5 s | the watchdog stops the car |
+| **E-STOP during driving** | commands arrive at the same moment | E-STOP wins |
+| **Damaged videos** | missing, empty, not a video | a clear error message |
+| **Very short races, odd frame rates** | 1, 2 and 7 frames at 5, 24.98, 29.97 and 60 FPS | three files with equal length |
+| **Bad start in the simulator** | beside the middle, turned, both | returns to the lane |
+| **Start off the track** | next to the mat, three positions | never drives off |
+| **Buttons at the wrong moment** | stop without a race, start twice, E-STOP before the start | refused politely, no crash |
+| **Wrong or hostile requests** | unknown mode, track or mat, speed limits out of range, file names such as `../../config` | refused; no access outside the folder |
+| **Senseless race length** | negative, zero, a thousandth of a second | the race ends by itself |
+| **Uploads** | not a video, empty, too large, same name twice, Hebrew name, during a race | refused or stored safely |
 
----
+**Not covered by a test, on purpose:** a flat battery, a slipping wheel or an object on the track. The car has no sensor for them; a person with the E-STOP button is the safeguard.
 
-## 3. Running Tests
+## 4. Checks outside `pytest`
+
+| Check | Pass |
+| :--- | :--- |
+| `python -m src.cli benchmark` | ≥ 1 lap and 0 departures on all five tracks, ≥ 30 FPS on every video |
+| `python -m src.benchmark.real_car_check --delays 0 6 8` | all runs clean; last result 17 of 18, [explained here](RESULTS.md#emulated-real-car) |
+| `python -m src.benchmark.real_car_check --real-course` | all runs clean |
+| `python -m src.benchmark.live_stress --duration 25` | 0 skipped frames, equal frame counts, vision ≤ 5 ms on average; last result 5.0 and 5.2 ms |
+| `python -m src.benchmark.topdown` | at least one lap of the real car in under 60 s |
+| Replay of recordings | Changes to the driver are replayed over the recorded runs. That shows the reaction to each picture, not what the car would have done next. |
+
+## 5. Running
 
 ```bash
-# Run full automated test suite
-pytest -v
-
-# Run only fast unit & recording tests
-pytest tests/test_vision.py tests/test_controller.py tests/test_recorder.py -v
-
-# Run end-to-end 1-minute simulation race regression
-pytest tests/test_simulator_e2e.py -v
+pytest -v                                   # everything
+pytest tests/test_vision.py tests/test_controller.py tests/test_hardware.py   # the fast part
 ```
+
+The latency tests need a machine that is not busy with something else.

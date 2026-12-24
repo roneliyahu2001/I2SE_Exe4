@@ -111,14 +111,6 @@
           <canvas id="cvCanvas" width="320" height="160" aria-label="What the computer sees"></canvas>
           <img id="cvImg" alt="What the computer sees" hidden />
         </div>
-        <label class="cv-driver">Autonomous driver
-          <select id="stackSel">
-            <option value="classic">Classic (proven)</option>
-            <option value="racing">Racing (experimental)</option>
-            <option value="custom" disabled>Custom (config file)</option>
-          </select>
-        </label>
-        <small id="stackHint" class="hint" hidden>Stop the race to change the driver. 💾 Save Config keeps it after a restart.</small>
       </section>
 
       <section class="card side-card" id="speedDial">
@@ -162,7 +154,7 @@
         <label class="slider">Manual speed <b id="manualSpeedOut">–</b>
           <input type="range" id="manualSpeed" min="0" max="100" step="1" value="16" aria-label="Manual motor power %" />
         </label>
-        <p class="hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows to drive · <kbd>X</kbd> stop · <kbd>C</kbd> center · <kbd>Space</kbd>/<kbd>Esc</kbd> E-STOP</p>
+        <p class="hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows to drive · <kbd>Shift</kbd> full steering lock · <kbd>X</kbd> stop · <kbd>C</kbd> center · <kbd>Space</kbd>/<kbd>Esc</kbd> E-STOP</p>
       </div>
 
       <details class="sub">
@@ -177,6 +169,11 @@
       <h2>Source</h2>
       <div class="mode-opts" data-for="video">
         <label>Video <select id="videoSel"></select></label>
+        <button id="uploadBtn" class="btn upload">⬆ Upload your own video</button>
+        <input type="file" id="uploadFile" accept="video/*,.mp4,.mov,.m4v,.avi,.mkv,.webm" hidden />
+        <progress id="uploadBar" max="100" value="0" hidden></progress>
+        <p id="uploadMsg" class="muted small" role="status">A video filmed by the car's own camera (FPV), up to 500 MB: MP4, MOV, AVI, MKV or WebM.
+          A video of the car from above shows no lane to follow.</p>
       </div>
       <div class="mode-opts" data-for="sim mock">
         <label>Track <select id="trackSel"></select></label>
@@ -192,25 +189,27 @@
     <!-- 7. Calibration -->
     <details class="card" open>
       <summary><h2>Race-Day Calibration</h2></summary>
-      <p class="muted small">Loaded from the config file at start. Changes apply now; 💾 Save Config keeps them, the speed
-        sliders and the driver for the next runs.</p>
-      <label>Polarity
-        <select id="cal_polarity_mode">
-          <option value="auto">auto</option>
-          <option value="dark_road">dark_road (dark mat)</option>
-          <option value="light_road">light_road (white board)</option>
+      <p class="muted small">Loaded from the config file at start. Changes apply now; 💾 Save Config keeps them, the mat
+        and the speed sliders for the next runs. A new mat applies to the next race.</p>
+      <label>Track mat (the detector looks for this)
+        <select id="cal_theme">
+          <option value="auto">auto (recommended)</option>
+          <option value="light">white marker board</option>
+          <option value="pink">pink foam mat</option>
+          <option value="dark">dark printed mat</option>
         </select>
       </label>
       <label class="check"><input type="checkbox" id="cal_invert_steering" /> Invert steering</label>
       <label class="slider">Steering trim <output id="trimOut">0.0</output>%
         <input type="range" id="cal_steering_trim" min="-15" max="15" step="0.5" value="0" />
       </label>
-      <label class="check"><input type="checkbox" id="cal_reverse_recovery_enabled" /> Reverse recovery on lane loss (optional / keep OFF for official forward-only grading). Racing driver only; not saved.</label>
+      <label class="check"><input type="checkbox" id="cal_reverse_recovery_enabled" /> Reverse recovery on lane loss (optional / keep OFF for official forward-only grading). Not saved.</label>
       <div class="row">
         <button class="btn" data-pulse="left">⟲ Test Left</button>
         <button class="btn" data-pulse="right">Test Right ⟳</button>
         <button class="btn" data-pulse="forward">Gentle Forward</button>
       </div>
+      <p id="pulseMsg" class="muted small"></p>
       <div class="row">
         <button id="applyCal" class="btn">Apply</button>
         <button id="saveCal" class="btn go">💾 Save Config</button>

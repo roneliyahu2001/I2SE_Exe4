@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import math
 import shutil
 import threading
@@ -14,9 +13,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from src.benchmark.real_car_check import CHECK_THROTTLE, CarModel, CheckResult, RealCarEmulator, run_check, with_stack
+from src.benchmark.real_car_check import CHECK_THROTTLE, CarModel, CheckResult, RealCarEmulator, run_check
 from src.config import DEFAULT_CONFIG_PATH, ControlConfig, HardwareConfig, SimulatorConfig, VisionConfig, load_config
-from src.control.controller import AutonomousController, RacingController, build_controller
+from src.control.controller import RacingController, build_controller
 from src.hardware.live_stream import _LatestFrameSource
 from src.hardware.rc_car_adapter import (
     MockTransport,
@@ -39,7 +38,6 @@ from src.vision.corridor_tracker import (
     extract_thin_lines,
 )
 from src.vision.corridor_trace import (
-    AMBIGUOUS,
     DASH,
     SOLID,
     CorridorGeometry,
@@ -48,7 +46,6 @@ from src.vision.corridor_trace import (
     TraceRow,
 )
 from src.vision.cv_debug import render_cv_debug
-from src.vision.lane_detector import PolarityAdaptiveLaneDetector
 from web.server import create_app
 
 DT = 1.0 / 30.0
@@ -118,11 +115,10 @@ def test_signal_filter_damps_one_frame_spikes() -> None:
 
 
 def test_detector_and_controller_factories() -> None:
-    assert isinstance(build_lane_detector(VisionConfig(detector="bev")), PolarityAdaptiveLaneDetector)
-    live = build_lane_detector(VisionConfig(detector="corridor"), live=True)
+    sim, live = build_lane_detector(VisionConfig()), build_lane_detector(VisionConfig(), live=True)
+    assert isinstance(sim, CorridorLaneDetector) and sim.cfg.horizon == VisionConfig().horizon
     assert isinstance(live, CorridorLaneDetector) and live.cfg.horizon == VisionConfig().live_horizon
-    assert isinstance(build_controller(ControlConfig(controller="classic")), AutonomousController)
-    assert isinstance(build_controller(ControlConfig(controller="racing")), RacingController)
+    assert isinstance(build_controller(ControlConfig()), RacingController)
 
 
 # ---------------------------------------------------------------- controller
@@ -239,10 +235,9 @@ def test_emulator_models_the_physical_car() -> None:
     assert emu.stalled_frames == 1
 
 
-@pytest.mark.parametrize("stack", ["classic", "racing"])
-def test_clean_run_with_real_car_delay(stack: str) -> None:
-    """~200 ms loop delay on the oval: both selectable stacks stay in lane and keep rolling."""
-    r = run_check(with_stack(load_config(), stack), "oval", "dark_mat", CarModel(delay_frames=6), duration_sec=12.0)
+def test_clean_run_with_real_car_delay() -> None:
+    """~200 ms loop delay on the oval: the car stays in its lane and keeps rolling."""
+    r = run_check(load_config(), "oval", "dark_mat", CarModel(delay_frames=6), duration_sec=12.0)
     assert r.off_track == 0 and r.stalled_frames == 0 and r.progress_m > 2.0
 
 
@@ -266,7 +261,6 @@ def _app(tmp_path: Path):
     (tmp_path / "runs").mkdir()
     cfg = load_config(cfg_path)
     cfg.hardware.throttle_min_move_byte, cfg.hardware.throttle_max_byte = 0x94, 0x98  # not the live calibration
-    cfg.vision.detector, cfg.control.controller = "bev", "classic"
     return create_app(cfg=cfg, config_path=cfg_path, runs_root=tmp_path / "runs")
 
 
@@ -325,17 +319,13 @@ def test_cv_debug_ws_renders_only_while_watched_and_shuts_down(tmp_path: Path) -
         assert not worker.is_alive()
 
 
-def test_throttle_and_autonomy_endpoints(tmp_path: Path) -> None:
+def test_throttle_endpoint(tmp_path: Path) -> None:
     with TestClient(_app(tmp_path)) as client:
         r = client.post("/api/throttle", json={"max_delta": 2}).json()
         assert (r["min_hex"], r["max_hex"]) == ("0x94", "0x9A")
         assert client.post("/api/throttle", json={"min_byte": 0x70}).status_code == 400
         assert client.post("/api/throttle", json={"min_byte": 0xA0}).status_code == 400  # min > max
         assert client.get("/api/status").json()["throttle_range"]["max_byte"] == 0x9A
-        assert client.get("/api/status").json()["autonomy"]["stack"] == "classic"
-        r = client.post("/api/autonomy", json={"stack": "racing"}).json()
-        assert (r["detector"], r["controller"]) == ("corridor", "racing")
-        assert client.post("/api/autonomy", json={"stack": "nope"}).status_code == 400
 
 
 def test_mock_car_does_not_read_steering_boost_as_speed() -> None:
@@ -658,13 +648,14 @@ def test_emulator_check_fails_a_car_that_stops_for_good() -> None:
     assert not CheckResult("hairpin", "dark_mat", 6, 0.0, 0, 6.1, 0, 0, 20.0).clean
 
 
-def test_save_config_keeps_the_chosen_driver(tmp_path: Path) -> None:
+def test_save_config_keeps_the_chosen_mat(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
-        assert client.post("/api/autonomy", json={"stack": "racing"}).status_code == 200
+        assert client.post("/api/calibration", json={"theme": "light"}).status_code == 200
+        assert client.post("/api/calibration", json={"theme": "blue"}).status_code == 400
         client.post("/api/config/save")
     cfg = load_config(tmp_path / "default.yaml")
-    assert (cfg.vision.detector, cfg.control.controller) == ("corridor", "racing")
+    assert cfg.vision.theme == "light"
     assert cfg.control.reverse_recovery_enabled is False
 
 
@@ -676,15 +667,13 @@ def test_drivers_speed_range_fills_the_whole_throttle_window() -> None:
     from src.hardware.rc_car_adapter import speed_to_throttle_byte
 
     hw = HardwareConfig(throttle_min_move_byte=0x94, throttle_max_byte=0xA0)
-    for name in ("classic", "racing"):
-        c = build_controller(ControlConfig(controller=name, r_max_speed=60.0))
-        lo, hi = c.speed_range()
-        assert 0.0 < lo < hi <= 100.0
-        assert speed_to_throttle_byte(lo, hw, (lo, hi)) == 0x94   # tightest corner: the minimum
-        assert speed_to_throttle_byte(hi, hw, (lo, hi)) == 0xA0   # straight: the maximum
-        assert speed_to_throttle_byte(0.5 * (lo + hi), hw, (lo, hi)) == 0x9A
-        assert speed_to_throttle_byte(1.0, hw, (lo, hi)) == 0x94  # crawl below the range still moves
-        assert speed_to_throttle_byte(0.0, hw, (lo, hi)) == 0x80  # a stop stays a stop
+    lo, hi = build_controller(ControlConfig(r_max_speed=60.0)).speed_range()
+    assert 0.0 < lo < hi <= 100.0
+    assert speed_to_throttle_byte(lo, hw, (lo, hi)) == 0x94   # tightest corner: the minimum
+    assert speed_to_throttle_byte(hi, hw, (lo, hi)) == 0xA0   # straight: the maximum
+    assert speed_to_throttle_byte(0.5 * (lo + hi), hw, (lo, hi)) == 0x9A
+    assert speed_to_throttle_byte(1.0, hw, (lo, hi)) == 0x94  # crawl below the range still moves
+    assert speed_to_throttle_byte(0.0, hw, (lo, hi)) == 0x80  # a stop stays a stop
     # a wider window really changes the speed (the old dial inside a 4-byte window did not)
     narrow, wide = HardwareConfig(throttle_min_move_byte=0x94, throttle_max_byte=0x98), hw
     assert speed_to_throttle_byte(60.0, wide, (25.0, 60.0)) - speed_to_throttle_byte(60.0, narrow, (25.0, 60.0)) == 8

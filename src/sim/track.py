@@ -50,9 +50,17 @@ class TrackModel:
         margin_m: float = 0.70,
         texture_supersample: float = 2.0,
         border_width_m: float = 0.013,
+        left_border_m: Optional[np.ndarray] = None,
+        right_border_m: Optional[np.ndarray] = None,
+        mat_m: Optional[tuple[float, float, float, float]] = None,
     ) -> None:
+        """``left_border_m`` / ``right_border_m``: the lines as drawn on a real mat (closed polygons, driven
+        clockwise: left = outer), instead of a constant distance from the dashes. ``mat_m``: x0, y0, x1, y1."""
         self.name = name
         self.theme = theme
+        self.borders_m = None if left_border_m is None or right_border_m is None else (
+            np.asarray(left_border_m, dtype=np.float64), np.asarray(right_border_m, dtype=np.float64))
+        self.mat_m = mat_m
         self.lane_width_m = float(lane_width_m)
         self.lane_half_width_m = 0.5 * self.lane_width_m
         # Texture is rendered supersampled (default 2x) so the low 5.5 cm FPV camera sees crisp
@@ -94,6 +102,14 @@ class TrackModel:
         self.tex_w = int(math.ceil(self.world_w_m * self.ppm))
         self.tex_h = int(math.ceil(self.world_h_m * self.ppm))
         self.texture: np.ndarray = self._render_texture()
+
+    def in_lane(self, x_m: float, y_m: float, lateral_error_m: float) -> bool:
+        """Is this point between the two borders?"""
+        if self.borders_m is None:
+            return abs(lateral_error_m) <= self.lane_half_width_m
+        outer, inner = (b.astype(np.float32) for b in self.borders_m)
+        p = (float(x_m), float(y_m))
+        return cv2.pointPolygonTest(outer, p, False) >= 0 and cv2.pointPolygonTest(inner, p, False) <= 0
 
     def world_to_tex(self, wx: np.ndarray | float, wy: np.ndarray | float) -> tuple[np.ndarray, np.ndarray]:
         tx = (np.asarray(wx, dtype=np.float32) - self.origin_x_m) * self.ppm
@@ -320,6 +336,8 @@ class TrackModel:
         by0 = max(pad_px, int(np.min(pts_px[:, 1]) - rad_px))
         bx1 = min(self.tex_w - pad_px, int(np.max(pts_px[:, 0]) + rad_px))
         by1 = min(self.tex_h - pad_px, int(np.max(pts_px[:, 1]) + rad_px))
+        if self.mat_m is not None:
+            (bx0, by0), (bx1, by1) = self._to_px(np.asarray(self.mat_m, dtype=np.float64).reshape(2, 2)).tolist()
 
         # Soft contact shadow under the board edge
         shadow = np.zeros((self.tex_h, self.tex_w), dtype=np.float32)
@@ -343,6 +361,8 @@ class TrackModel:
         # Solid black outer lane borders (marker tape) + black dashed centerline
         left_edge = self.centerline_m - self.right_normals * self.lane_half_width_m
         right_edge = self.centerline_m + self.right_normals * self.lane_half_width_m
+        if self.borders_m is not None:
+            left_edge, right_edge = self.borders_m
         border_thick = max(3, int(round(self.border_width_m * self.ppm)))
         cv2.polylines(tex, [self._to_px(left_edge)], True, (26, 26, 28), border_thick, cv2.LINE_AA)
         cv2.polylines(tex, [self._to_px(right_edge)], True, (26, 26, 28), border_thick, cv2.LINE_AA)
@@ -418,4 +438,7 @@ def load_track(path: str | Path, theme_override: Optional[str] = None) -> TrackM
         start_s_m=float(raw.get("start_s_m", 0.30)),
         border_width_m=float(raw.get("border_width_m", 0.013)),
         texture_supersample=float(raw.get("texture_supersample", 2.0)),
+        left_border_m=raw.get("left_border_m"),
+        right_border_m=raw.get("right_border_m"),
+        mat_m=raw.get("mat_m"),
     )

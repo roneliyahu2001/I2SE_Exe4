@@ -1,239 +1,210 @@
-"""Unit tests verifying Ex4 steering (0-100%, 50%=straight) and forward-only speed (0-100%)."""
+"""RacingController: steering 0-100 % (50 = straight), forward-only speed 0-100 %."""
 
 from __future__ import annotations
 
+import csv
+from pathlib import Path
+from typing import NamedTuple
+
 import pytest
 
-from src.config import ControlConfig
-from src.control.controller import AutonomousController
-from src.interfaces import LaneDetection
+from src.config import ControlConfig, load_config
+from src.control.controller import RacingController, build_controller
+from src.interfaces import ControlCommand, LaneDetection
+
+DT = 1 / 30.0
+
+
+def _det(offset: float = 0.0, look: float = 0.0, turn: float = 0.0, end: float = 0.0, conf: float = 0.9,
+         found: bool = True, wall: bool = False) -> LaneDetection:
+    return LaneDetection(lateral_offset=offset, lookahead=look, turn=turn, path_end_x=end,
+                         inner_wall_left=wall, inner_wall_right=wall,
+                         confidence=conf if found else 0.0, found=found, detection_mode="dash" if found else "none")
+
+
+def _drive(ctrl: RacingController, det: LaneDetection, n: int = 30) -> ControlCommand:
+    for _ in range(n):
+        cmd = ctrl.compute(det, DT)
+    return cmd
 
 
 def test_straight_lane_keeps_wheel_centered() -> None:
-    ctrl = AutonomousController(ControlConfig())
-    det = LaneDetection(lateral_offset=0.0, heading_error=0.0, curvature=0.0, confidence=0.95)
-    cmd = ctrl.compute(det, dt=1 / 30.0)
+    cmd = _drive(build_controller(ControlConfig()), _det())
     assert abs(cmd.wheel - 50.0) < 1.0
     assert 50.0 < cmd.speed <= 100.0
     assert not cmd.safety_stop
 
 
-def test_lane_right_steers_above_50() -> None:
-    ctrl = AutonomousController(ControlConfig())
-    det = LaneDetection(lateral_offset=0.35, heading_error=0.25, curvature=0.1, confidence=0.9)
-    cmd = ctrl.compute(det, dt=1 / 30.0)
-    assert cmd.wheel > 52.0
-    assert 0.0 <= cmd.wheel <= 100.0
-    assert 0.0 <= cmd.speed <= 100.0
+@pytest.mark.parametrize("side", [1, -1])
+def test_steers_towards_the_lane(side: int) -> None:
+    cmd = _drive(build_controller(ControlConfig()), _det(offset=0.35 * side, look=0.25 * side))
+    assert (cmd.wheel - 50.0) * side > 2.0
+    assert 0.0 <= cmd.wheel <= 100.0 and 0.0 < cmd.speed <= 100.0
 
 
-def test_lane_left_steers_below_50() -> None:
-    ctrl = AutonomousController(ControlConfig())
-    det = LaneDetection(lateral_offset=-0.35, heading_error=-0.25, curvature=0.1, confidence=0.9)
-    cmd = ctrl.compute(det, dt=1 / 30.0)
-    assert cmd.wheel < 48.0
-    assert 0.0 <= cmd.wheel <= 100.0
-    assert 0.0 <= cmd.speed <= 100.0
+def test_a_bend_ahead_slows_the_car_before_it_steers_hard() -> None:
+    straight = _drive(build_controller(ControlConfig()), _det())
+    approach = _drive(build_controller(ControlConfig()), _det(turn=0.38))  # seen, still below the steering threshold
+    corner = _drive(build_controller(ControlConfig()), _det(0.2, 0.8, 0.8))
+    assert 0.0 < corner.speed < approach.speed < straight.speed
+    assert abs(approach.wheel - 50.0) < 10.0 and corner.wheel > 90.0
 
 
-def test_curvature_slows_forward_speed_without_reverse() -> None:
+def test_brakes_at_once_and_speeds_up_gradually() -> None:
+    cfg, corner = ControlConfig(), _det(0.2, 0.8, 0.8)
+    ctrl = build_controller(cfg)
+    fast = _drive(ctrl, _det()).speed
+    slow = _drive(ctrl, corner, 3).speed
+    assert slow <= cfg.r_min_speed + 1.0 < fast
+    speeds = [ctrl.compute(_det(), DT).speed for _ in range(60)]
+    assert all(b - a <= cfg.r_speed_rise_per_s * DT + 1e-6 for a, b in zip([slow] + speeds, speeds))
+    assert speeds[-1] == pytest.approx(fast, abs=0.5)
+
+
+def test_lost_lane_holds_briefly_then_stops() -> None:
     cfg = ControlConfig()
-    straight_cmd = AutonomousController(cfg).compute(
-        LaneDetection(lateral_offset=0.0, heading_error=0.0, curvature=0.0, confidence=0.95),
-        dt=1 / 30.0,
-    )
-    curve_cmd = AutonomousController(cfg).compute(
-        LaneDetection(lateral_offset=0.4, heading_error=0.5, curvature=1.2, confidence=0.95),
-        dt=1 / 30.0,
-    )
-    assert 0.0 <= curve_cmd.speed < straight_cmd.speed <= 100.0
+    ctrl = build_controller(cfg)
+    held = _drive(ctrl, _det(0.3, 0.3)).wheel
+    lost = [ctrl.compute(_det(found=False), DT) for _ in range(int(cfg.r_lost_hold_s / DT) + 3)]
+    assert not lost[0].safety_stop and lost[0].wheel > 50.0 and held > 50.0
+    assert lost[-1].safety_stop and lost[-1].speed == 0.0
+    # a lane seen with too little confidence is no lane
+    ctrl = build_controller(cfg)
+    assert _drive(ctrl, _det(conf=cfg.r_min_conf - 0.05), 30).speed == 0.0
 
 
-def test_lost_lane_triggers_safety_stop() -> None:
-    cfg = ControlConfig(lost_lane_stop_frames=4, min_confidence_to_drive=0.25)
-    ctrl = AutonomousController(cfg)
-    lost = LaneDetection(confidence=0.05)
-    for _ in range(4):
-        cmd = ctrl.compute(lost, dt=1 / 30.0)
-    assert cmd.safety_stop is True
-    assert cmd.speed == 0.0
-
-
-def test_slew_rate_limits_single_frame_spike() -> None:
-    cfg = ControlConfig(max_wheel_delta_per_step=10.0, wheel_ema_alpha=1.0)
-    ctrl = AutonomousController(cfg)
-    det = LaneDetection(lateral_offset=1.0, heading_error=1.0, curvature=0.5, confidence=1.0)
-    cmd = ctrl.compute(det, dt=1 / 30.0)
-    assert cmd.wheel <= 60.5
-
-
-DT = 1 / 30.0
-
-
-def _det(lat: float = 0.0, head: float = 0.0, curv: float = 0.0, conf: float = 0.9, mode: str = "bev_dash") -> LaneDetection:
-    return LaneDetection(lateral_offset=lat, heading_error=head, curvature=curv, confidence=conf, detection_mode=mode)
-
-
-def test_proactive_slowdown_before_and_during_turn() -> None:
-    """A corner seen only at the far lookahead (heading, curvature) already cuts speed."""
+def test_slew_limits_a_single_frame_spike() -> None:
     cfg = ControlConfig()
-    straight = AutonomousController(cfg).compute(_det(), DT).speed
-    # Turn visible at the lookahead only: car still centred, wheel barely moving yet
-    approach = AutonomousController(cfg).compute(_det(lat=0.0, head=0.35, curv=0.4), DT).speed
-    inside = AutonomousController(cfg).compute(_det(lat=0.3, head=0.6, curv=1.0), DT).speed
-    assert inside < approach < straight
-    assert straight - approach >= 10.0
-    assert cfg.speed_min_cruise <= inside
+    ctrl = build_controller(cfg)
+    _drive(ctrl, _det())
+    cmd = ctrl.compute(_det(1.0, 1.0), DT)
+    assert cmd.wheel <= 50.0 + 0.5 * cfg.r_slew * DT + 0.5  # signed scale -> wheel %
 
 
-def test_asymmetric_speed_fast_brake_slow_accel() -> None:
+def test_alternating_noise_never_locks_the_wheel() -> None:
+    ctrl = build_controller(ControlConfig(), live=True)
+    _drive(ctrl, _det())
+    for k in range(40):
+        s = 1 if k % 2 else -1
+        ctrl.compute(_det(0.05 * s, 0.05 * s, 0.3 * s, 0.9 * s), DT)
+        assert ctrl.state != "LOCK"
+
+
+def test_speed_scale_applies_live_and_never_reverses() -> None:
     cfg = ControlConfig()
-    ctrl = AutonomousController(cfg)
-    for _ in range(10):
-        v_straight = ctrl.compute(_det(), DT).speed
-    # Corner appears: speed must drop almost fully within ONE frame
-    target_corner = AutonomousController(cfg).compute(_det(lat=0.3, head=0.6, curv=1.0), DT).speed
-    v_brake = ctrl.compute(_det(lat=0.3, head=0.6, curv=1.0), DT).speed
-    assert v_straight - v_brake >= 0.8 * (v_straight - target_corner)
-    for _ in range(6):
-        v_corner = ctrl.compute(_det(lat=0.3, head=0.6, curv=1.0), DT).speed
-    # A single noisy "straight" frame mid-corner must not surge the throttle
-    v_spike = ctrl.compute(_det(), DT).speed
-    assert v_spike - v_corner <= cfg.speed_accel_per_step + 1e-6
-    # Back on a real straight, speed ramps up (faster once the straight is confirmed on several
-    # frames: "fast out"), but never in one jump
-    speeds = [ctrl.compute(_det(), DT).speed for _ in range(40)]
-    max_step = cfg.speed_accel_per_step * cfg.exit_accel_mult
-    assert all(b - a <= max_step + 1e-6 for a, b in zip(speeds, speeds[1:]))
-    assert speeds[1] - speeds[0] <= cfg.speed_accel_per_step + 1e-6  # not yet confirmed straight
-    assert speeds[-1] > v_corner + 15.0
-
-
-def test_turn_memory_completes_turn_through_bad_frames() -> None:
-    cfg = ControlConfig()
-    ctrl = AutonomousController(cfg)
-    left_turn = _det(lat=-0.35, head=-0.55, curv=0.9, conf=0.92)
-    for _ in range(8):
-        cmd = ctrl.compute(left_turn, DT)
-    assert ctrl.turn_memory_active
-    turning_wheel = cmd.wheel
-    assert turning_wheel < 50.0 - cfg.turn_threshold_wheel
-
-    # 5 consecutive bad frames that (wrongly) look straight / low confidence / lost
-    bad = [
-        _det(conf=0.30, mode="bev_corridor"),
-        _det(conf=0.25, mode="bev_hold"),
-        _det(lat=0.05, conf=0.20, mode="bev_hold"),
-        _det(conf=0.10, mode="none"),
-        _det(conf=0.35, mode="bev_corridor"),
-    ]
-    for det in bad:
-        cmd = ctrl.compute(det, DT)
-        assert cmd.wheel < 50.0 - cfg.turn_threshold_wheel, "car straightened out mid-turn"
-        assert not cmd.safety_stop
-        assert cmd.speed <= cfg.turn_hold_speed + 1e-6
-        assert cmd.reason == "turn_memory"
-
-    # Confident straight exit releases the latch and the wheel returns toward centre
-    for _ in range(cfg.turn_release_frames + 8):
-        cmd = ctrl.compute(_det(), DT)
-    assert not ctrl.turn_memory_active
-    assert abs(cmd.wheel - 50.0) < 6.0
-
-
-def test_turn_memory_still_honours_lost_lane_safety_stop() -> None:
-    cfg = ControlConfig(lost_lane_stop_frames=6)
-    ctrl = AutonomousController(cfg)
-    for _ in range(8):
-        ctrl.compute(_det(lat=0.35, head=0.55, curv=0.9), DT)
-    assert ctrl.turn_memory_active
-    for _ in range(6):
-        cmd = ctrl.compute(_det(conf=0.0, mode="none"), DT)
-    assert cmd.safety_stop and cmd.speed == 0.0
-    assert not ctrl.turn_memory_active
-
-
-def test_noise_without_confirmed_turn_does_not_latch() -> None:
-    cfg = ControlConfig()
-    ctrl = AutonomousController(cfg)
-    for k in range(12):  # alternating short wiggles never reach turn_confirm_frames
-        ctrl.compute(_det(lat=0.3 if k % 2 else -0.3, head=0.4 if k % 2 else -0.4), DT)
-        assert not ctrl.turn_memory_active
-
-
-def test_autonomous_speed_scale_scales_straight_and_corner_speeds_live() -> None:
-    """The GUI speed dial multiplies every autonomous speed, applies on the next frame (the
-    controller reads the shared config) and never produces reverse."""
-    cfg = ControlConfig()
-    ctl = AutonomousController(cfg)
-    straight = LaneDetection(confidence=0.95, detection_mode="bev_dash")
-    corner = LaneDetection(confidence=0.95, detection_mode="bev_dash", heading_error=0.5, curvature=0.6)
-
-    def settle(det: LaneDetection) -> float:
-        ctl.reset()
-        for _ in range(60):
-            cmd = ctl.compute(det, 1 / 30)
-        return cmd.speed
-
-    full_s, full_c = settle(straight), settle(corner)
+    ctrl = build_controller(cfg)
+    full = _drive(ctrl, _det(), 60).speed
     cfg.autonomous_speed_scale = 50.0
-    half_s, half_c = settle(straight), settle(corner)
-    assert half_s == pytest.approx(0.5 * full_s, rel=0.03)
-    assert half_c == pytest.approx(0.5 * full_c, rel=0.03)
-    # Live change mid-run (no reset): next frames move toward the new target
-    cfg.autonomous_speed_scale = 100.0
-    for _ in range(60):
-        cmd = ctl.compute(straight, 1 / 30)
-    assert cmd.speed == pytest.approx(full_s, rel=0.03)
+    assert _drive(ctrl, _det(), 60).speed == pytest.approx(0.5 * full, rel=0.03)
     for bad in (-50.0, float("nan"), 500.0):
         cfg.autonomous_speed_scale = bad
-        assert 0.0 <= ctl.compute(straight, 1 / 30).speed <= 100.0
+        assert 0.0 <= ctrl.compute(_det(), DT).speed <= 100.0
 
 
-def test_slow_in_fast_out_far_field_braking_and_verified_straight_boost() -> None:
-    """Slow in: a far-field bend cuts speed when arriving fast (before the near field turns).
-    Fast out: the boost top speed unlocks only on a verified straight."""
-    cfg = ControlConfig(speed_max_straight=72.0, speed_max_boost=84.0)  # shipped YAML values
-
-    def settle(det: LaneDetection, n: int = 90) -> tuple[AutonomousController, float]:
-        ctl = AutonomousController(cfg)
-        for _ in range(n):
-            cmd = ctl.compute(det, DT)
-        return ctl, cmd.speed
-
-    straight = LaneDetection(confidence=0.95, detection_mode="bev_dash")
-    _, v_boost = settle(straight)
-    assert v_boost > cfg.speed_max_straight + 5.0  # verified straight -> boost
-    assert v_boost <= cfg.speed_max_boost + 1e-6
-    # Same frames at corridor-level confidence: no boost
-    _, v_plain = settle(LaneDetection(confidence=0.6, detection_mode="bev_corridor"))
-    assert v_plain <= cfg.speed_max_straight + 1e-6
-
-    # Arriving fast, a bend appears ONLY in the far field: speed drops within a few frames
-    ctl, _ = settle(straight)
-    far_bend = LaneDetection(confidence=0.95, detection_mode="bev_dash", far_heading=0.45)
-    speeds = [ctl.compute(far_bend, DT).speed for _ in range(4)]
-    assert speeds[-1] < v_boost - 20.0
-    assert all(abs(ctl.compute(far_bend, DT).wheel - 50.0) < 1.0 for _ in range(2))  # no steering yet
-
-    # At corner pace the far term is scaled down by speed (does not crawl the car further)
-    slow_cfg = ControlConfig(far_slowdown_gain=45.0)
-    a = AutonomousController(slow_cfg)
-    a._speed_cmd = 22.0
-    b = AutonomousController(ControlConfig(far_slowdown_gain=0.0))
-    b._speed_cmd = 22.0
-    corner = LaneDetection(confidence=0.9, detection_mode="bev_dash", heading_error=0.3, far_heading=0.3)
-    assert a.compute(corner, DT).speed >= b.compute(corner, DT).speed - 6.0
+# ---------------------------------------------------------------- recorded corners (runs of 23 Dec 2026, evening)
 
 
-def test_speed_scheduled_damping_is_stronger_at_high_speed() -> None:
-    cfg = ControlConfig(kd_speed_gain=0.8, kp_lateral=0.0, kp_heading=0.0, wheel_ema_alpha=1.0,
-                        max_wheel_delta_per_step=100.0, turn_memory_enabled=False)
+class Frame(NamedTuple):
+    wheel: float
+    state: str
+    lock: int            # side of the lock
+    early: bool          # lock taken by the sharp-apex rule, not yet confirmed
+    walls: dict[int, bool]
+    stable: float        # wheel of the version that drove these tracks for a minute without leaving the lane
 
-    def d_kick(speed: float) -> float:
-        ctl = AutonomousController(cfg)
-        ctl.compute(LaneDetection(lateral_offset=0.0, confidence=0.9, detection_mode="bev_dash"), DT)
-        ctl._speed_cmd = speed
-        return ctl.compute(LaneDetection(lateral_offset=0.05, confidence=0.9, detection_mode="bev_dash"), DT).wheel - 50.0
 
-    assert d_kick(80.0) > 1.4 * d_kick(5.0) > 0.0
+def _recorded(run: str) -> dict[int, Frame]:
+    """The detector's signals of a real run through the real car's driver."""
+    ctrl, out = build_controller(load_config().control, live=True), {}
+    with (Path(__file__).parent / "data" / "corner_signals.csv").open(newline="") as fh:
+        for r in csv.DictReader(fh):
+            if r["run"] == run:
+                walls = {-1: r["inner_left"] == "1", 1: r["inner_right"] == "1"}
+                det = LaneDetection(lateral_offset=float(r["offset"]), lookahead=float(r["lookahead"]),
+                                    turn=float(r["turn"]), path_end_x=float(r["path_end_x"]),
+                                    inner_wall_left=walls[-1], inner_wall_right=walls[1], detection_mode=r["mode"],
+                                    outer_ahead_left=r["ahead_left"] == "1", outer_ahead_right=r["ahead_right"] == "1",
+                                    confidence=float(r["confidence"]), found=r["found"] == "1")
+                cmd = ctrl.compute(det, float(r["dt"]))
+                out[int(r["frame"])] = Frame(cmd.wheel, ctrl.state, ctrl._lock_dir, ctrl._lock_early, walls,
+                                             float(r["stable_wheel"]))
+    assert out
+    return out
+
+
+@pytest.mark.parametrize("run,first,last", [
+    ("214223_a", 165, 200),  # f181: the inner border has just left the picture, the corner is still ahead
+    ("214223_b", 560, 626),  # f610: the lock ends at f607 and must not come back
+    ("214321", 440, 530),    # f478: not before f482; f509: released, not held on until the car is across the lane
+])
+def test_approach_and_exit_drive_like_the_stable_version(run: str, first: int, last: int) -> None:
+    out = _recorded(run)
+    for f in range(first, last + 1):
+        assert out[f].wheel == pytest.approx(out[f].stable, abs=1.0), f"frame {f}"
+
+
+def test_no_full_lock_before_the_corner_and_prompt_release_after_it() -> None:
+    assert not any(q.lock for q in _recorded("214223_a").values())
+    late = _recorded("214223_b")
+    assert late[606].lock == 1 and not any(late[f].lock for f in range(607, 627))
+    out = _recorded("214321")
+    assert [f for f in range(470, 531) if out[f].lock] == list(range(482, 508))
+    assert max(out[f].wheel for f in range(509, 517)) < 60.0
+
+
+@pytest.mark.parametrize("run", ["192342", "192520", "192650", "192821", "214223_a", "214223_b", "214321", "214016"])
+def test_no_early_lock_while_the_inner_border_runs_beside_the_car(run: str) -> None:
+    out = _recorded(run)
+    assert not [f for f, q in out.items() if q.lock and q.early and q.walls[q.lock]]
+
+
+def test_early_lock_ends_when_the_inner_border_comes_back() -> None:
+    out = _recorded("214016")
+    assert [f for f in range(2585, 2601) if out[f].lock] == [2593, 2594, 2595, 2596]
+
+
+def test_sharp_corner_met_on_its_inside_locks_at_the_apex() -> None:
+    out = _recorded("192342")
+    assert all(out[f].wheel >= 50.0 for f in range(290, 297))
+    assert [f for f in range(280, 297) if out[f].lock] == list(range(293, 297))
+    assert out[293].wheel > out[293].stable + 15.0  # one frame before the stable version
+    out = _recorded("192821")
+    assert out[1550].lock == 1 and out[1550].stable < 60.0
+
+
+def test_faint_line_the_other_way_does_not_turn_the_car_out_of_the_corner() -> None:
+    out = _recorded("192650")
+    assert out[257].stable < 30.0  # what the unchecked cue did
+    assert all(out[f].wheel >= 50.0 for f in range(256, 262))
+
+
+@pytest.mark.parametrize("run", ["184441", "184814", "191953", "192821"])
+def test_recorded_straights_stay_calm(run: str) -> None:
+    out = _recorded(f"{run}_straight")
+    assert not any(q.lock for q in out.values())
+    assert max(abs(q.wheel - 50.0) for q in list(out.values())[5:]) < 20.0
+
+
+def _apex(live: bool = True, wall: bool = False, step: float = 0.08, near: float = -0.3) -> RacingController:
+    """Reach a sharp right corner on its inside; the lane ahead ends at 0.40, below the normal lock's 0.45."""
+    ctrl = build_controller(ControlConfig(), live=live)
+    _drive(ctrl, _det(near, 0.40 - 5 * step))
+    for k in range(5, -1, -1):
+        ctrl.compute(_det(near, 0.40 - k * step, 0.0, 0.95, wall=wall), DT)
+    return ctrl
+
+
+def test_sharp_apex_lock_needs_every_condition() -> None:
+    assert _apex()._lock_dir == 1
+    assert _apex(wall=True)._lock_dir == 0    # the inner border is still beside the car
+    assert _apex(step=0.01)._lock_dir == 0    # a wide curve: the lane ahead hardly moves
+    assert _apex(near=0.0)._lock_dir == 0     # centred: only the lane ahead itself counts, as ever
+    assert _apex(live=False)._lock_dir == 0   # off for the simulator's car
+
+
+def test_does_not_steer_out_of_a_sharp_apex() -> None:
+    ctrl = build_controller(ControlConfig(), live=True)
+    _drive(ctrl, _det())
+    for look in (-0.3, -0.2, -0.1, 0.0):
+        cmd = ctrl.compute(_det(-0.7, look, 0.0, 0.95), DT)
+    assert ctrl._lock_dir == 0 and cmd.wheel >= 50.0

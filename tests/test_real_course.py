@@ -12,11 +12,13 @@ import cv2
 import numpy as np
 import pytest
 
-from src.benchmark.real_car_check import PINK_COURSE_CAR, run_check, with_stack
-from src.config import ControlConfig, HardwareConfig, VisionConfig, load_config
+from src.benchmark.real_car_check import PINK_COURSE_CAR, run_check
+from src.config import ControlConfig, HardwareConfig, SimulatorConfig, VisionConfig, load_config
 from src.control.controller import RacingController
 from src.hardware.rc_car_adapter import wheel_to_steering_byte
 from src.interfaces import CarActuator, ControlCommand, Controller, FramePacket, FrameSource, LaneDetection, LaneDetector
+from src.sim.simulator import FPVSimulator
+from src.sim.track import load_track
 from src.vision.corridor_trace import DASH, SOLID, CorridorGeometry, CorridorTracker, Sweep, Trace, TraceRow
 from src.vision.corridor_tracker import CorridorLaneDetector, build_lane_detector
 
@@ -253,9 +255,10 @@ def test_corner_lock_keeps_full_lock_for_its_minimum_time() -> None:
     _drive(c, _d(), 10)
     _drive(c, _d(0.2, 0.8, 0.6), 5)
     assert c.state == "LOCK"
-    cmd = _drive(c, _d(0.0, 0.1, 0.0), 4)  # the first dashes past the apex already look like the exit
+    dashes = replace(_d(0.0, 0.1, 0.0), detection_mode="dash")
+    cmd = _drive(c, dashes, 4)  # the first dashes past the apex already look like the exit
     assert c.state == "LOCK" and cmd.wheel == 100.0
-    _drive(c, _d(0.0, 0.1, 0.0), math.ceil(cfg.live_r_lock_min_s / DT))
+    _drive(c, dashes, math.ceil(cfg.live_r_lock_min_s / DT))
     assert c.state != "LOCK"
     # ... but a corner the other way takes over at once
     c = RacingController(cfg, live=True)
@@ -319,7 +322,7 @@ def test_corner_gets_full_lock_and_lets_go_on_the_straight() -> None:
     assert c.state == "LOCK" and c._wheel_signed == pytest.approx(100.0)
     _drive(c, _d(0.6, 0.9, 0.4), 30)
     assert c.state == "LOCK"
-    assert _drive(c, _d(0.4, 0.15), 6).wheel < 75.0 and c.state == "TRACK"
+    assert _drive(c, replace(_d(0.4, 0.15), detection_mode="dash"), 6).wheel < 75.0 and c.state == "TRACK"
 
 
 def test_lost_lane_stops_after_the_short_hold_and_forgets_the_lock() -> None:
@@ -464,9 +467,66 @@ def test_recording_is_h264_downscaled_and_frame_exact(tmp_path: Path) -> None:
 def test_emulated_real_car_laps_without_swerving(track: str, pace: tuple[int, int], delay: int, metres: float) -> None:
     """Real mats, measured turning circle, 0.24 s of delay: inside the lane, calm on the straights."""
     seen: list[tuple[float, float, float]] = []
-    r = run_check(with_stack(load_config(), "racing"), track, None, replace(PINK_COURSE_CAR, delay_frames=delay),
+    r = run_check(load_config(), track, None, replace(PINK_COURSE_CAR, delay_frames=delay),
                   duration_sec=23.0, seed=4, throttle=pace, live_camera=True,
                   on_step=lambda emu, det, ctl, d, c: seen.append((c.wheel, d.lookahead, d.turn)))
     assert r.off_track == 0 and r.longest_halt_s == 0.0 and r.progress_m > metres
     first = [w for w, look, turn in seen[10:45]]  # the first straight, up to its corner
     assert max(first[:20]) - min(first[:20]) < 12.0 and min(first) > 35.0
+
+
+def _drive_clip(name: str) -> list[tuple]:
+    detector, driver = build_lane_detector(VisionConfig(), live=True), RacingController(ControlConfig(), live=True)
+    video, out = cv2.VideoCapture(str(_DATA / name)), []
+    while (got := video.read())[0]:
+        det = detector.detect(got[1])
+        out.append((det, driver.compute(det, 0.04).wheel))
+    video.release()
+    return out
+
+
+@pytest.mark.parametrize("clip,start", [("hairpin_right_side.mp4", 33), ("hairpin_left_side.mp4", 28)])
+def test_one_border_across_the_picture_keeps_full_lock_round_the_hairpin(clip: str, start: int) -> None:
+    """Half way round, the outer border is the only line in view and crosses the whole picture. It was taken
+    for both borders of a lane straight ahead: the wheel opened, or even turned left, and the car ran off."""
+    run = _drive_clip(clip)
+    assert len(run) >= 50
+    assert min(wheel for _, wheel in run[start:]) >= 95.0
+    seen = [det for det, _ in run[start:] if det.found]
+    assert sum(det.outer_ahead_right for det in seen) >= 5
+    assert all(det.lookahead > 0.2 for det in seen)
+
+
+@pytest.mark.parametrize("d", [1, -1])
+def test_lock_is_kept_while_the_car_faces_the_outer_border(d: int) -> None:
+    def frames(facing: bool, n: int) -> list[float]:
+        driver = RacingController(ControlConfig(), live=True)
+        for _ in range(25):
+            driver.compute(LaneDetection(found=True, confidence=1.0, lookahead=0.9 * d, lateral_offset=0.4 * d,
+                                         turn=0.8 * d, detection_mode="dash"), 0.04)
+        side = {"outer_ahead_right" if d > 0 else "outer_ahead_left": facing}
+        out = LaneDetection(found=True, confidence=1.0, lookahead=0.1 * d, lateral_offset=0.0, detection_mode="dash",
+                            **side)
+        return [(driver.compute(out, 0.04).wheel - 50.0) * d for _ in range(n)]
+
+    assert min(frames(True, 15)) >= 45.0
+    assert frames(True, 40)[-1] < 30.0  # (never for good)
+    assert frames(False, 15)[-1] < 30.0
+
+
+def test_track_with_drawn_borders_is_judged_by_those_borders() -> None:
+    track = load_track("config/tracks/pink_hairpins.yaml")
+    assert track.borders_m is not None
+    sim = FPVSimulator("config/tracks/pink_hairpins.yaml", SimulatorConfig(), duration_sec=2.0, theme_override="pink")
+    sim.open()
+    packet = sim.read()
+    sim.close()
+    assert packet is not None and build_lane_detector(VisionConfig()).detect(packet.frame) is not None
+    middle = track.centerline_m[::20]
+    inside = [track.in_lane(float(x), float(y), 0.0) for x, y in middle]
+    assert np.mean(inside) > 0.97
+    outer = np.asarray(track.borders_m[0], float)
+    centre = middle.mean(axis=0)
+    away = centre + 1.15 * (outer - centre)
+    far = away[np.linalg.norm(outer - centre, axis=1) > 0.9 * np.linalg.norm(outer - centre, axis=1).max()]
+    assert len(far) and not any(track.in_lane(float(x), float(y), 0.0) for x, y in far)

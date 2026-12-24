@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +30,7 @@ from pydantic import BaseModel
 from src.config import DEFAULT_CONFIG_PATH, AppConfig, HardwareConfig, load_config, resolve_repo_path
 from src.control.controller import build_controller
 from src.hardware.rc_car_adapter import (
+    PULSE_MAX_SEC,
     MockTransport,
     RCCarAdapter,
     build_live_stack,
@@ -39,17 +40,19 @@ from src.hardware.rc_car_adapter import (
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 from src.pipeline import AutonomousPipeline
 from src.realtime import boost_process, power_status
+from src.recording.overlay_and_recorder import MAT_LABELS
 from src.recording.video_writer import MAX_WIDTH
 from src.benchmark.real_car_check import ThrottleWindowSim
 from src.sim.simulator import FPVSimulator
 from src.video_source import NoOpActuator, RealtimePacer, VideoFileSource
-from src.vision.corridor_tracker import build_lane_detector
+from src.vision.corridor_tracker import THEMES, build_lane_detector
 from web.cv_view import CvDebugWorker
+from web.uploads import MAX_UPLOAD_MB, list_videos, replay_name, save_upload, uploads_dir
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MODES = ("video", "sim", "live")
 CALIBRATION_KEYS = {
-    "polarity_mode": ("vision", str),
+    "theme": ("vision", str),
     "invert_steering": ("hardware", bool),
     "steering_trim": ("hardware", float),
     "throttle_min_move_byte": ("hardware", int),
@@ -58,12 +61,8 @@ CALIBRATION_KEYS = {
     "show_roi_frame": ("recording", bool),
     "reverse_recovery_enabled": ("control", bool),
 }
-# Also written by "Save Config" (set through /api/autonomy, not the calibration form)
-SAVED_DRIVER_KEYS = {"detector": ("vision", str), "controller": ("control", str)}
 # Session-only: "Save Config" never writes these, so a saved file cannot switch reversing on later
 UNSAVED_CALIBRATION_KEYS = ("reverse_recovery_enabled",)
-# Driving stacks selectable in the sidebar: name -> (vision.detector, control.controller)
-AUTONOMY_STACKS = {"classic": ("bev", "classic"), "racing": ("corridor", "racing")}
 VIEWS = ("overlay", "original", "cv_debug")
 CV_DEBUG_QUALITY = 60
 TELEMETRY_PUSH_HZ = 15.0  # /ws/telemetry push rate (sidebar gauges)
@@ -104,7 +103,7 @@ class StartRequest(BaseModel):
 
 
 class CalibrationRequest(BaseModel):
-    polarity_mode: Optional[str] = None
+    theme: Optional[str] = None  # mat the detector expects: auto | dark | light | pink
     invert_steering: Optional[bool] = None
     steering_trim: Optional[float] = None
     throttle_min_move_byte: Optional[int] = None
@@ -119,10 +118,6 @@ class ThrottleRangeRequest(BaseModel):
     max_byte: Optional[int] = None
     min_delta: int = 0  # relative nudges (the -/+ buttons)
     max_delta: int = 0
-
-
-class AutonomyRequest(BaseModel):
-    stack: str
 
 
 class RoiRequest(BaseModel):
@@ -143,9 +138,10 @@ class ManualControlRequest(BaseModel):
 class RaceSession:
     """Owns the single active pipeline thread, latest frames, telemetry, E-STOP latch and adapter."""
 
-    def __init__(self, cfg: AppConfig, runs_root: Path) -> None:
+    def __init__(self, cfg: AppConfig, runs_root: Path, uploads: Optional[Path] = None) -> None:
         self.cfg = cfg
         self.runs_root = runs_root
+        self.uploads = uploads or uploads_dir()
         self.cfg.recording.output_root = str(runs_root)
         self.lock = threading.RLock()
 
@@ -188,8 +184,7 @@ class RaceSession:
         self.latest_original: Optional[np.ndarray] = None
         self.latest_cv_debug: Optional[np.ndarray] = None
         self._detector: Any = None  # detector of the running race / manual feed
-        self._real_camera = False
-        self.cv_view = CvDebugWorker(cfg.vision, self._publish_cv_debug)
+        self.cv_view = CvDebugWorker(self._publish_cv_debug)
         self.telemetry: dict[str, Any] = self._blank_telemetry()
         self.last_recording: Optional[str] = None
         self.last_error: Optional[str] = None
@@ -203,16 +198,14 @@ class RaceSession:
     @staticmethod
     def _blank_telemetry() -> dict[str, Any]:
         return {
-            "wheel": 50.0, "speed": 0.0, "fps": 0.0, "confidence": 0.0, "polarity": "-",
+            "wheel": 50.0, "speed": 0.0, "fps": 0.0, "confidence": 0.0, "theme": "",
             "detection_mode": "-", "elapsed": 0.0, "laps": 0, "violations": 0, "frame": 0,
-            "reason": "idle", "surface_colored": False, "best_lap": None, "last_lap": None,
+            "reason": "idle", "best_lap": None, "last_lap": None,
             "_lap_start": 0.0,
         }
 
-    @staticmethod
-    def list_videos() -> list[str]:
-        root = resolve_repo_path("data/raw_videos")
-        return sorted(p.relative_to(resolve_repo_path(".")).as_posix() for p in root.rglob("*.mp4"))
+    def list_videos(self) -> list[str]:
+        return [v["id"] for v in list_videos(self.uploads)]
 
     @staticmethod
     def list_tracks() -> list[str]:
@@ -230,7 +223,7 @@ class RaceSession:
     # -- frame callback ----------------------------------------------------
     def _on_frame(self, pkt: FramePacket, overlay: np.ndarray, det: LaneDetection, cmd: ControlCommand) -> None:
         now = time.perf_counter()
-        self.cv_view.submit(pkt.frame, self._detector, self._real_camera)  # no-op without a viewer
+        self.cv_view.submit(self._detector)  # no-op without a viewer
         with self.lock:
             prev = self.telemetry.get("_t", now)
             inst = 1.0 / max(1e-3, now - prev) if now > prev else 0.0
@@ -250,8 +243,7 @@ class RaceSession:
                 lap_start = pkt.timestamp_sec
             self.telemetry = {
                 "wheel": round(cmd.wheel, 1), "speed": round(cmd.speed, 1), "fps": round(fps, 1),
-                "confidence": round(det.confidence, 2), "polarity": det.detected_polarity,
-                "surface_colored": bool(getattr(det, "surface_colored", False)),
+                "confidence": round(det.confidence, 2), "theme": det.theme,
                 "detection_mode": det.detection_mode, "elapsed": round(pkt.timestamp_sec, 2),
                 "laps": pkt.lap_count, "violations": pkt.lane_violations, "frame": pkt.frame_index,
                 "reason": cmd.reason, "best_lap": best, "last_lap": last, "_lap_start": lap_start, "_t": now,
@@ -367,17 +359,31 @@ class RaceSession:
         if kind not in ("left", "right", "forward"):
             raise HTTPException(400, "pulse kind must be left | right | forward")
         if self.estop_latched:
-            raise HTTPException(409, "E-STOP latched")
-        if self.running and self.mode == "live":
-            raise HTTPException(409, "Stop the live race before running pulse tests")
-        adapter = self._ensure_idle_adapter()
-        adapter.pulse(kind)
-        return asdict(adapter.status())
+            raise HTTPException(409, "E-STOP latched — clear it first")
+        if self.mode != "live":
+            raise HTTPException(409, "These buttons move the real car: select 'Live RC Car' first")
+        if self.running and not self.manual_active:
+            raise HTTPException(409, "Stop the race first")
+        with self.lock:
+            adapter = self.adapter if self.manual_active else None  # the live feed's own connection
+            starting = self.manual_active and adapter is None
+            self._manual_wheel, self._manual_speed, self._manual_reverse = 50.0, 0.0, False
+        if starting:
+            raise HTTPException(409, "The live feed is still connecting — try again in a second")
+        if adapter is None:
+            if not self.mock:
+                ok, why = check_car_reachable(self.cfg.hardware)
+                if not ok:
+                    raise HTTPException(503, why)
+            adapter = self._ensure_idle_adapter()
+        if not adapter.pulse(kind):
+            raise HTTPException(409, "E-STOP latched — clear it first")
+        return {**asdict(adapter.status()), "duration_sec": min(PULSE_MAX_SEC, self.cfg.hardware.pulse_test_duration_sec)}
 
     def update_calibration(self, req: CalibrationRequest) -> dict[str, Any]:
         data = req.model_dump(exclude_none=True)
-        if "polarity_mode" in data and data["polarity_mode"] not in ("auto", "dark_road", "light_road"):
-            raise HTTPException(400, "polarity_mode must be auto | dark_road | light_road")
+        if "theme" in data and data["theme"] not in ("auto", *THEMES):
+            raise HTTPException(400, "theme must be auto | dark | light | pink")
         if "steering_trim" in data:
             data["steering_trim"] = float(np.clip(data["steering_trim"], -15.0, 15.0))
         hw = self.cfg.hardware
@@ -421,20 +427,6 @@ class RaceSession:
             hw.throttle_min_move_byte, hw.throttle_max_byte = lo, hi
             return self.throttle_range()
 
-    def autonomy(self) -> dict[str, Any]:
-        pair = (self.cfg.vision.detector, self.cfg.control.controller)
-        name = next((k for k, v in AUTONOMY_STACKS.items() if v == pair), "custom")
-        return {"stack": name, "detector": pair[0], "controller": pair[1], "stacks": list(AUTONOMY_STACKS)}
-
-    def set_autonomy(self, stack: str) -> dict[str, Any]:
-        if stack not in AUTONOMY_STACKS:
-            raise HTTPException(400, f"stack must be one of {sorted(AUTONOMY_STACKS)}")
-        with self.lock:
-            if self.running:
-                raise HTTPException(409, "Stop the car before switching the autonomy stack")
-            self.cfg.vision.detector, self.cfg.control.controller = AUTONOMY_STACKS[stack]
-            return self.autonomy()
-
     def set_show_roi(self, show: bool) -> dict[str, Any]:
         with self.lock:
             self.cfg.recording.show_roi_frame = bool(show)
@@ -447,16 +439,16 @@ class RaceSession:
         real = self.mode == "video" or (self.mode == "live" and not self.mock)
         detector = build_lane_detector(cfg.vision, live=real)
         controller = build_controller(cfg.control, live=real)
-        self._detector, self._real_camera = detector, real
+        self._detector = detector
         adapter_for_race: Optional[RCCarAdapter] = None
         try:
             if self.mode == "video":
                 if not self.video:
-                    raise RuntimeError("No video available in data/raw_videos/")
+                    raise RuntimeError("No video to replay: upload one first")
                 vp = resolve_repo_path(self.video)
                 source = VideoFileSource(vp)
                 actuator = NoOpActuator()
-                label, run_name = "VIDEO", f"web_video_{vp.stem}"
+                label, run_name = "VIDEO", f"web_video_{replay_name(vp)}"
             elif self.mode == "sim":
                 sim = FPVSimulator(
                     str(resolve_repo_path(self.track)), config=cfg.simulator,
@@ -576,6 +568,7 @@ class RaceSession:
             self.telemetry["speed"] = round(s, 1)
             self.telemetry["reason"] = "manual_rev" if (rev and s > 0.0) else "manual"
         if adapter is not None:
+            adapter.cancel_pulse()  # any key, STOP too, ends a calibration test
             adapter.send_manual(w, s, reverse=rev)  # immediate packet; heartbeat repeats it at 20 Hz
         return self.status()
 
@@ -585,7 +578,7 @@ class RaceSession:
         cfg = self.cfg
         boost_process()
         detector = build_lane_detector(cfg.vision, live=not self.mock)
-        self._detector, self._real_camera = detector, not self.mock
+        self._detector = detector
         adapter_for_manual: Optional[RCCarAdapter] = None
         source = None
         try:
@@ -625,6 +618,7 @@ class RaceSession:
                     s = self._manual_speed
                     rev = self._manual_reverse
                 adapter_for_manual.send_manual(w, s, reverse=rev)
+                w, s = adapter_for_manual.pulse_command() or (w, s)  # show a running calibration test
                 # Raw view goes out before vision/HUD work so it is never delayed by them
                 self._publish_raw(pkt.frame)
 
@@ -649,7 +643,7 @@ class RaceSession:
                     mode_label=label,
                     config=cfg.recording,
                     show_roi=bool(cfg.recording.show_roi_frame),
-                    vision_config=cfg.vision,
+                    vision_config=detector.cfg,
                     max_width=MAX_WIDTH,
                 )
                 self._on_frame(pkt, overlay, det, cmd)
@@ -695,7 +689,6 @@ class RaceSession:
                 },
                 "calibration": self.calibration(),
                 "throttle_range": self.throttle_range(),
-                "autonomy": self.autonomy(),
                 "live": self.live_telemetry(),
             }
 
@@ -722,19 +715,15 @@ class RaceSession:
                 thr_hex = f"0x{pkt[hw.throttle_byte_offset]:02X}"
             except (ValueError, IndexError):
                 pass
-        if t.get("surface_colored"):
-            theme = "COLOR-MAT"
-        elif t.get("polarity") == "light_road":
-            theme = "WHITE-BOARD"
-        elif t.get("polarity") == "dark_road":
-            theme = "DARK-MAT"
-        else:
-            theme = "-"
         conf = float(t.get("confidence", 0.0) or 0.0)
         stream_fps = cam.get("stream_fps") or metrics.get("stream_fps") or t.get("fps", 0.0)
 
         def r1(v: Any) -> Any:
             return None if v is None else round(float(v), 1)
+
+        test = adapter.pulse_command() if adapter is not None and mode == "live" else None
+        if test is not None:
+            t["wheel"], t["speed"] = round(test[0], 1), round(test[1], 1)
 
         return {
             "mode": mode,
@@ -751,8 +740,8 @@ class RaceSession:
             "best_lap": t.get("best_lap"),
             "violations": t.get("violations", 0),
             "confidence": round(conf, 2),
-            "lane_lock": conf >= 0.5 and t.get("detection_mode") not in ("none", "hold", "bev_hold"),
-            "theme": theme,
+            "lane_lock": conf >= 0.5 and t.get("detection_mode") not in ("none", "hold"),
+            "theme": MAT_LABELS.get(t.get("theme"), "-"),
             "detection_mode": t.get("detection_mode"),
             "fps": r1(stream_fps),
             "ui_fps": t.get("fps", 0.0),
@@ -842,7 +831,7 @@ def save_calibration_to_yaml(path: Path, values: dict[str, Any]) -> None:
         if pattern.search(text):
             text = pattern.sub(lambda m: f"{m.group(1)}{_yaml_scalar(value)}{m.group(3) or ''}", text, count=1)
         else:
-            section = {**CALIBRATION_KEYS, **SAVED_DRIVER_KEYS}[key][0]
+            section = CALIBRATION_KEYS[key][0]
             text = re.sub(rf"^({section}:\s*\n)", rf"\g<1>  {key}: {_yaml_scalar(value)}\n", text, count=1, flags=re.MULTILINE)
     path.write_text(text, encoding="utf-8")
 
@@ -877,12 +866,13 @@ def create_app(
     cfg: Optional[AppConfig] = None,
     config_path: Optional[Path] = None,
     runs_root: Optional[Path] = None,
+    uploads_root: Optional[Path] = None,
 ) -> FastAPI:
     cfg_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     cfg = cfg or load_config(cfg_path)
     root = Path(runs_root) if runs_root is not None else resolve_repo_path(cfg.recording.output_root)
     root.mkdir(parents=True, exist_ok=True)
-    session = RaceSession(cfg, root)
+    session = RaceSession(cfg, root, uploads_root)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):  # pragma: no cover - exercised by uvicorn
@@ -933,18 +923,38 @@ def create_app(
 
     @app.get("/api/options")
     def options() -> dict[str, Any]:
+        videos = list_videos(session.uploads)
         return {
             "modes": list(MODES),
-            "videos": session.list_videos(),
+            "videos": [v["id"] for v in videos],
+            "video_labels": {v["id"]: v["label"] for v in videos},
             "tracks": session.list_tracks(),
             "themes": ["dark_mat", "white_board", "pink_mat"],
-            "polarity_modes": ["auto", "dark_road", "light_road"],
+            "mats": ["auto", *THEMES],
         }
 
     @app.post("/api/mode")
     def set_mode(req: ModeRequest) -> dict[str, Any]:
         session.set_mode(req)
         return session.status()
+
+    @app.post("/api/videos/upload")
+    async def upload_video(request: Request, name: str) -> dict[str, Any]:
+        """The file itself is the request body, so even a long video never has to fit in memory."""
+        def refuse_while_driving() -> None:  # writing and checking a file must never slow a race down
+            if session.running:
+                raise HTTPException(409, "Stop the race or live feed before uploading a video")
+
+        refuse_while_driving()
+        if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_MB * 1_000_000:
+            raise HTTPException(413, f"The video is larger than {MAX_UPLOAD_MB} MB")
+
+        async def chunks():
+            async for chunk in request.stream():
+                refuse_while_driving()
+                yield chunk
+
+        return await save_upload(session.uploads, name, chunks())
 
     @app.post("/api/race/start")
     def start(req: StartRequest) -> dict[str, Any]:
@@ -997,18 +1007,12 @@ def create_app(
     @app.post("/api/config/save")
     def save_cal() -> dict[str, Any]:
         values = {k: v for k, v in session.calibration().items() if k not in UNSAVED_CALIBRATION_KEYS}
-        # the driver chosen in the sidebar too, so a restart keeps it
-        values["detector"], values["controller"] = session.cfg.vision.detector, session.cfg.control.controller
         save_calibration_to_yaml(app.state.config_path, values)
         return {"saved": True, "path": str(app.state.config_path), "values": values}
 
     @app.post("/api/throttle")
     def set_throttle(req: ThrottleRangeRequest) -> dict[str, Any]:
         return session.set_throttle_range(req)
-
-    @app.post("/api/autonomy")
-    def set_autonomy(req: AutonomyRequest) -> dict[str, Any]:
-        return session.set_autonomy(req.stack)
 
     @app.post("/api/view/roi")
     def set_roi(req: RoiRequest) -> dict[str, Any]:

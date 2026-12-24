@@ -38,13 +38,18 @@ def boost_process() -> bool:
     return _boost()
 
 
+def full_speed() -> bool:
+    """Only the opt-out, at normal priority: worker processes of the benchmark, the tuner and the car check."""
+    return _boost(priority=False)
+
+
 def boost_child(proc: Any) -> bool:
     """Same for a child process (the camera decoder): a ``subprocess.Popen``."""
     handle = getattr(proc, "_handle", None)
     return handle is not None and _boost(int(handle))
 
 
-def _boost(handle: Optional[int] = None) -> bool:
+def _boost(handle: Optional[int] = None, priority: bool = True) -> bool:
     if not _WINDOWS:
         return False
     import ctypes
@@ -61,7 +66,7 @@ def _boost(handle: Optional[int] = None) -> bool:
             if k32.SetProcessInformation(me, _POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)):
                 ok = True
                 break
-        return bool(k32.SetPriorityClass(me, _ABOVE_NORMAL)) and ok
+        return ok and (not priority or bool(k32.SetPriorityClass(me, _ABOVE_NORMAL)))
     except (OSError, AttributeError):
         return False
 

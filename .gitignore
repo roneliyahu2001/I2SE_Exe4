@@ -27,8 +27,11 @@ Thumbs.db
 checkpoints/
 *.pth
 
-# Large media & generated outputs (keep repo lightweight for GitHub)
-runs/*
+# Recorded races in runs/ are part of the submission. Kept out: generated summaries, originals before compression, uploads
+runs/benchmark/
+runs/tuning/
+runs_original_quality/
+data/raw_videos/uploads/
 data/raw_videos/*.mp4
 data/raw_videos/**/*.mp4
 data/reference_demos/*.mp4
@@ -37,6 +40,5 @@ data/reference_demos/*.mp4
 *.zip
 
 # Keep directory structure tracked
-!runs/.gitkeep
 !data/raw_videos/.gitkeep
 !data/reference_demos/.gitkeep

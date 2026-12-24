@@ -280,7 +280,7 @@ class FPVSimulator(FrameSource, CarActuator):
         self._update_ground_truth(proj)
 
     def _update_ground_truth(self, proj) -> None:
-        in_lane = abs(proj.lateral_error_m) <= self.track.lane_half_width_m
+        in_lane = self.track.in_lane(self._x, self._y, proj.lateral_error_m)
         self._cte_history_m.append(proj.lateral_error_m)
         if not in_lane:
             self._out_of_lane_frames += 1

@@ -20,8 +20,10 @@ A step-by-step **under-5-minute** checklist for setting up, calibrating, racing,
 From the repository root on the laptop:
 
 ```bash
-source .venv/bin/activate
-python3 -m src.cli web
+# Windows (PowerShell)
+.venv\Scripts\python.exe -m src.cli web
+# macOS / Linux
+source .venv/bin/activate && python3 -m src.cli web
 ```
 
 - The terminal prints the detected **LAN URL** (e.g., `http://192.168.x.x:8000`) and a scannable **ASCII QR code**.
@@ -33,18 +35,23 @@ python3 -m src.cli web
 
 Before placing the car on the live track, open the **Mode** card → select **Live RC Car** (uncheck *Mock hardware*), then expand **Race-Day Calibration**:
 
-1. **Track Polarity (`Polarity`):**
-   - Leave on **`auto`** (auto-detects dark printed asphalt mat vs. white marker board), or lock explicitly to `dark_road` / `light_road` for guaranteed zero-frame startup lock on a known track.
-2. **Steering Direction Check (`Test Left` / `Test Right`):**
-   - Tap **`⟲ Test Left`** — front wheels should flick **left** for 0.35 s (zero throttle).
-   - Tap **`Test Right ⟳`** — front wheels should flick **right** for 0.35 s.
-   - *If inverted:* Toggle **`Invert steering`** ON, tap **`Apply`**, and re-test.
-3. **Minimum Move Throttle & Straight Trim (`Gentle Forward`):**
-   - Place the car on a safe straight patch of the track surface and tap **`Gentle Forward`**.
-   - *If motor hums without rolling:* Increase **`Throttle min move (byte)`** by `+2` (e.g., `148 → 150 → 152`) until the car cleanly overcomes static friction.
-   - *If the car drifts slightly left/right when rolling straight:* Adjust **`Steering trim`** (`-15%` to `+15%`) until a `Gentle Forward` pulse tracks dead straight. The car of the 21 Dec 2026 runs needs **`-8`** (saved as the default). Trim moves only straight-ahead; both full locks stay.
-   - *Speed ceiling:* Start at **`148`–`152`** (`0x94`–`0x98`). After clean laps raise **`Throttle max (byte)`** by 2 at a time.
-4. **Persist Settings:** Tap **`💾 Save Config`** so your calibrated parameters are saved directly into `config/default.yaml`.
+1. **Track mat:** leave on **auto**. The detector votes from the first frames and keeps its choice once it has traced a lane. If the overlay's status line names the wrong mat (`WHITE-BOARD`, `PINK-MAT`, `DARK-MAT`), choose it here; it applies to the next race.
+2. **Steering direction** (`Test Left` / `Test Right`): the front wheels go fully to that side for 1 s, without throttle, then back. *If they go the other way:* turn on **Invert steering**, tap **Apply**, test again.
+3. **Straight run** (`Gentle Forward`): put the car on a straight. It rolls for 1 s at the slowest autonomous speed (never above `0xA0`) and must stay straight.
+   - *It hums but does not move:* raise the slowest speed (**Autonomous Speed**, min) by 1-2 bytes.
+   - *It drifts:* change **Steering trim** by 1-2 (more negative = more left). The saved default is **-5**, the best value of 23 Dec 2026. Trim moves only straight-ahead; both full locks stay.
+4. **Speed window** (**Autonomous Speed**): tightest corners get the min byte, straights the max byte. **Settings of the filmed races:** white board (easy course) **14-20 %** (bytes 146-153), pink mat (difficult course) **13-15 %** (bytes 145-147), steering trim **-5** on both. Raise the max by 1-2 only after clean laps. It can be moved during a race.
+5. **Reverse recovery** stays **off** for a graded run: the car then never drives backwards.
+
+**Measuring the turning circle:** in manual drive hold **Shift** with `A` / `D`. Without Shift the keys stop at 88 % wheel, about three quarters of the lock.
+
+**Sharp mat: a tighter circle first.** The turning circle is set by `steering_min_byte` / `steering_max_byte` in `config/default.yaml` (restart the web app after a change). The saved default is **40/216**: about 22 cm across to the right (estimate). The three laps on the pink mat were driven with it. At 48/208 it was about 24 cm; the sharp mat's tightest hairpin needs 23 cm or less.
+   - Still too wide: change both limits by the same amount, next step 32/224.
+   - Tap `Test Left` / `Test Right`, then measure the circle with **Shift** + `D`. Aim for **22 cm**.
+   - *The servo buzzes at full lock, or the circle does not get smaller:* go back one step. The servo is at its stop.
+   - Drive the sharp mat at **13-15 %**. In the emulator 148-151 lost the last corner in 3 of 12 runs.
+
+6. **Persist Settings:** Tap **`💾 Save Config`**: mat, trim and speed window are kept in `config/default.yaml` for the next runs.
 
 ---
 
@@ -56,17 +63,27 @@ Before placing the car on the live track, open the **Mode** card → select **Li
    - **`Duration`** is set to **`60` s**.
 3. Keep one thumb near the giant red **`E-STOP`** button and tap **`▶ Start Race`**.
 4. **During the Race:**
-   - Watch the live MJPEG stream (**Overlay** / **Original** toggle), `Wheel (%)`, `Speed (%)`, `FPS`, `Conf (%)` badge, and `Timer`.
+   - Watch the live stream (**Vision Overlay** / **Raw Camera**), and **CV Vision View** to see the lines the detector uses, `Wheel (%)`, `Speed (%)`, `FPS`, `Conf (%)` badge, and `Timer`.
    - The race stops automatically at `60.0 s` (emitting a 10× stop+center UDP burst) and finalizes the recording bundle.
    - **Emergency Stop:** Tap **`E-STOP`** at any moment to latch an immediate 10× `0x80, 0x80` stop+center UDP burst over 0.5 s. Tap **`Clear`** on the red banner once the car is safely retrieved.
 
 ---
 
-## 5. Verifying & Exporting the Mandatory 3-File Bundle
+## 5. Showing a Video Without the Car
+
+1. Choose **Video Replay**.
+2. Pick a race from the list, or tap **⬆ Upload your own video** and choose a video filmed by the car's camera (MP4, MOV, AVI, MKV or WebM, up to 500 MB).
+3. Tap **▶ Start Autonomous Race**. The lane centre, wheel and speed are drawn over the video; with *Record bundle* on, the three files are saved.
+
+This needs neither the car nor its Wi-Fi. A video from above does not work: the program expects the view from the car. A script for the class demo is in [`FRAMEWORK_RESULTS.md`](FRAMEWORK_RESULTS.md#7-class-demo).
+
+---
+
+## 6. Verifying & Exporting the Mandatory 3-File Bundle
 
 1. **One-Tap Phone Download:** Expand **Recordings** in the Web UI → tap **`↻ Refresh`** → tap **`⬇ ZIP`** next to the latest `web_live_car` (or `live_car`) run to download `<run_name>.zip` containing:
    - `original.mp4` — raw unmodified FPV camera video (`avc1` H.264)
-   - `overlay.mp4` — yellow detected centerline, cyan barrier boundaries, orange lookahead target, and live Wheel/Speed/FPS HUD
+   - `overlay.mp4` — yellow detected centerline, cyan lane borders, orange look-ahead point, and live Wheel/Speed/FPS HUD
    - `telemetry.csv` — exact `time,frame,wheel,speed` rows (1 row per frame, `wheel` ∈ `[0, 100]` with `50` = straight, `speed` ∈ `[0, 100]` forward-only)
 2. **Quick CLI Sanity Check (Optional, 2 seconds on Laptop):**
    ```bash
@@ -76,12 +93,14 @@ Before placing the car on the live track, open the **Mode** card → select **Li
 
 ---
 
-## 6. Fast Troubleshooting
+## 7. Fast Troubleshooting
 
 | Symptom | Cause | Immediate Fix |
 | :--- | :--- | :--- |
 | `[live] Car not reachable... Falling back to MOCK` | Laptop Wi-Fi disconnected from car AP (`172.16.11.1`) | Reconnect laptop Wi-Fi to the car's network; verify `ping 172.16.11.1`. |
-| Car turns right when lane curves left | Physical servo polarity reversed on that car unit | Check **`Invert steering`** in Calibration → **`💾 Save Config`**. |
+| Car turns right when lane curves left | Servo mounted the other way round on that car unit | Check **`Invert steering`** in Calibration → **`💾 Save Config`**. |
 | Car stops suddenly mid-run (`watchdog=TRIPPED`) | Wi-Fi RTSP video stalled for `> 0.5 s` (safety watchdog worked as designed) | Move laptop closer to track center for stronger Wi-Fi RSSI, then restart race. |
 | `Start Race` button disabled | **`E-STOP`** latch is active from previous stop | Tap **`Clear`** on the red `E-STOP LATCHED` banner. |
-| Slight S-weaving on high-speed straightaway | Straight ceiling slightly fast for floor grip / Wi-Fi lag | Lower **`Throttle max (byte)`** by 2 (e.g., `154 → 152`) in Calibration. |
+| Slight S-weaving on high-speed straightaway | Straight ceiling slightly fast for floor grip / Wi-Fi lag | Lower the max of **Autonomous Speed** by 1-2 bytes. |
+| Lag or skipped frames in the diagnostics block | Laptop on battery (Windows slows it down) or busy | Plug it in, close other programs. |
+| Car stops and does not start again | The lane is out of view for more than 0.4 s | Put the car back on the lane; it drives on after three good frames. |

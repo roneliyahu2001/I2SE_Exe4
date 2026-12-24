@@ -20,15 +20,15 @@ from src.config import load_config, resolve_repo_path
 
 
 @pytest.mark.parametrize(
-    "track_rel,expected_polarity",
+    "track_rel,expected_mat",
     [
-        ("config/tracks/oval.yaml", "dark_road"),
-        ("config/tracks/s_curve.yaml", "light_road"),
-        ("config/tracks/hairpin.yaml", "dark_road"),
+        ("config/tracks/oval.yaml", "dark"),
+        ("config/tracks/s_curve.yaml", "light"),
+        ("config/tracks/hairpin.yaml", "dark"),
     ],
 )
 def test_one_minute_autonomous_race_zero_violations(
-    track_rel: str, expected_polarity: str
+    track_rel: str, expected_mat: str
 ) -> None:
     cfg = load_config()
     summary, metrics = run_simulation(
@@ -39,7 +39,7 @@ def test_one_minute_autonomous_race_zero_violations(
         seed=42,
     )
 
-    assert summary.detected_polarity == expected_polarity
+    assert summary.detected_theme == expected_mat
     assert summary.processing_fps >= 30.0
     assert metrics.laps_completed >= 1, (
         f"Expected >= 1 lap on {metrics.track_name}, got {metrics.laps_completed} "
@@ -65,7 +65,7 @@ def test_sim_bundle_recording_exact_alignment(tmp_path: Path) -> None:
         seed=7,
     )
 
-    assert summary.detected_polarity == "light_road"
+    assert summary.detected_theme == "light"
     assert metrics.lane_violations == 0
     assert summary.recording is not None
 

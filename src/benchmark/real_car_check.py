@@ -7,7 +7,7 @@ window with a break-away byte, and full-lock tyre friction that eats throttle by
 The car constants below are ASSUMPTIONS (nobody has measured this car's speed per throttle byte):
 use the numbers to compare settings and catch regressions, not to predict lap times on the mat.
 
-    python -m src.benchmark.real_car_check [--stack classic|racing|config] [--duration 40]
+    python -m src.benchmark.real_car_check [--delays 0 6 8] [--real-course] [--duration 40]
 """
 
 from __future__ import annotations
@@ -20,9 +20,9 @@ from typing import Callable, Optional
 from src.config import AppConfig, load_config, resolve_repo_path
 from src.hardware.rc_car_adapter import command_to_packet, decode_packet, speed_to_throttle_byte
 from src.interfaces import CarActuator, ControlCommand, FramePacket, FrameSource
+from src.realtime import full_speed
 from src.sim.simulator import FPVSimulator
 
-STACKS = {"classic": ("bev", "classic"), "racing": ("corridor", "racing")}
 DEFAULT_CASES = (("oval", None), ("s_curve", None), ("hairpin", None), ("oval", "pink_mat"),
                  ("s_curve", "pink_mat"), ("hairpin", "pink_mat"))
 
@@ -175,13 +175,6 @@ def run_check(cfg: AppConfig, track: str, theme: Optional[str] = None, car: Opti
                        round(emu.longest_halt_frames / emu.fps, 2))
 
 
-def with_stack(cfg: AppConfig, stack: str) -> AppConfig:
-    cfg = copy.deepcopy(cfg)
-    if stack in STACKS:
-        cfg.vision.detector, cfg.control.controller = STACKS[stack]
-    return cfg
-
-
 def _job(args: tuple) -> dict:
     cfg, track, theme, car, duration, seed, throttle = args
     r = run_check(cfg, track, theme, car, duration, seed, throttle, live_camera=track in PINK_COURSES)
@@ -190,7 +183,6 @@ def _job(args: tuple) -> dict:
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stack", choices=[*STACKS, "config"], default="config")
     ap.add_argument("--delays", type=int, nargs="+", default=[0, 6, 8])
     ap.add_argument("--bias", type=float, nargs="+", default=[0.0], help="steering bias, e.g. -0.1 0 0.1")
     ap.add_argument("--duration", type=float, default=40.0)
@@ -201,19 +193,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="the two measured pink mats and the measured car instead of the generic tracks")
     ap.add_argument("--jobs", type=int, default=6)
     a = ap.parse_args(argv)
-    cfg = with_stack(load_config(), a.stack)
+    cfg = load_config()
     jobs = [(cfg, t, th, CarModel(delay_frames=d, steering_bias=b), a.duration, seed,
              None if a.config_throttle else CHECK_THROTTLE)
             for d in a.delays for b in a.bias for seed in a.seeds for t, th in DEFAULT_CASES]
     if a.real_course:
         jobs = [(cfg, t, None, PINK_COURSE_CAR, a.duration, seed, None if a.config_throttle else window)
                 for t, window in zip(PINK_COURSES, (CHECK_THROTTLE, REAL_PACE)) for seed in a.seeds]
-    print(f"stack: {cfg.vision.detector} + {cfg.control.controller}")
     print(f"{'track':12s}{'theme':13s}{'delay':>6s}{'bias':>7s}{'laps':>6s}{'m':>8s}{'off':>5s}{'stalled':>9s}{'halt s':>8s}")
     from multiprocessing import Pool
 
     clean = 0
-    with Pool(max(1, a.jobs)) as pool:
+    with Pool(max(1, a.jobs), initializer=full_speed) as pool:
         for r in pool.imap(_job, jobs):
             clean += r["clean"]
             print(f"{r['track']:12s}{r['theme']:13s}{r['delay']:6d}{r['bias']:+7.2f}{r['laps']:6d}"

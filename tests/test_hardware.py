@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 
 import cv2
@@ -349,3 +348,34 @@ def test_rtsp_reader_survives_cv2_error_and_releases_only_in_reader_thread() -> 
     assert cap.released
     assert not cap.release_during_grab
     assert cap.release_thread == "rtsp-reader"
+
+
+def test_calibration_tests_reach_full_lock_and_survive_an_idle_live_feed() -> None:
+    cfg = HardwareConfig(pulse_test_duration_sec=5.0, throttle_min_move_byte=0x94)
+    transport = MockTransport()
+    adapter = RCCarAdapter(cfg, transport=transport, mock=True, burst_count=1, burst_duration_sec=0.0)
+    last = lambda: transport.snapshot()[-1][1]  # noqa: E731
+
+    for kind, steer, thr in (("left", 0x40, 0x80), ("right", 0xC0, 0x80), ("forward", 0x80, 0x94)):
+        assert adapter.pulse(kind)
+        assert adapter._pulse_until - time.monotonic() <= 1.0  # never longer, whatever the config says
+        # the live feed repeats "nobody drives" on every camera frame: it must not cut the test short
+        adapter.send_manual(50.0, 0.0)
+        assert (last()[9], last()[10]) == (steer, thr)
+        assert adapter._heartbeat_tick() == last()
+    assert adapter.pulse_command() is not None
+
+    adapter.send_manual(88.0, 0.0)  # a driving key wins at once
+    assert adapter.pulse_command() is None and last()[9] > 0x80 and last()[10] == 0x80
+
+    adapter.pulse("forward")
+    adapter.cancel_pulse()  # the STOP key
+    assert last() == stop_packet(cfg)
+    adapter.pulse("forward")
+    adapter.stop()
+    assert adapter._heartbeat_tick() == stop_packet(cfg)
+
+    cfg.throttle_min_move_byte = 0xE0  # a fast speed window never makes the test fast
+    adapter.pulse("forward")
+    assert last()[10] == 0xA0
+    adapter.close()

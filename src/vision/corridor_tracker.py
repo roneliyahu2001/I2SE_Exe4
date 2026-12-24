@@ -5,14 +5,16 @@ The frame is downscaled to ``process_width`` (320 px) and only the road band bel
 
 1. **Sheet mask + line-contrast image** per mat theme:
 
-   - ``light`` (white sheet, thin black lines): HSV white ``(0,0,110)..(179,70,255)`` AND
-     ``V >= 0.75 * p90`` (a light-grey classroom floor is not bright enough to pass).
+   - ``light`` (white sheet, thin black lines): HSV white ``(0,0,110)..(179,70,255)`` (from a lower V
+     in a dim room) AND ``V >= 0.75 * p90`` (a light-grey classroom floor is not bright enough to pass).
    - ``pink`` (pink foam, black OR white ink): hue-wrapping mask ``H in 140..179 | 0..8``,
      ``S >= 50``, ``V >= 60``; line contrast ``min(V, chroma)`` with ``chroma = S*V/(V+60)``
      scaled to the sheet level, so both black and white ink are dark in it.
    - ``dark`` (dark/navy mat, light lines): charcoal / navy mask, inverted brightness so light
      lines become "ink" and the rest of the pipeline is shared.
-   - ``auto``: majority vote over the first ``auto_theme_frames`` ON-MAT frames, then locked.
+   - ``auto``: majority vote over the last ``auto_theme_frames`` frames that show a mat, locked once a
+     lane has been traced on it. Grey mats are told apart by their ink (darker or lighter than the
+     sheet), not by brightness: a white sheet in a dim room is as dark as a dark mat in a bright one.
 
 2. **Strict off-mat rejection** (``found=False``, confidence 0): too little sheet, a hue spread
    (IQR) wider than a printed mat on pink (hands/skin), or a line density of a textured floor.
@@ -41,7 +43,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
@@ -60,14 +62,13 @@ from src.vision.corridor_trace import (
     SignalFilter,
     Sweep,
     Trace,
+    TraceRow,
     fit_line,
 )
 
 THEMES = ("dark", "light", "pink")
 KIND_NONE, KIND_DASH, KIND_SOLID, KIND_AMBIG = NONE, DASH, SOLID, AMBIGUOUS
 KIND_NAMES = {KIND_DASH: "DASH", KIND_SOLID: "SOLID", KIND_AMBIG: "AMBIGUOUS"}
-
-_POLARITY = {"dark": "dark_road", "light": "light_road", "pink": "light_road"}
 
 
 # ----------------------------------------------------------------------
@@ -171,8 +172,10 @@ class CorridorLaneDetector(LaneDetector):
     def reset(self) -> None:
         c = self.cfg
         forced = str(getattr(c, "theme", "auto") or "auto").lower()
+        self._forced_theme = forced in THEMES
         self._theme: Optional[str] = forced if forced in THEMES else None
-        self._theme_votes: Counter[str] = Counter()
+        self._theme_votes: deque[str] = deque(maxlen=max(1, int(getattr(c, "auto_theme_frames", 25))))
+        self._theme_locked = self._theme is not None      # (a forced theme never changes)
         self._tracker: Optional[CorridorTracker] = None   # lane half-widths, learned online
         self._line: Optional[np.ndarray] = None           # last trace (row, centre x), bottom -> top
         self._age = 10**6                                 # frames since the lane was last traced
@@ -231,27 +234,45 @@ class CorridorLaneDetector(LaneDetector):
         return {"light": float(np.count_nonzero(white)) / n, "pink": float(np.count_nonzero(pink)) / n,
                 "dark": float(np.count_nonzero(dark)) / n}
 
+    @staticmethod
+    def _grey_theme(near: np.ndarray) -> Optional[str]:
+        """``light`` / ``dark`` for a grey surface from its ink; None without any (bare floor, desk)."""
+        v = near[..., 2][near[..., 1] <= 90]
+        if v.size < 0.45 * near[..., 2].size:
+            return None
+        sheet = percentile_u8(v, 50)
+        dark_ink, light_ink = np.count_nonzero(v < 0.55 * sheet), np.count_nonzero(v > 1.7 * sheet)
+        if max(dark_ink, light_ink) < 0.01 * v.size:
+            return None
+        return "light" if dark_ink > light_ink else "dark"
+
     def _vote_theme(self, hsv: np.ndarray) -> Optional[str]:
-        if self._theme is not None:
+        if self._theme_locked:
             return self._theme
         # Vote on the near half of the ROI only (that is where the mat is under the car)
         near = hsv[hsv.shape[0] // 2:]
         fr = self._theme_fractions(near)
-        best = max(fr, key=fr.get)
-        on_mat = fr[best] >= {"light": 0.45, "pink": 0.30, "dark": 0.45}[best]
-        if on_mat:  # off-mat frames (floor, hand, wall) abstain
-            self._theme_votes[best] += 1
-            if sum(self._theme_votes.values()) >= int(getattr(self.cfg, "auto_theme_frames", 25)):
-                self._theme = self._theme_votes.most_common(1)[0][0]
-                return self._theme
-        return self._theme_votes.most_common(1)[0][0] if self._theme_votes else None
+        best: Optional[str] = max(fr, key=fr.get)
+        if best != "pink":
+            best = self._grey_theme(near)
+        elif fr["pink"] < 0.30:
+            best = None
+        if best is not None:  # off-mat frames (floor, hand, wall) abstain
+            self._theme_votes.append(best)
+        if not self._theme_votes:
+            return None
+        self._theme = Counter(self._theme_votes).most_common(1)[0][0]
+        self._theme_locked = self._acquired and len(self._theme_votes) == self._theme_votes.maxlen
+        return self._theme
 
     def _sheet_and_val(self, roi: np.ndarray, hsv: np.ndarray, theme: str) -> tuple[np.ndarray, np.ndarray, float]:
         """Return (sheet mask 0/255, line-contrast image with dark ink, hue IQR)."""
         h, s, v = cv2.split(hsv)
         hue_iqr = 0.0
         if theme == "light":
-            white = cv2.inRange(hsv, (0, 0, 110), (179, 70, 255))
+            grey = v[::2, ::2][s[::2, ::2] <= 70]
+            dim = 0.75 * percentile_u8(grey, 90) if grey.size else 110.0
+            white = cv2.inRange(hsv, (0, 0, int(min(max(dim, 70.0), 110.0))), (179, 70, 255))
             cand = v[white > 0]
             if cand.size:
                 p90 = percentile_u8(cand, 90)
@@ -493,6 +514,57 @@ class CorridorLaneDetector(LaneDetector):
         alt = self._on_mat(self._tracker.trace(rows.tolist(), crossings, start))
         border = alt.n_left if d > 0 else alt.n_right
         return alt if border >= 4 and self._trace_ok(alt, False) and alt.mismatches < trace.mismatches else trace
+
+    def _one_line_trace(self, trace: Trace, rows: np.ndarray, labels: np.ndarray) -> Trace:
+        """Half way round a hairpin the car looks straight at the corner's outer border: one line across the
+        whole picture. Its two halves are not the two borders of a lane that runs straight on. Follow only the
+        part that climbs towards the corner's side, as the border on the outside."""
+        both = {t.left_label for t in trace.rows} & {t.right_label for t in trace.rows} - {0}
+        if not both or trace.n_true_dash_rows >= 3:
+            return trace
+        lean = self._lean()
+        d = self._bend_dir or (0 if abs(lean) < 0.25 else 1 if lean > 0 else -1)
+        if not d:
+            return trace
+        ys, xs = np.nonzero(np.isin(labels, list(both)))
+        count = np.bincount(xs, minlength=self.pw)
+        cols = np.nonzero(count)[0]
+        y = (np.bincount(xs, weights=ys, minlength=self.pw)[cols] / count[cols])[::d]  # along the way, side d last
+        x = cols[::d]
+        # the stretch that climbs most (rows count downwards)
+        low = np.maximum.accumulate(y)
+        end = int(np.argmax(low - y))
+        begin = int(np.argmax(y[:end + 1]))
+        geo, out = self._tracker.geometry, []
+        for r in rows.tolist():
+            if end > begin and y[end] <= r <= y[begin]:
+                i = begin + int(np.argmin(np.abs(y[begin:end + 1] - r)))
+                line = float(x[i])
+                centre = line + (geo.hl(r) if d > 0 else -geo.hr(r))
+                out.append(TraceRow(row=float(r), center=centre, **{
+                    "left" if d > 0 else "right": line, "left_kind" if d > 0 else "right_kind": KIND_SOLID,
+                    "left_label" if d > 0 else "right_label": min(both)}))
+        if len(out) < 4:  # it lies level: the lane leaves the picture beside the car
+            side = 0.5 * self.pw * (1.0 + 0.9 * d)
+            out = [TraceRow(row=float(r), center=side) for r in rows[:6].tolist()]
+        self._bend_dir = d
+        return Trace(out)
+
+    def _outer_ahead(self, blobs: list[_Blob], labels: np.ndarray, d: int) -> bool:
+        """Does one line cross the whole picture less than ``outer_ahead_lanes`` lane widths in front of the car,
+        all the way to side ``d``? Then the car still faces the outer border of a corner to that side."""
+        if not self._real:
+            return False
+        geo, reach = self._tracker.geometry, float(getattr(self.cfg, "outer_ahead_lanes", 1.4))
+        for b in blobs:
+            if b.w < 0.85 * self.pw or b.kind not in (KIND_SOLID, KIND_AMBIG):
+                continue
+            half = labels[:, self.pw // 2:] if d > 0 else labels[:, : self.pw // 2]
+            ys = np.nonzero((half == b.label).any(axis=1))[0]
+            # (a lane width is ``focal / distance`` lane widths wide in the picture)
+            if len(ys) and geo.hl(float(ys[0])) + geo.hr(float(ys[0])) >= self.focal / reach:
+                return True
+        return False
 
     def _on_outer_border(self, trace: Optional[Trace]) -> bool:
         """The acquired lane is followed along the long border on the outside of the present bend."""
@@ -897,6 +969,8 @@ class CorridorLaneDetector(LaneDetector):
             trace = self._trace_corridor(rows, crossings, fresh)
             if trace is not None and not fresh:
                 trace = self._outer_border_trace(trace, rows, crossings)
+                if self._real:
+                    trace = self._one_line_trace(trace, rows, labels)
         strong = trace is not None and (trace.n_true_dash_rows >= 3 or sum(
             1 for t in trace.rows if t.left is not None and t.right is not None) >= 4)
         # Lane evidence: a single edge (bare floor, mat border) can never START tracking and can only
@@ -932,6 +1006,9 @@ class CorridorLaneDetector(LaneDetector):
                 f.reset()
             self._uturn_left = self._bend_dir = 0
             self._tracker = None  # widths learned elsewhere must not lock a new lane out
+            if self._age > 25 and self._theme_locked and not self._forced_theme:
+                self._theme_locked = False  # no lane for a second: the mat may be another one now
+                self._theme_votes.clear()
             self._display_pts = None
         lat = (time.perf_counter() - t0) * 1000.0
         self.last_latency_ms = lat
@@ -945,8 +1022,7 @@ class CorridorLaneDetector(LaneDetector):
             return replace(last, confidence=last.confidence * 0.7, latency_ms=lat, detection_mode="hold",
                            curve_state=state)
         self._last_det = None
-        return LaneDetection(confidence=0.0, detected_polarity=_POLARITY.get(theme or "", "dark_road"),
-                             surface_colored=theme == "pink", detection_mode="none" if reject is None else "off_mat",
+        return LaneDetection(confidence=0.0, detection_mode="none" if reject is None else "off_mat",
                              latency_ms=lat, found=False, theme=theme or "auto")
 
     def _in_bend(self) -> bool:
@@ -997,6 +1073,7 @@ class CorridorLaneDetector(LaneDetector):
         path_arr = self._forward_only(np.array(path, float))
 
         # Control signals, in image half-widths
+        wall_q = float(getattr(c, "wall_q", 0.6))
         half = 0.5 * self.pw
         y_near = float(getattr(c, "near_row", 0.85)) * (rh - 1)
         y_far = float(getattr(c, "far_row", 0.20)) * (rh - 1)
@@ -1045,7 +1122,7 @@ class CorridorLaneDetector(LaneDetector):
             shadow=walls[1] if walls else None, path=path_arr, sweeps=sweeps, curv_state=state,
             offset=offset, lookahead=look, curvature=turn,
             offset_raw=off_raw, lookahead_raw=look_raw, curvature_raw=turn_raw, found=True, trace=trace,
-            apex_q=info["apex_q"], wall_q=float(getattr(c, "wall_q", 0.6)), near=(near_x, y_near + self.y0),
+            apex_q=info["apex_q"], wall_q=wall_q, near=(near_x, y_near + self.y0),
             target=(far_x, far_row + self.y0), n_dash=int(np.count_nonzero(kinds == KIND_DASH)), latency_ms=lat,
             half_widths=(geo.pl, geo.ql, geo.pr, geo.qr),
         )
@@ -1058,17 +1135,17 @@ class CorridorLaneDetector(LaneDetector):
             dash_points=[px(*q) for q in dash],
             target_point=px(far_x, far_row),
             lateral_offset=offset,
-            heading_error=float(np.clip(0.6 * look, -1.2, 1.2)),
-            curvature=abs(turn),
-            far_heading=float(0.8 * turn),
             lane_width_px=(geo.hl(y_near) + geo.hr(y_near)) * sxf,
             confidence=conf,
-            detected_polarity=_POLARITY.get(theme or "", "dark_road"),
-            surface_colored=theme == "pink",
             detection_mode="dash" if len(dash) >= 3 else "boundary",
             latency_ms=lat,
             lookahead=look,
             turn=turn,
+            path_end_x=float(np.clip((path_arr[-1, 0] - half) / half, -1.0, 1.0)),
+            inner_wall_left=tracker.inner_wall(trace, -1, rh, wall_q, width=self.pw),
+            inner_wall_right=tracker.inner_wall(trace, 1, rh, wall_q, width=self.pw),
+            outer_ahead_left=self._outer_ahead(blobs, labels, -1),
+            outer_ahead_right=self._outer_ahead(blobs, labels, 1),
             found=True,
             theme=theme or "auto",
             curve_state=state,
@@ -1077,13 +1154,13 @@ class CorridorLaneDetector(LaneDetector):
         return det
 
 
-def build_lane_detector(cfg: VisionConfig, live: bool = False) -> LaneDetector:
-    """Detector factory: ``vision.detector`` = ``corridor`` (default) | ``bev`` (legacy BEV)."""
-    kind = str(getattr(cfg, "detector", "corridor") or "corridor").lower()
-    if kind == "bev":
-        from src.vision.lane_detector import PolarityAdaptiveLaneDetector
+def roi_geometry(cfg: VisionConfig) -> tuple[float, float]:
+    """``(top, bottom)`` of the road band the detector reads (fractions of the frame height), for the overlay."""
+    return float(np.clip(cfg.roi_top, 0.0, 0.95)), 1.0
 
-        return PolarityAdaptiveLaneDetector(cfg)
+
+def build_lane_detector(cfg: VisionConfig, live: bool = False) -> LaneDetector:
+    """The lane detector of every mode; ``live=True`` applies the real camera's preset."""
     if live:
         cfg = apply_live_vision_preset(cfg)
     return CorridorLaneDetector(cfg, live=live)

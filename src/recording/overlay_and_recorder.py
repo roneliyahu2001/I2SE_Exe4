@@ -127,22 +127,18 @@ class RecordingMetadata:
     frame_count: int
 
 
+MAT_LABELS = {"dark": "DARK-MAT", "light": "WHITE-BOARD", "pink": "PINK-MAT"}
 ROI_FRAME_COLOR = (235, 235, 235)   # soft white crop frame
-ROI_TRAPEZOID_COLOR = (255, 215, 120)  # pale cyan-blue IPM outline (BGR)
 
 
 def _draw_roi_frame(out: np.ndarray, vcfg: VisionConfig, scale: float) -> None:
-    """Dim the ignored region, outline the ROI crop band and the IPM trapezoid (in place)."""
-    from src.vision.lane_detector import roi_geometry  # local: avoid import cycle at module load
+    """Dim what the detector never reads and frame the road band it does read (in place)."""
+    from src.vision.corridor_tracker import roi_geometry  # local: avoid import cycle at module load
 
     h, w = out.shape[:2]
-    geo = roi_geometry(vcfg)
-    fx0, fy0, fx1, fy1 = geo.band
-    x0, x1 = int(round(fx0 * w)), int(round(fx1 * w))
-    y0, y1 = int(round(fy0 * h)), int(round(fy1 * h))
-    # Light dim (x0.62) of what the detector never reads: above/below the band, and side margins
-    for sl in (np.s_[:y0], np.s_[y1:], np.s_[y0:y1, :x0], np.s_[y0:y1, x1:]):
-        region = out[sl]
+    top, bottom = roi_geometry(vcfg)
+    x0, x1, y0, y1 = 0, w, int(round(top * h)), int(round(bottom * h))
+    for region in (out[:y0], out[y1:]):
         if region.size:
             cv2.convertScaleAbs(region, dst=region, alpha=0.62)
     t = max(1, int(round(1.2 * scale)))
@@ -152,11 +148,6 @@ def _draw_roi_frame(out: np.ndarray, vcfg: VisionConfig, scale: float) -> None:
     for cx, cy, dx, dy in ((x0, y0, 1, 1), (x1 - 1, y0, -1, 1), (x0, y1 - 1, 1, -1), (x1 - 1, y1 - 1, -1, -1)):
         cv2.line(out, (cx, cy), (cx + dx * arm, cy), ROI_FRAME_COLOR, t + 1, cv2.LINE_AA)
         cv2.line(out, (cx, cy), (cx, cy + dy * arm), ROI_FRAME_COLOR, t + 1, cv2.LINE_AA)
-    # IPM trapezoid (bottom corners lie just outside the frame; clipped by the drawing)
-    trap = np.array([[fx * w, fy * h] for fx, fy in geo.trapezoid], dtype=np.float32)
-    shift = 4
-    pts = np.round(trap * (1 << shift)).astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(out, [pts], True, ROI_TRAPEZOID_COLOR, t, cv2.LINE_AA, shift)
     fs = 0.42 * scale
     cv2.putText(out, "ROI", (x0 + arm + int(6 * scale), y0 + int(16 * scale)),
                 cv2.FONT_HERSHEY_SIMPLEX, fs, ROI_FRAME_COLOR, max(1, t - 1), cv2.LINE_AA)
@@ -178,8 +169,7 @@ def render_hud_overlay(
 ) -> np.ndarray:
     """Render yellow centerline, subtle lane boundaries, and Wheel/Speed HUD onto a copy of frame.
 
-    ``show_roi`` draws the exact region the detector analyses (ROI crop band from
-    ``vision_config`` + IPM trapezoid) and lightly dims everything it ignores.
+    ``show_roi`` frames the road band the detector reads (from ``vision_config``) and lightly dims the rest.
     ``diag_lines`` (live mode) are drawn bottom-left: PC latency, stream FPS, frame age, decoder.
     ``max_width`` renders a smaller overlay (cheaper; the recording and the phone are smaller anyway).
     """
@@ -212,13 +202,7 @@ def render_hud_overlay(
     target_col = tuple(int(c) for c in cfg.overlay_target_color_bgr)
     line_thick = max(2, int(round(cfg.centerline_thickness * scale)))
 
-    reason = getattr(command, "reason", "") or ""
-    on_memory = reason == "turn_memory"
-    low_conf = (
-        on_memory
-        or detection.confidence < 0.50
-        or detection.detection_mode in ("bev_hold", "hold", "none")
-    )
+    low_conf = detection.confidence < 0.50 or detection.detection_mode in ("hold", "none")
 
     # 1. Smooth lane boundary curves & clean translucent corridor fill (edge-pinned points dropped)
     left_pts = _drop_edge_pinned(detection.left_boundary_points, w)
@@ -240,8 +224,8 @@ def render_hud_overlay(
             cv2.polylines(out, [curve], False, (20, 24, 30), max(2, int(round(3.5 * scale))), cv2.LINE_AA)
             cv2.polylines(out, [curve], False, boundary_col, max(1, int(round(2.0 * scale))), cv2.LINE_AA)
 
-    # 2a. Low confidence / hold / turn memory: dashed translucent amber centerline (the car is
-    #     steering on memory, so a crisp solid line would overstate what vision sees right now)
+    # 2a. Low confidence / hold: dashed translucent amber centerline (a crisp solid line would overstate
+    #     what vision sees right now)
     if low_conf and len(detection.centerline_points) >= 2:
         smooth_cl = _smooth_curve(detection.centerline_points, samples=36)
         pts_2d = smooth_cl.reshape((-1, 2))
@@ -329,16 +313,11 @@ def render_hud_overlay(
 
     # Compact status line under bars
     conf_pct = int(round(detection.confidence * 100))
-    if getattr(detection, "surface_colored", False):
-        pol_short = "COLOR-MAT"
-    else:
-        pol_short = "DARK-MAT" if detection.detected_polarity == "dark_road" else "WHITE-BOARD"
-    status_line = f"Conf: {conf_pct:3d}% | {pol_short} ({detection.detection_mode})"
+    mat = MAT_LABELS.get(detection.theme, "-")
+    status_line = f"Conf: {conf_pct:3d}% | {mat} ({detection.detection_mode})"
     if command.safety_stop:
         status_line += " | SAFETY STOP"
-    elif on_memory:
-        status_line += " | TURN MEM"
-    elif reason == "autonomous_turn":
+    elif command.reason in ("corner_lock", "curve_commit"):
         status_line += " | CORNER"
     cv2.putText(
         out, status_line, (pad, int(round(59 * scale))), font, 0.43 * scale, (195, 205, 220), max(1, int(round(1.1 * scale))), cv2.LINE_AA
@@ -355,7 +334,7 @@ def render_hud_overlay(
 
     # 5. Clear badge whenever the centerline is not a confident live measurement
     if low_conf and not command.safety_stop:
-        badge = "TURN MEM" if on_memory else "HOLD"
+        badge = "HOLD"
         fs = 0.52 * scale
         th = max(1, int(round(1.5 * scale)))
         (tw, tht), _ = cv2.getTextSize(badge, font, fs, th)

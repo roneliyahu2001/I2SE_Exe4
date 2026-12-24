@@ -15,6 +15,7 @@ import csv
 import json
 import multiprocessing as mp
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -81,6 +82,16 @@ def _frames(path: Path) -> int:
     return n
 
 
+def camera_copy(video: Path, seconds: float, folder: Path) -> Path:
+    """The recording as 1280x720 pictures like the camera's, in a format ffmpeg replays without a slow start."""
+    import imageio_ffmpeg
+
+    out = folder / "camera.mp4"
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-y", "-t", str(seconds), "-i", str(video), "-an",
+                    "-vf", "scale=1280:720", "-c:v", "mpeg4", "-q:v", "3", "-fps_mode", "passthrough", str(out)], check=True)
+    return out
+
+
 def run_stress(video: Path, duration: float, out_root: Path) -> dict:
     import uvicorn
 
@@ -88,7 +99,6 @@ def run_stress(video: Path, duration: float, out_root: Path) -> dict:
     from src.config import load_config
 
     cfg = load_config()
-    cfg.vision.detector, cfg.control.controller = "corridor", "racing"
     cfg.hardware.rtsp_url, cfg.hardware.car_ip = str(Path(video).resolve()), "127.0.0.1"
     server.check_car_reachable = lambda hw, timeout_sec=1.2: (True, "stress test")
     app = server.create_app(cfg, runs_root=out_root)
@@ -139,7 +149,7 @@ def main() -> int:
     if a.eco:
         force_eco_mode()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        r = run_stress(a.input, a.duration, a.out or Path(tmp))
+        r = run_stress(camera_copy(a.input, a.duration + 15.0, Path(tmp)), a.duration, a.out or Path(tmp))
     print(json.dumps(r))
     synced = r["frames"] == r["telemetry_rows"] == r["original_frames"] == r["overlay_frames"]
     ok = synced and r["skipped"] == 0 and r["vision_mean"] <= 5 and r["vision_p95"] <= 10 and r["overlays_reused"] == 0

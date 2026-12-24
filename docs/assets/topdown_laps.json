@@ -1,0 +1,35 @@
+[
+  {
+    "video": "white_board_race_topdown.mp4",
+    "mat": "white",
+    "seconds": 61.9,
+    "frames_checked": 620,
+    "car_seen_pct": 96.3,
+    "laps": 4,
+    "lap_times_s": [
+      12.2,
+      12.5,
+      13.1,
+      13.1
+    ],
+    "all_laps_s": 50.9,
+    "gates_differ_by_s": 0.21,
+    "laps_per_minute": 4.72
+  },
+  {
+    "video": "pink_mat_race_topdown.mp4",
+    "mat": "pink",
+    "seconds": 59.2,
+    "frames_checked": 593,
+    "car_seen_pct": 100.0,
+    "laps": 3,
+    "lap_times_s": [
+      18.4,
+      17.9,
+      18.9
+    ],
+    "all_laps_s": 55.2,
+    "gates_differ_by_s": 0.09,
+    "laps_per_minute": 3.26
+  }
+]
