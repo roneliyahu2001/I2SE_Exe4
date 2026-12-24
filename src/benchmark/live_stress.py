@@ -88,7 +88,6 @@ def run_stress(video: Path, duration: float, out_root: Path) -> dict:
     from src.config import load_config
 
     cfg = load_config()
-    cfg.vision.detector, cfg.control.controller = "corridor", "racing"
     cfg.hardware.rtsp_url, cfg.hardware.car_ip = str(Path(video).resolve()), "127.0.0.1"
     server.check_car_reachable = lambda hw, timeout_sec=1.2: (True, "stress test")
     app = server.create_app(cfg, runs_root=out_root)

@@ -1,76 +1,98 @@
 # Auto-Tuning & Benchmark Methodology
 
-This document describes the bounded controller optimization procedure (`python3 -m src.cli tune`) and the full multi-domain evaluation suite (`python3 -m src.cli benchmark`) implemented in [`src/benchmark/`](../src/benchmark/).
+Everything here runs the stack that drives the car: `CorridorLaneDetector` + `RacingController` inside `AutonomousPipeline`.
+The tools are in [`src/benchmark/`](../src/benchmark/). The latest numbers are in [`RESULTS.md`](RESULTS.md).
+
+| Tool | Question it answers |
+| :--- | :--- |
+| `python -m src.cli tune` | Is there a better set of gains for the simulator's car? |
+| `python -m src.cli benchmark` | How fast and how reliable is the stack on real video and on every simulator track? |
+| `python -m src.benchmark.real_car_check` | Does it still drive cleanly with the real car's delay, turning circle and throttle bytes? |
+| `python -m src.benchmark.live_stress` | Does the live path keep up with the camera while recording and streaming? |
 
 ---
 
-## 1. Bounded Two-Stage Controller Auto-Tuner (`src/benchmark/tuner.py`)
+## 1. Tuner (`tuner.py`)
 
-### Design Principles
-1. **Strict Vision-Only Closed Loop:** Every rollout renders synthetic low-angle FPV RGB frames (`640×360` with camera pitch/roll jitter, brightness jitter, sensor noise, and 1-frame Wi-Fi/servo actuation lag) and feeds **only** raw pixels into `PolarityAdaptiveLaneDetector` and `AutonomousController`. Ground-truth pose `(x, y, yaw, CTE)` is used strictly post-step for scoring.
-2. **Locked Perception, Tuned Control:** The BEV + barrier-bounded sliding-window + Huber-Kalman perception pipeline (`src/vision/lane_detector.py`) is locked to preserve verified real-video behavior across dark printed mats and white marker boards. Optimization targets the six continuous controller gains in `ControlConfig`:
-   - `kp_lateral` — lateral offset gain (`wheel %` per normalized BEV lateral error)
-   - `kp_heading` — Pure-Pursuit lookahead bearing gain (`wheel %` per radian)
-   - `kd_lateral` — lateral derivative damping (suppresses hairpin overshoot)
-   - `speed_max_straight` — straightaway forward speed ceiling (`0..100%`)
-   - `curvature_slowdown_gain` — proactive braking proportional to BEV quadratic curvature
-   - `speed_min_cruise` — minimum cornering speed on tight 180° hairpins (`0..100%`)
-3. **Bounded Compute Budget:** Instead of an unconstrained grid sweep ($k^6$ combinations), the tuner evaluates a deterministic **12-candidate one-at-a-time coordinate neighborhood** around the baseline configuration in parallel worker processes (~1–2 minutes on a laptop).
+**What is tuned.** Six gains of the driver, in `config/default.yaml`:
 
-### Objective & Hard Constraints
-We maximize average lap throughput across diverse geometries and visual polarities subject to a **zero-violation hard safety constraint**:
+| Key | Meaning |
+| :--- | :--- |
+| `r_kp` | steering per image half-width of error |
+| `r_kd` | damping |
+| `r_near_weight` | weight of the offset beside the car against the offset ahead |
+| `r_max_speed` | speed on straights |
+| `r_min_speed` | speed in corners |
+| `r_brake_from` | bend ahead at which braking begins |
 
-$$\max_{\theta} \; \frac{1}{|T|} \sum_{t \in T} \text{LapsPerMin}(\theta, t) \quad \text{subject to} \quad \sum_{t \in T} \text{Violations}(\theta, t) = 0$$
+Vision is not tuned. The physical car's own values (`live_r_*` in `src/config.py`) are not touched either: they come from recordings of
+that car, and the simulator's car says nothing about them.
 
-where $T = \{\texttt{oval (dark\_mat)},\; \texttt{s\_curve (white\_board)},\; \texttt{hairpin (dark\_mat)}\}$, and ties are broken by lower mean cross-track error (`CTE RMSE`).
+**How.** One change at a time around the current gains, so the cost is fixed and known in advance:
 
-### Two-Stage Pipeline
-1. **Stage 1 — Fast Multi-Track Screening (`--short-sec 20`):**
-   - Evaluates all 12 candidates across all 3 tracks (`36` short rollouts, deterministic `seed=42`).
-   - Any candidate with `lane_violations > 0` on **any** track is immediately marked `DQ` (disqualified).
-   - Surviving candidates are ranked by projected `laps/min` (`60 * total_distance_m / (track_length_m * duration_sec)`).
-2. **Stage 2 — Full 60-Second Race Validation (`--full-sec 60`):**
-   - Evaluates the top-1 Stage-1 candidate head-to-head against `baseline` on full 60-second races across all 3 tracks.
-   - A candidate is recommended (and written to `config/default.yaml` only when `--apply` is passed) **iff** it achieves `0` violations across all 3 full races, completes at least as many total integer laps as `baseline`, and achieves higher mean `laps/min`.
+1. *Screening:* every candidate drives 20 s on `oval`, `s_curve` and `hairpin`. Leaving the lane on any track disqualifies it. The rest are
+   ranked by laps per minute, then by cross-track error.
+2. *Validation:* the best candidate and the current gains both drive full 60 s races on the three tracks. The candidate is recommended only
+   if it never leaves the lane, completes at least as many laps, and is faster.
 
-### Running the Auto-Tuner
+The first six steps try each gain once, so `--max-candidates 7` covers all of them.
+
 ```bash
-# Dry-run bounded auto-tuner (saves JSON + docs/assets/tuning_candidates.png)
-python3 -m src.cli tune
-
-# Apply validated improvement directly to config/default.yaml
-python3 -m src.cli tune --apply
+python -m src.cli tune                       # report only
+python -m src.cli tune --max-candidates 6    # shorter
+python -m src.cli tune --apply               # write a validated improvement to config/default.yaml
 ```
 
+Output: `runs/tuning/tuning_results.json`, `docs/assets/tuning_results.json`, `docs/assets/tuning_candidates.png`.
+
 ---
 
-## 2. Full Multi-Domain Benchmark (`src/benchmark/evaluator.py`)
+## 2. Benchmark (`evaluator.py`)
 
-Running `python3 -m src.cli benchmark` executes a single reproducible pass across **all 8 real classroom FPV videos** (`data/raw_videos/`) and **all 3 closed-loop simulator tracks** (`config/tracks/*.yaml`).
+**Real FPV videos:** every MP4 in `data/raw_videos/` and four full runs of the physical car from `runs/`. Recordings are not in git; on a
+fresh clone only the videos that are present are used. A video in which hardly any frame has a lane shows no track. It is listed as
+such and left out of the averages.
 
-### Real FPV Video Metrics (8 Videos: Dark Printed Mats & White Marker Boards)
-| Metric | Definition | Target / Purpose |
-| :--- | :--- | :--- |
-| **Detected Polarity** | Dominant auto-detected surface mode (`dark_road` vs. `light_road`) | Matches physical track surface without manual toggle |
-| **Core FPS** | `1000 / mean(core_vision_plus_control_ms)` | **≥ 30 FPS** real-time requirement |
-| **Vision Latency (Mean / P95)** | Per-frame `LaneDetector.detect()` runtime in milliseconds | Bounding worst-case 95th-percentile frame latency |
-| **Valid Detection %** | Percentage of frames with `confidence >= min_confidence_to_drive (0.22)` | Continuous tracking across turns, glare, and clutter |
-| **Mean Confidence** | Average detection confidence $\in [0, 1]$ | Signal quality indicator |
-| **`\|Δwheel\|` (Mean / Max)** | Frame-to-frame absolute steering change `\|wheel[t] - wheel[t-1]\|` (%) | Smoothness metric (low micro-jitter, bounded slew) |
-| **Mean Speed (%)** | Average forward speed command $\in [0, 100]$ | Confirms forward-only adaptive cornering speed |
+| Metric | Definition |
+| :--- | :--- |
+| Vision + control FPS | `1000 / mean(vision + control ms)`; required: ≥ 30 |
+| Vision ms (mean / P95) | time of `detect()` per frame |
+| Usable lane | share of frames with confidence ≥ `r_min_conf` (0.25), below which the driver does not steer |
+| Mean wheel change | mean of `abs(wheel[t] - wheel[t-1])`, in % |
 
-### Closed-Loop Simulator Metrics (3 Tracks × 60 s Vision-Only Races)
-| Metric | Definition | Hard Pass Gate |
-| :--- | :--- | :--- |
-| **Laps Completed** | Full closed-circuit laps completed within 60.0 s | **≥ 1 lap** on every track |
-| **Lane Violations** | Distinct excursions where `\|lateral_error_m\| > lane_half_width_m` | **0 violations** |
-| **Lane Stay %** | `100 * (1 - out_of_lane_frames / total_frames)` | **100.0%** |
-| **CTE RMSE (cm)** | $\sqrt{\frac{1}{N}\sum_{k=1}^N e_{\text{lat}, k}^2}$ in centimeters | Tight centerline tracking accuracy |
-| **Max `\|CTE\|` / Half-Width** | Peak lateral excursion vs. physical lane half-width (`14–16 cm`) | Safety margin to track borders |
+**Simulator:** 60 s races on all five tracks, camera image only. The simulator's true position is used for the score, never by the driver.
+`oval`, `s_curve` and `hairpin` use the simulator's own car. The two measured pink mats use the emulated real car (section 3).
 
-### Generated Artifacts
-- `runs/benchmark/benchmark_summary.json`, `video_results.csv`, `sim_results.csv` — full numerical results and telemetry traces.
-- `docs/assets/benchmark_summary.json` — lightweight tracked summary (without raw per-frame arrays).
-- `docs/assets/bench_video_fps.png`, `bench_video_quality.png`, `bench_video_wheel_traces.png`, `bench_sim_traces.png` — publication-ready charts.
-- `docs/assets/contact_sheet_dark_mat.png` & `docs/assets/contact_sheet_white_board.png` — 12-frame visual verification sheets.
-- [`docs/RESULTS.md`](RESULTS.md) — auto-populated final quantitative report.
+| Metric | Required |
+| :--- | :--- |
+| Laps in 60 s | ≥ 1 |
+| Times off the lane (`abs(lateral error)` > half a lane) | 0 |
+| CTE RMSE and worst CTE | shown against the half lane width |
+
+Output: `runs/benchmark/` (full traces and CSV), charts, contact sheets and summary JSON in `docs/assets/`, and the generated part of
+`docs/RESULTS.md`. Several races run at once, so a single run is faster than the FPS in the tables.
+
+---
+
+## 3. Real-car check (`real_car_check.py`)
+
+An emulated car driven by the **real 16-byte packets**: loop delay, steering pull, servo deadband, throttle window with a break-away byte,
+and tyre friction at full lock.
+
+```bash
+python -m src.benchmark.real_car_check                 # generic car, 3 tracks x 2 mats, delay 0 / 6 / 8 frames
+python -m src.benchmark.real_car_check --real-course   # the two measured mats and the measured car
+```
+
+A run is clean when the car never leaves the lane, moves more than 1 m and never stands still for more than 1.5 s.
+
+## 4. Live stress (`live_stress.py`)
+
+A real 720p RTSP stream from a local server goes through the live pipeline while it records and two clients watch.
+
+```bash
+python -m src.benchmark.live_stress --duration 25
+```
+
+Required: vision ≤ 5 ms on average, no skipped camera frame, the same number of frames in all three files. **Measure on mains power with other
+programs closed:** Windows slows a laptop on battery, or a hot one, several times over.

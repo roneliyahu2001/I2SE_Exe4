@@ -56,37 +56,10 @@ def _read_dotenv(env_path: Path) -> dict[str, str]:
 
 @dataclass
 class VisionConfig:
-    proc_width: int = 640
-    proc_height: int = 360
-    roi_top_frac: float = 0.50
-    roi_bottom_frac: float = 0.98
-    roi_side_margin_frac: float = 0.0  # Optional symmetric side crop before IPM
-    lookahead_speed_gain: float = 0.16  # pure-pursuit lookahead u grows by this * speed/100 (0 = fixed)
-    neutral_white_balance: bool = True  # Gray-world cast removal on the cropped BEV road
-    opencv_threads: int = 1  # cv2.setNumThreads for the vision hot path (0 = OpenCV default)
-    colored_surface: bool = True  # Auto-detect colored mats (pink/red/blue) with black markings
-    colored_surface_min_chroma: float = 20.0  # Lab chroma of the road zone that marks a colored mat
-    colored_surface_hysteresis: float = 6.0  # Exit colored-mat mode below min_chroma - hysteresis
-    polarity_mode: str = "auto"  # "auto" | "dark_road" | "light_road"
-    auto_light_road_v_thresh: int = 135
-    road_max_saturation: int = 75
-    blur_kernel: int = 5
-    dash_contrast_thresh: int = 24
-    adaptive_block_size: int = 41
-    min_dash_area: int = 18
-    max_dash_area: int = 8500
-    max_dash_width_frac: float = 0.28
-    min_dash_points: int = 3
-    num_scan_slices: int = 18
-    lookahead_y_frac: float = 0.62
-    near_y_frac: float = 0.86
-    ema_alpha: float = 0.55
-    max_lateral_jump: float = 0.35
-    hold_frames_on_loss: int = 6
-    # --- Perspective 3-line corridor tracker (src/vision/corridor_tracker.py) ---
-    detector: str = "bev"                # "bev" (default) | "corridor" (perspective 3-line, experimental)
-    theme: str = "auto"               # "auto" (25-frame on-mat vote) | "dark" | "light" | "pink"
+    # Perspective 3-line corridor tracker (src/vision/corridor_tracker.py)
+    theme: str = "auto"               # mat: "auto" (vote, locked once a lane is traced) | "dark" | "light" | "pink"
     auto_theme_frames: int = 25
+    opencv_threads: int = 1           # cv2.setNumThreads (1 = lowest latency on small images, 0 = OpenCV default)
     process_width: int = 320
     roi_top: float = 0.55             # top of the analysed road band (fraction of frame height)
     horizon: float = 0.524            # horizon row (fraction); simulator camera = 0.524
@@ -151,51 +124,12 @@ class VisionConfig:
 
 @dataclass
 class ControlConfig:
-    wheel_center: float = 50.0
+    # RacingController (src/control/controller.py). Its steering math is signed, -100..+100 (100 = full lock),
+    # errors are image half-widths; only the output is the 0..100 wheel.
     wheel_min: float = 0.0
     wheel_max: float = 100.0
-    kp_lateral: float = 52.0
-    kp_heading: float = 52.0
-    kd_lateral: float = 10.0
-    ki_lateral: float = 0.0
-    max_integral: float = 0.25
-    max_wheel_delta_per_step: float = 14.0
-    wheel_ema_alpha: float = 0.58
-    speed_min_cruise: float = 20.0
-    speed_max_straight: float = 84.0
-    curvature_slowdown_gain: float = 75.0
-    steering_slowdown_gain: float = 1.60
-    min_confidence_to_drive: float = 0.22
-    low_confidence_crawl_speed: float = 18.0
-    lost_lane_stop_frames: int = 10
-    # Proactive braking on the far-field bearing (turn seen at the lookahead before steering builds)
-    heading_slowdown_gain: float = 22.0
-    # Asymmetric speed filter: brake fast, accelerate gradually (speed % per frame @ 30 fps)
-    speed_brake_alpha: float = 0.85
-    speed_accel_per_step: float = 2.2
-    # Turn memory / commitment across blurred, glared or lost frames
-    turn_memory_enabled: bool = True
-    turn_confirm_frames: int = 4        # consecutive confident same-direction turn frames to latch
-    turn_threshold_wheel: float = 9.0   # |wheel - 50| that counts as a turn
-    turn_release_wheel: float = 5.0     # |wheel - 50| that counts as a confirmed straight exit
-    turn_release_frames: int = 2        # confident straight frames needed to release the latch
-    turn_hold_frames: int = 15          # max frames the latch survives without a confident frame
-    turn_memory_conf: float = 0.45      # frames below this (or bev_hold/none) are "bad"
-    turn_hold_speed: float = 26.0       # speed cap while steering on memory
-    turn_reversal_conf: float = 0.75   # confidence needed to reverse a latched turn (else held)
-    # Live GUI speed dial: percent [0, 100] applied to every autonomous speed (straights AND
-    # corners); forward-only is unchanged (0 stays 0, any motion maps to throttle >= 0x80).
+    # Percent [0, 100] applied to every autonomous speed; 0 stays 0, any motion maps to throttle > 0x80
     autonomous_speed_scale: float = 100.0
-    # Slow in, fast out (high-speed lap optimisation)
-    speed_max_boost: float = 84.0        # top speed ONLY on a verified straight (far field straight + confident)
-    boost_min_conf: float = 0.80         # confidence needed to unlock the boost
-    boost_max_far_heading: float = 0.10  # |far_heading| (rad) below which the far field counts as straight
-    far_slowdown_gain: float = 45.0      # brake on the far-field bend BEFORE the corner reaches the car
-    kd_speed_gain: float = 0.8           # kd_eff = kd_lateral * (1 + gain * speed/100): calm at speed
-    exit_accel_mult: float = 1.8         # faster throttle-up when the far field is straight (corner exit)
-    # --- Racing controller (src/control/controller.py RacingController). All steering values are on
-    # the signed -100..+100 scale (100 = full lock), errors in image half-widths.
-    controller: str = "classic"          # "classic" (BEV PD) | "racing" (corridor signals)
     r_near_weight: float = 0.5           # e = w * near offset + (1 - w) * lookahead
     r_kp: float = 58.0
     r_ki: float = 29.0
@@ -222,6 +156,9 @@ class ControlConfig:
     r_lock_bend: float = 0.30            # lookahead - offset that also counts as seeing the corner
     r_lock_release: float = 0.40
     r_lock_inside: float = 0.33          # share of an inside offset that counts as turn still to do
+    r_apex_end: float = 0.0              # a path ending this far to a side can be a sharp apex (0 = rule off)
+    r_lock_border_s: float = 0.0         # a way out of the corner seen without dashes must last this long (0 = off)
+    r_lock_facing_s: float = 0.0         # keep the lock at most this long while the car faces the outer border
     r_max_speed: float = 100.0
     r_min_speed: float = 25.0
     r_brake_from: float = 0.25
@@ -250,6 +187,9 @@ class ControlConfig:
     live_r_lock_min_s: Optional[float] = 0.48
     live_r_peak_memory_s: Optional[float] = 0.5
     live_r_int_bend: Optional[float] = 0.12
+    live_r_lock_border_s: Optional[float] = 0.24
+    live_r_lock_facing_s: Optional[float] = 1.0
+    live_r_apex_end: Optional[float] = 0.85
     # OPTIONAL lost-lane reverse recovery. Keep OFF for official forward-only grading: with False the
     # autonomous throttle byte is never below 0x80.
     reverse_recovery_enabled: bool = False
@@ -267,7 +207,7 @@ class RecordingConfig:
     overlay_boundary_color_bgr: list[int] = field(default_factory=lambda: [255, 190, 0])
     overlay_target_color_bgr: list[int] = field(default_factory=lambda: [0, 140, 255])
     centerline_thickness: int = 4
-    show_roi_frame: bool = True  # draw the analysed ROI band + IPM trapezoid on the overlay
+    show_roi_frame: bool = True  # mark the road band the detector reads on the overlay
 
 
 @dataclass
@@ -295,7 +235,7 @@ class HardwareConfig:
     manual_power_pct: float = 16.0       # manual-drive slider: motor power % (0 = stop 0x80, 100 = 0xFF)
     steer_throttle_boost: int = 4        # extra throttle bytes at full lock (0..0x20)
     steer_deadzone: int = 0              # servo deadband compensation (bytes past centre)
-    pulse_test_duration_sec: float = 0.35
+    pulse_test_duration_sec: float = 1.0  # calibration buttons (at most 1 s); shorter is lost in the car's own delay
     # Live camera decoding (src/hardware/live_stream.py):
     #   backend   "auto" (bundled ffmpeg raw pipe, falls back to OpenCV) | "ffmpeg" | "opencv"
     #   transport "auto" (ffmpeg tries UDP then TCP) | "udp" | "tcp"

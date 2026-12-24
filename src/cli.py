@@ -8,9 +8,12 @@ from pathlib import Path
 from src.config import AppConfig, load_config, resolve_repo_path
 from src.control.controller import build_controller
 from src.pipeline import AutonomousPipeline, PipelineSummary
+from src.realtime import full_speed
 from src.sim.simulator import FPVSimulator, SimMetrics
 from src.video_source import NoOpActuator, VideoFileSource
 from src.vision.corridor_tracker import build_lane_detector
+
+MATS = ["auto", "dark", "light", "pink"]  # vision.theme
 
 
 def run_video_file(
@@ -194,7 +197,7 @@ def _print_summary(title: str, s: PipelineSummary, sim_m: SimMetrics | None = No
         f"(vision mean={s.mean_vision_ms:.2f} ms, P95={s.p95_vision_ms:.2f} ms)"
     )
     print(f"  End-to-End (w/IO): {s.end_to_end_fps:.1f} FPS")
-    print(f"  Track Polarity   : {s.detected_polarity}")
+    print(f"  Mat              : {s.detected_theme}")
     print(f"  Detection Conf   : mean={s.mean_confidence:.2f}, valid_rate={s.valid_detection_rate * 100:.1f}%")
     print(
         f"  Steering (Wheel) : mean={s.mean_wheel:.1f}%, std={s.std_wheel:.1f}%, "
@@ -242,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--track", type=str, default=None, help="Track YAML for SIMULATION/MOCK_HARDWARE")
     p_run.add_argument("--theme", choices=["dark_mat", "white_board", "pink_mat"], default=None)
-    p_run.add_argument("--polarity", choices=["auto", "dark_road", "light_road"], default=None)
+    p_run.add_argument("--mat", choices=MATS, default=None, help="Mat the detector expects (default: auto)")
     p_run.add_argument("--duration", type=float, default=60.0, help="Race duration in seconds (default: 60)")
     p_run.add_argument("--seed", type=int, default=1234, help="Simulator random seed")
     p_run.add_argument(
@@ -263,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vid = sub.add_parser("video", help="Run vision + control + yellow overlay on FPV video(s)")
     p_vid.add_argument("--input", type=str, default=None, help="Path to a single input MP4 video")
     p_vid.add_argument("--batch", action="store_true", help="Process all MP4 files under data/raw_videos/")
-    p_vid.add_argument("--polarity", choices=["auto", "dark_road", "light_road"], default=None)
+    p_vid.add_argument("--mat", choices=MATS, default=None, help="Mat the detector expects (default: auto)")
     p_vid.add_argument("--max-frames", type=int, default=None, help="Optional limit on frames to process")
     p_vid.add_argument("--output-dir", type=str, default=None, help="Optional explicit output directory")
     p_vid.add_argument("--no-record", action="store_true", help="Skip writing MP4/CSV outputs")
@@ -290,7 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     m_grp.add_argument("--real", action="store_true", help="Connect to physical car RTSP + UDP (172.16.11.1)")
     p_live.add_argument("--no-fallback", action="store_true", help="Do not fall back to mock if car is unreachable")
     p_live.add_argument("--duration", type=float, default=60.0, help="Race duration in seconds (default: 60)")
-    p_live.add_argument("--polarity", choices=["auto", "dark_road", "light_road"], default=None)
+    p_live.add_argument("--mat", choices=MATS, default=None, help="Mat the detector expects (default: auto)")
     p_live.add_argument("--track", type=str, default="config/tracks/oval.yaml", help="Track for mock hardware mode")
     p_live.add_argument("--theme", choices=["dark_mat", "white_board", "pink_mat"], default=None)
     p_live.add_argument("--output-dir", type=str, default=None, help="Optional explicit output directory")
@@ -312,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--output-dir", type=str, default=None, help="Optional output directory for tuning JSON")
 
     # benchmark subcommand (Phase 5)
-    p_bench = sub.add_parser("benchmark", help="Run full 8-video + 3-track benchmark & generate docs/RESULTS.md")
+    p_bench = sub.add_parser("benchmark", help="Benchmark the real videos and every simulator track, update docs/")
     p_bench.add_argument("--duration", type=float, default=60.0, help="Sim race duration in seconds (default: 60)")
     p_bench.add_argument("--seed", type=int, default=42, help="Deterministic simulator seed")
     p_bench.add_argument("--workers", type=int, default=None, help="Parallel worker processes")
@@ -323,11 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    full_speed()
     cfg = load_config(args.config)
 
     if args.command == "run":
-        if args.polarity:
-            cfg.vision.polarity_mode = args.polarity
+        if args.mat:
+            cfg.vision.theme = args.mat
         tp = resolve_repo_path(args.track) if args.track else None
         out_dir = Path(args.output_dir) if args.output_dir else None
         summary, sim_m = run_unified(
@@ -353,8 +357,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "video":
-        if args.polarity:
-            cfg.vision.polarity_mode = args.polarity
+        if args.mat:
+            cfg.vision.theme = args.mat
 
         if args.batch:
             raw_dir = resolve_repo_path("data/raw_videos")
@@ -424,8 +428,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (sim_m.laps_completed >= 1 and sim_m.lane_violations == 0) else 1
 
     if args.command == "live":
-        if args.polarity:
-            cfg.vision.polarity_mode = args.polarity
+        if args.mat:
+            cfg.vision.theme = args.mat
         mock_flag: bool | None = True if args.mock else (False if args.real else None)
         out_dir = Path(args.output_dir) if args.output_dir else None
         summary = run_live_car(

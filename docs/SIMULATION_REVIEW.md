@@ -60,6 +60,18 @@ To satisfy **Preliminary Requirement 2** ("build or integrate an FPV RC car simu
 We select **Option D: Custom Lightweight Projective 3D FPV Simulator** under `src/sim/`.
 
 ### Justification
-1. **True Sim-to-Real Alignment:** During Phase 0 inspection of the real course FPV recordings, we discovered two contrasting track domains (Dark Printed Mat and White Marker Board) with an ultra-low wide-angle camera placing the horizon at ~52% height. Neither DonkeyCar nor Duckietown replicates these dual indoor track styles without major external asset work. Our projective 3D ground-plane renderer reproduces the exact pinhole geometry, perspective foreshortening, dashed centerline proportions, checkered start/finish line, and surface polarity of both real tracks.
+1. **True Sim-to-Real Alignment:** During Phase 0 inspection of the real course FPV recordings, we discovered two contrasting track domains (Dark Printed Mat and White Marker Board) with an ultra-low wide-angle camera placing the horizon at ~52% height. Neither DonkeyCar nor Duckietown replicates these dual indoor track styles without major external asset work. Our projective 3D ground-plane renderer reproduces the exact pinhole geometry, perspective foreshortening, dashed centerline proportions, checkered start/finish line, and surface colours of both real tracks.
 2. **Guaranteed KISS Experience & Fast Iteration:** Non-CS students can run the simulator immediately via CLI or the smartphone web app with zero binary downloads or OpenGL crashes.
-3. **Closed-Loop Auto-Tuning & CI Verification:** Because the simulator executes headlessly at > 80 FPS on CPU, Phase 5's automated PID/speed tuner and `pytest` 1-minute race regression suite can evaluate dozens of track + lighting perturbations in seconds.
+3. **Closed-Loop Auto-Tuning & CI Verification:** Because the simulator executes headlessly at > 80 FPS on CPU, the automated gain tuner and `pytest` 1-minute race regression suite can evaluate dozens of track + lighting perturbations in seconds.
+
+## 5. What was added after the first races
+
+The physical course turned out to be a **pink foam mat** with black lines, so the simulator has a third style (`pink_mat`) and two
+tracks measured from bird's-eye videos of the course: `pink_course` (two hairpins) and `pink_loop` (four bends and an S).
+
+The simulator's own car turns tighter and reacts faster than the physical one. `src/benchmark/real_car_check.py` therefore wraps the
+simulator in a car that is driven by the **real 16-byte packets** and has the measured turning circle (10.5 cm to the right), camera
+position, loop delay (0.23 s), steering pull and throttle-byte window. The benchmark races the two pink mats with that car.
+
+What it still leaves out: tyre slip, the battery's voltage drop, light changes on the mat, and the wider turning circle to the left.
+Its numbers compare settings and catch regressions; they do not predict lap times.

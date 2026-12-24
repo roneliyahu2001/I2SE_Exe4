@@ -21,7 +21,7 @@ main { max-width: 760px; margin: 0 auto; padding: 12px; display: grid; gap: 12px
 .layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tabs" "feed" "side" "rest"; }
 .layout > .tabs { grid-area: tabs; }
 .col-feed { grid-area: feed; display: grid; gap: 12px; min-width: 0; }
-.col-side { grid-area: side; display: grid; gap: 12px; align-content: start; min-width: 0; }
+.col-side { grid-area: side; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-content: start; min-width: 0; }
 .col-rest { grid-area: rest; display: grid; gap: 12px; align-content: start; min-width: 0; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
@@ -120,7 +120,7 @@ details[open] > summary { margin-bottom: 8px; }
 .banner { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #5c1212; border: 1px solid var(--red);
   display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 700; }
 .msg { margin-top: 10px; color: var(--muted); font-size: 13px; min-height: 1.2em; }
-.msg.err { color: #fca5a5; }
+.msg.err, #pulseMsg.err { color: #fca5a5; }
 
 .v.good { color: #4ade80; } .v.warn { color: #fbbf24; } .v.bad { color: #f87171; }
 
@@ -142,13 +142,14 @@ details[open] > summary { margin-bottom: 8px; }
 .badges { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .pill.rec { background: #b91c1c; animation: blink 1.2s steps(2, start) infinite; }
 @keyframes blink { to { opacity: .55; } }
-.metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 .metrics div { background: var(--card2); border-radius: 10px; padding: 8px 10px; }
 .metrics .k { display: block; color: var(--muted); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; }
 .metrics .v { font-weight: 750; font-size: 17px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .metrics .v i { font-style: normal; font-weight: 600; font-size: 12px; color: var(--muted); }
+.metrics #mLane { white-space: normal; }
 .diag { margin-top: 8px; font-size: 11px; min-height: 1.2em; }
-.actuators { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.actuators { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .act { margin: 0; text-align: center; }
 .act svg { width: 100%; max-width: 150px; height: auto; display: block; margin: 0 auto; }
 .act figcaption { font-size: 13px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
@@ -181,7 +182,6 @@ details[open] > summary { margin-bottom: 8px; }
 /* CV debug mini-screen + live throttle nudges */
 .cv-wrap { margin-bottom: 10px; }
 .cv-wrap canvas, .cv-wrap img { display: block; width: 100%; aspect-ratio: 2 / 1; border-radius: 8px; background: #121620; }
-.cv-driver { display: block; font-size: 0.85rem; }
 
 .spd { display: block; margin: 6px 0; font-size: 0.85rem; }
 .spd b { float: right; color: var(--yellow); font-variant-numeric: tabular-nums; }

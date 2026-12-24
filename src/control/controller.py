@@ -15,297 +15,6 @@ from src.config import ControlConfig
 from src.interfaces import ControlCommand, Controller, LaneDetection
 
 
-class AutonomousController(Controller):
-    """Combined Lateral+Heading PD/Pure-Pursuit steering and adaptive forward speed controller."""
-
-    def __init__(self, config: ControlConfig | None = None) -> None:
-        self.cfg = config or ControlConfig()
-        self._prev_lateral: float = 0.0
-        self._integral: float = 0.0
-        self._prev_wheel: float = self.cfg.wheel_center
-        self._lost_frames: int = 0
-        self._initialized: bool = False
-        self._speed_cmd: float | None = None
-        self._far_straight: bool = False
-        self._boost_streak: int = 0
-        self._reset_turn_memory()
-
-    def reset(self) -> None:
-        self._prev_lateral = 0.0
-        self._integral = 0.0
-        self._prev_wheel = self.cfg.wheel_center
-        self._lost_frames = 0
-        self._initialized = False
-        self._speed_cmd = None
-        self._far_straight = False
-        self._boost_streak = 0
-        self._reset_turn_memory()
-
-    # ------------------------------------------------------------------
-    # Turn memory (latch a confirmed turn, keep executing it through bad frames)
-    # ------------------------------------------------------------------
-    def _reset_turn_memory(self) -> None:
-        self._turn_streak_dir: int = 0
-        self._turn_streak: int = 0
-        self._turn_dir: int = 0          # latched direction: -1 left, +1 right, 0 none
-        self._turn_wheel: float = self.cfg.wheel_center
-        self._turn_frames_left: int = 0
-        self._straight_streak: int = 0
-
-    @property
-    def turn_memory_active(self) -> bool:
-        return self._turn_dir != 0
-
-    def _update_turn_memory(self, raw_wheel: float, good: bool) -> None:
-        cfg = self.cfg
-        dev = raw_wheel - cfg.wheel_center
-        if good:
-            d = int(np.sign(dev)) if abs(dev) >= cfg.turn_threshold_wheel else 0
-            if d != 0 and d == self._turn_streak_dir:
-                self._turn_streak += 1
-            else:
-                self._turn_streak_dir, self._turn_streak = d, (1 if d != 0 else 0)
-            if d != 0 and self._turn_streak >= cfg.turn_confirm_frames:
-                # (Re)latch: track the turn's intensity on confident frames
-                if self._turn_dir != d:
-                    self._turn_wheel = raw_wheel
-                self._turn_dir = d
-                self._turn_wheel = 0.6 * raw_wheel + 0.4 * self._turn_wheel
-                self._turn_frames_left = cfg.turn_hold_frames
-                self._straight_streak = 0
-            elif self._turn_dir != 0:
-                self._turn_frames_left = cfg.turn_hold_frames
-                if abs(dev) <= cfg.turn_release_wheel or (d != 0 and d != self._turn_dir):
-                    self._straight_streak += 1
-                    if self._straight_streak >= cfg.turn_release_frames:
-                        self._turn_dir = 0  # confident straight / reversal confirmed: release
-                else:
-                    self._straight_streak = 0
-        else:
-            self._turn_streak = 0
-            if self._turn_dir != 0:
-                self._turn_frames_left -= 1
-                if self._turn_frames_left <= 0:
-                    self._turn_dir = 0
-
-    def _shape_speed(self, target: float, dt: float) -> float:
-        """Asymmetric filter: speed drops are applied (almost) immediately, rises are slew-limited."""
-        cfg = self.cfg
-        if self._speed_cmd is None:
-            self._speed_cmd = target
-        elif target < self._speed_cmd:
-            self._speed_cmd += float(np.clip(cfg.speed_brake_alpha, 0.0, 1.0)) * (target - self._speed_cmd)
-        else:
-            step = cfg.speed_accel_per_step * max(0.5, min(2.5, dt * 30.0))
-            if self._far_straight and self._boost_streak >= 3:
-                # Fast out of the corner, but only once the straight is confirmed on 3 frames in a
-                # row (a single noisy "straight" frame mid-corner never surges the throttle)
-                step *= max(1.0, getattr(cfg, "exit_accel_mult", 1.0))
-            self._speed_cmd = min(target, self._speed_cmd + step)
-        return self._speed_cmd
-
-    @property
-    def speed_scale(self) -> float:
-        """Autonomous speed dial as a factor in [0, 1] (from ``ControlConfig.autonomous_speed_scale``)."""
-        pct = float(getattr(self.cfg, "autonomous_speed_scale", 100.0))
-        return float(np.clip(pct if math.isfinite(pct) else 100.0, 0.0, 100.0)) / 100.0
-
-    def speed_range(self) -> tuple[float, float]:
-        c = self.cfg
-        top = max(c.speed_max_straight, float(getattr(c, "speed_max_boost", 0.0)))
-        return (c.speed_min_cruise * self.speed_scale, top * self.speed_scale)
-
-    def compute(self, detection: LaneDetection, dt: float) -> ControlCommand:
-        dt = max(1e-3, min(dt, 0.25))
-        cfg = self.cfg
-
-        # Track consecutive low-confidence / lost-lane frames for fail-safe stopping
-        if detection.confidence < cfg.min_confidence_to_drive:
-            self._lost_frames += 1
-        else:
-            self._lost_frames = 0
-
-        # If lane is completely lost for too long, stop safely and hold gentle recovery or center
-        if self._lost_frames >= cfg.lost_lane_stop_frames:
-            # Decay wheel smoothly back toward center while commanding 0 speed
-            self._reset_turn_memory()
-            self._speed_cmd = 0.0
-            wheel = self._apply_slew_and_smooth(cfg.wheel_center, dt)
-            return ControlCommand(
-                wheel=wheel,
-                speed=0.0,
-                steering_error=detection.lateral_offset,
-                safety_stop=True,
-                reason=f"lane_lost_{self._lost_frames}_frames",
-            ).clamped()
-
-        # Combined lateral offset + lookahead heading error
-        lat = float(np.clip(detection.lateral_offset, -1.0, 1.0))
-        head = float(np.clip(detection.heading_error, -1.2, 1.2))
-
-        if not self._initialized:
-            d_lat = 0.0
-            self._initialized = True
-        else:
-            d_lat = (lat - self._prev_lateral) / dt
-            # Clamp derivative spike on noisy transitions
-            d_lat = float(np.clip(d_lat, -3.0, 3.0))
-
-        self._prev_lateral = lat
-
-        if cfg.ki_lateral > 0.0:
-            self._integral = float(
-                np.clip(self._integral + lat * dt, -cfg.max_integral, cfg.max_integral)
-            )
-        else:
-            self._integral = 0.0
-
-        # Steering law: positive lat (lane is right) or positive head (curves right) -> wheel > 50%
-        # Speed-scheduled damping: the same lateral rate means a larger overshoot at speed (and
-        # the Wi-Fi/servo lag grows in metres), so damp harder the faster the car is going.
-        v_frac = float(np.clip((self._speed_cmd or 0.0) / 100.0, 0.0, 1.0))
-        kd_eff = cfg.kd_lateral * (1.0 + getattr(cfg, "kd_speed_gain", 0.0) * v_frac)
-        steer_delta = (
-            cfg.kp_lateral * lat
-            + cfg.kp_heading * head
-            + kd_eff * (d_lat * 0.033)  # Normalized to ~30fps time scale
-            + cfg.ki_lateral * self._integral
-        )
-        raw_wheel = float(np.clip(cfg.wheel_center + steer_delta, cfg.wheel_min, cfg.wheel_max))
-
-        # Turn memory: a blurred / glared / lost frame in the middle of a confirmed turn must not
-        # straighten the car out. Keep executing the latched turn (unless this frame asks for an
-        # even harder turn the same way) until confident frames confirm the straight exit.
-        on_memory = False
-        if cfg.turn_memory_enabled:
-            good = (
-                detection.confidence >= cfg.turn_memory_conf
-                and detection.detection_mode not in ("bev_hold", "none", "hold")
-            )
-            # Reversing a latched turn (left hairpin -> sudden hard right) needs strong evidence:
-            # a medium-confidence corridor frame that flips direction mid-hairpin is far more
-            # often the neighbouring leg than a real S-bend, so it is held like a bad frame.
-            dev_now = raw_wheel - cfg.wheel_center
-            if (
-                good
-                and self._turn_dir != 0
-                and np.sign(dev_now) == -self._turn_dir
-                and abs(dev_now) >= cfg.turn_threshold_wheel
-                and detection.confidence < getattr(cfg, "turn_reversal_conf", 0.0)
-            ):
-                good = False
-            self._update_turn_memory(raw_wheel, good)
-            if not good and self._turn_dir != 0:
-                dev = raw_wheel - cfg.wheel_center
-                if not (np.sign(dev) == self._turn_dir and abs(dev) > abs(self._turn_wheel - cfg.wheel_center)):
-                    raw_wheel = self._turn_wheel
-                on_memory = True
-
-        # Slew-rate limit & light EMA to prevent oscillation on physical servo/UDP lag
-        wheel = self._apply_slew_and_smooth(raw_wheel, dt)
-
-        # Curvature- and confidence-adaptive forward speed (strictly >= 0, no reverse)
-        if self._far_straight:
-            self._far_straight = False  # re-evaluated below on a good frame only
-        if on_memory or detection.confidence < cfg.min_confidence_to_drive:
-            self._boost_streak = 0
-        if on_memory:
-            speed = min(cfg.turn_hold_speed, max(cfg.low_confidence_crawl_speed, cfg.speed_min_cruise))
-            reason = "turn_memory"
-        elif detection.confidence < cfg.min_confidence_to_drive:
-            speed = cfg.low_confidence_crawl_speed
-            reason = "low_confidence_crawl"
-        else:
-            steer_dev = abs(wheel - cfg.wheel_center)  # 0..50
-            curv_term = abs(detection.curvature) * cfg.curvature_slowdown_gain
-            steer_term = steer_dev * cfg.steering_slowdown_gain
-            # Far-field bearing: a corner shows up at the lookahead before the wheel turns, so
-            # braking on it slows the car BEFORE the turn-in instead of in the middle of it.
-            head_term = abs(head) * cfg.heading_slowdown_gain
-            # Slow in: the far field (u ~0.55..0.90) bends ~0.5 s before the corner reaches the
-            # pure-pursuit point -> brake on it early, before the turn-in.
-            far = abs(float(getattr(detection, "far_heading", 0.0) or 0.0))
-            # Scaled by the current speed: it matters when arriving fast (brake early from a
-            # straight), and does not slow the car further once it is already at corner pace.
-            far_term = far * getattr(cfg, "far_slowdown_gain", 0.0) * v_frac
-            # Fast out: a higher top speed only on a verified straight (far field straight, near
-            # field aligned, high confidence, no latched turn).
-            straight_ok = (
-                detection.confidence >= getattr(cfg, "boost_min_conf", 1.1)
-                and far < getattr(cfg, "boost_max_far_heading", 0.0)
-                and abs(head) < 0.12
-                and abs(detection.curvature) < 0.30
-                and self._turn_dir == 0
-            )
-            top = max(cfg.speed_max_straight, getattr(cfg, "speed_max_boost", 0.0)) if straight_ok else cfg.speed_max_straight
-            self._far_straight = straight_ok
-            self._boost_streak = self._boost_streak + 1 if straight_ok else 0
-            # Reduce speed smoothly on curves & large steering angles
-            target_speed = top - curv_term - steer_term - head_term - far_term
-            # Scale conservatively when confidence is low (< 0.45) to stay safe on blind corners,
-            # while preserving full straightaway pace whenever confidence is solid (>= 0.55)
-            conf = float(np.clip(detection.confidence, 0.0, 1.0))
-            if conf < 0.45:
-                # Cap speed smoothly down toward safe cornering cruise when confidence is weak
-                c_frac = (conf - cfg.min_confidence_to_drive) / max(0.05, 0.45 - cfg.min_confidence_to_drive)
-                c_frac = float(np.clip(c_frac, 0.0, 1.0))
-                max_safe = cfg.speed_min_cruise + c_frac * 18.0
-                speed = float(np.clip(target_speed * (0.65 + 0.25 * c_frac), cfg.speed_min_cruise, max_safe))
-            else:
-                conf_scale = 0.78 + 0.22 * conf
-                speed = float(np.clip(target_speed * conf_scale, cfg.speed_min_cruise, top))
-            reason = "autonomous_turn" if self._turn_dir != 0 else "autonomous"
-
-        if not math.isfinite(speed):
-            speed = 0.0
-        # Live speed dial (web UI): read every frame so a change applies without a restart
-        speed *= self.speed_scale
-        speed = self._shape_speed(speed, dt)
-
-        if not math.isfinite(wheel):
-            wheel = cfg.wheel_center
-        if not math.isfinite(speed):
-            speed = 0.0
-
-        return ControlCommand(
-            wheel=wheel,
-            speed=speed,
-            steering_error=lat,
-            safety_stop=False,
-            reason=reason,
-        ).clamped()
-
-    def _apply_slew_and_smooth(self, raw_wheel: float, dt: float) -> float:
-        cfg = self.cfg
-        # Scale max allowed delta proportionally to frame dt (reference 1/30s)
-        max_delta = cfg.max_wheel_delta_per_step * max(0.5, min(2.5, dt * 30.0))
-        clamped_step = float(
-            np.clip(raw_wheel, self._prev_wheel - max_delta, self._prev_wheel + max_delta)
-        )
-        # 1-Euro style speed-adaptive EMA:
-        # Smoothly damps small high-frequency micro-jitter on straights/gentle curves (Mean|dW| < 1.8%),
-        # while ramping up to crisp low-lag response on genuine sharp hairpin/chicane turn-ins!
-        err_mag = abs(raw_wheel - self._prev_wheel)
-        base_alpha = float(np.clip(cfg.wheel_ema_alpha, 0.15, 1.0))
-        if base_alpha >= 0.99:
-            alpha = 1.0
-        else:
-            low_alpha = max(0.28, base_alpha * 0.55)
-            high_alpha = min(0.92, base_alpha * 1.45)
-            blend = float(np.clip((err_mag - 4.0) / 14.0, 0.0, 1.0))
-            alpha = low_alpha + blend * (high_alpha - low_alpha)
-
-        smoothed = alpha * clamped_step + (1.0 - alpha) * self._prev_wheel
-        smoothed = float(np.clip(smoothed, cfg.wheel_min, cfg.wheel_max))
-        self._prev_wheel = smoothed
-        return smoothed
-
-
-# ======================================================================
-# Racing controller for the perspective corridor tracker (max clean laps / minute)
-# ======================================================================
-
-
 def _median3(buf: list[float], x: float) -> float:
     buf.append(float(x))
     if len(buf) > 3:
@@ -326,6 +35,8 @@ class RacingController(Controller):
       up to ``r_turn_hold_s`` through frames that do not show the corner
     - a cue the lane itself contradicts is ignored (``r_turn_veto_*``)
     - corner lock: full lock while the lane ahead leans into a seen (or visibly bent) corner
+    - sharp apex reached off the middle (``r_apex_end``): no steering away from the corner, and a car on its
+      inside may lock on the inside-corrected lane ahead; never while the inner border still runs beside it
     - speed: brake on steering, error and the curve ahead; ramped exit; never below 0
     - dropout: hold steering at ``r_lost_speed`` for ``r_lost_hold_s``, then stop; restart only after
       ``r_start_confirm_frames`` consecutive valid frames
@@ -362,13 +73,17 @@ class RacingController(Controller):
         self._lock_dir = 0
         self._lead_dir = 0
         self._lead_frames = 0
+        self._apex = {1: 0, -1: 0}    # frames in a row that show a sharp corner to that side
+        self._looks: list[float] = []  # lane ahead in the last three frames
         self._cue_age = {1: math.inf, -1: math.inf}  # seconds since a corner was seen each way
         self._hold_left = 0.0
         self._hold_dir = 0
         self._hold_level = 0.0
         self._spent_dir = 0    # turn just released by the lock: may not be held again
         self._unwind_dir = 0   # side the wheel is unwinding from (fast)
+        self._out_time = 0.0           # seconds the lane ahead has looked like the way out of the corner
         self._lock_age = 0.0           # seconds since the lock latched
+        self._lock_early = False      # latched by the sharp-apex rule, not yet confirmed by the lane ahead
         self._lock_fresh = True       # latched on a new corner, not again on the one just finished
         self._full_time = 0.0         # seconds at full lock in the present direction
         self._full_dir = 0
@@ -407,7 +122,7 @@ class RacingController(Controller):
 
     def compute(self, detection: LaneDetection, dt: float) -> ControlCommand:
         dt = max(1e-3, min(float(dt), 0.25))
-        valid = bool(getattr(detection, "found", True)) and detection.confidence >= self._p("r_min_conf", 0.25)
+        valid = detection.found and detection.confidence >= self._p("r_min_conf", 0.25)
         if self._recovery:
             cmd = self._recover(valid, dt)
             if cmd is not None:
@@ -418,11 +133,15 @@ class RacingController(Controller):
         self._valid_streak += 1
 
         near = float(np.clip(detection.lateral_offset, -1.0, 1.0))
-        look = float(np.clip(getattr(detection, "lookahead", detection.heading_error), -1.0, 1.0))
-        cue = float(np.clip(getattr(detection, "turn", 0.0), -1.0, 1.0))
+        look = float(np.clip(detection.lookahead, -1.0, 1.0))
+        cue = float(np.clip(detection.turn, -1.0, 1.0))
+        end = float(np.clip(detection.path_end_x, -1.0, 1.0))
 
         # ---------------- steering (signed, -100 .. +100) ----------------
-        lock = self._corner_lock(near, look, cue, dt)
+        wall = {1: detection.inner_wall_right, -1: detection.inner_wall_left}
+        apex = self._sharp_apex(near, look, end, wall)
+        lock = self._corner_lock(near, look, cue, apex, wall, dt, detection.detection_mode == "dash",
+                                 {1: detection.outer_ahead_right, -1: detection.outer_ahead_left})
         w = self._p("r_near_weight", 0.5)
         e = _median3(self._e_buf, w * near + (1.0 - w) * look)  # the middle of the lane, always
         zone, bleed, i_max = self._p("r_int_zone", 0.25), self._p("r_int_bleed_s", 0.5), self._p("r_int_max", 0.5)
@@ -449,7 +168,7 @@ class RacingController(Controller):
         commit = self._p("r_curve_feed_from", 0.40)
         if self._spent_dir and cue * self._spent_dir < commit:
             self._spent_dir = 0
-        curv = self._veto(self._held_curvature(cue, look, dt), near, look)
+        curv = self._veto(self._held_curvature(cue, look, dt), near, look, end)
         committed = abs(curv) >= commit
         feed = 0.0
         if committed:
@@ -458,6 +177,8 @@ class RacingController(Controller):
             target = max(target + feed, floor) if feed > 0.0 else min(target + feed, floor)
         if lock:
             target = lock * 100.0
+        elif apex and not committed:  # do not steer out of the corner to get back to the middle first
+            target = apex * max(target * apex, 0.0)
         target = float(np.clip(target, -100.0, 100.0))
         if self._unwind_dir and (lock or self._wheel_signed * self._unwind_dir <= target * self._unwind_dir):
             self._unwind_dir = 0
@@ -500,7 +221,26 @@ class RacingController(Controller):
         else:
             self._peak_age += dt
 
-    def _corner_lock(self, near: float, look: float, cue: float, dt: float) -> int:
+    def _sharp_apex(self, near: float, look: float, end: float, wall: dict[int, bool]) -> int:
+        """Side (+1 right, -1 left, 0 none) of a sharp corner whose apex the car is just reaching.
+
+        In two frames running the traced path leaves the picture to that side and the lane ahead lies far over from
+        the lane beside the car, and it is swinging there quickly (in a wide curve it hardly moves). Never while the
+        inner border still runs beside the car: turning in then would cut across it."""
+        on = self._p("r_apex_end", 0.0)
+        self._looks = [*self._looks[-2:], look]
+        swing = look - self._looks[0] if len(self._looks) == 3 else 0.0
+        for d in (1, -1):
+            sharp = on > 0.0 and end * d >= on and (look - near) * d >= self._p("r_lock_look", 0.45)
+            self._apex[d] = self._apex[d] + 1 if sharp else 0
+            # (just out of a corner the other way this may still be the tail of that one)
+            if (self._apex[d] >= 2 and swing * d >= 0.10 and not wall[d]
+                    and self._lock_dir != -d and self._release_age[-d] >= 0.5):
+                return d
+        return 0
+
+    def _corner_lock(self, near: float, look: float, cue: float, apex: int, wall: dict[int, bool],
+                     dt: float, dashes: bool = True, facing: dict[int, bool] | None = None) -> int:
         """Direction of the full-lock latch (+1 right, -1 left, 0 none)."""
         on = self._p("r_lock_look", 0.45)
         if on <= 0.0:
@@ -513,6 +253,14 @@ class RacingController(Controller):
         self._lead_dir = lead
         armed = bool(lead) and self._lead_frames >= int(self._p("r_lock_frames", 2)) and (
             self._cue_age[lead] <= self._p("r_lock_cue_window_s", 0.6))
+        # A car on the inside of the corner sees the whole lane shifted away from the turn: count part of it.
+        # Such a lock is provisional until the lane ahead alone confirms it.
+        inside = self._p("r_lock_inside", 0.33)
+        early = not armed and apex != 0 and near * apex < 0.0 and (look - inside * near) * apex >= on
+        if early:
+            lead, armed = apex, True
+        elif armed and lead == self._lock_dir:
+            self._lock_early = False
         for k in self._release_age:
             self._release_age[k] += dt
         full = (1 if self._wheel_signed > 0.0 else -1) if abs(self._wheel_signed) >= 98.0 else 0
@@ -524,18 +272,27 @@ class RacingController(Controller):
         # exit long before the car, turning with its delay, has come round.
         # (The time counts from full lock; the wheel needs a few frames to get there.)
         least = self._p("r_lock_min_s", 0.0)
-        guarded = bool(d) and self._lock_fresh and least > 0.0 and (
+        guarded = bool(d) and self._lock_fresh and not self._lock_early and least > 0.0 and (
             self._full_time < least if full == d else self._lock_age < 0.25)
-        # a car that cut inside sees the whole lane shifted away from the turn: count part of it
-        ahead = look * d + self._p("r_lock_inside", 0.33) * max(0.0, -near * d)
-        if d and ((ahead < self._p("r_lock_release", 0.40) and not guarded) or (armed and lead == -d)):
+        ahead = look * d + inside * max(0.0, -near * d)
+        out = ahead < self._p("r_lock_release", 0.40) and not guarded
+        # Half way round a hairpin only borders are in view and the lane ahead can look straight for a moment:
+        # the dashes show the way out at once, borders alone only if they keep showing it.
+        self._out_time = self._out_time + dt if d and out else 0.0
+        if out and not dashes and not self._lock_early and self._out_time <= self._p("r_lock_border_s", 0.0):
+            out = False
+        # Nor is a corner finished while its outer border still crosses the whole picture in front of the car.
+        if out and facing and facing.get(d) and self._out_time <= self._p("r_lock_facing_s", 0.0):
+            out = False
+        done = out or (self._lock_early and wall.get(d, False))
+        if d and (done or (armed and lead == -d)):
             self._lock_dir = 0
             self._release_age[d] = 0.0
             self._spent_dir = self._unwind_dir = d
             if self._hold_dir == d:
                 self._hold_left = 0.0
         if not self._lock_dir and armed:
-            self._lock_dir = lead
+            self._lock_dir, self._lock_early = lead, early
             self._lock_fresh = self._release_age[lead] >= 0.5
             self._lock_age = 0.0
             if lead == self._spent_dir:
@@ -564,7 +321,7 @@ class RacingController(Controller):
             return cue
         return self._hold_dir * self._hold_level
 
-    def _veto(self, curv: float, near: float, look: float) -> float:
+    def _veto(self, curv: float, near: float, look: float, end: float = 0.0) -> float:
         """0 for a turn cue that the lane itself contradicts."""
         if curv == 0.0:
             return curv
@@ -572,7 +329,8 @@ class RacingController(Controller):
         off, ahead = near * d, look * d
         side, bend = self._p("r_turn_veto_side", 0.35), self._p("r_turn_veto_bend", 0.30)
         away = bend > 0.0 and ahead <= -bend / 3.0 and ahead - off <= -bend
-        if away or (side > 0.0 and min(off, ahead) <= -side):
+        path = self._p("r_apex_end", 0.0) > 0.0 and ahead <= -0.15 and end * d <= -0.40
+        if away or path or (side > 0.0 and min(off, ahead) <= -side):
             if self._hold_dir == d:
                 self._hold_left = 0.0
             return 0.0
@@ -589,6 +347,8 @@ class RacingController(Controller):
         self._good_t = 0.0
         self._hold_left = max(0.0, self._hold_left - dt)
         self._lead_dir = self._lead_frames = 0  # a corner lock stays: the wheel is held anyway
+        self._apex = {1: 0, -1: 0}
+        self._looks.clear()
         for d in self._cue_age:
             self._cue_age[d] += dt
         self._lost_t += dt
@@ -656,8 +416,5 @@ class RacingController(Controller):
 
 
 def build_controller(cfg: ControlConfig, live: bool = False) -> Controller:
-    """Controller factory: ``control.controller`` = ``racing`` (default) | ``classic``.
-    ``live=True`` (physical car) applies the ``live_r_*`` preset."""
-    if str(getattr(cfg, "controller", "racing")).lower() == "classic":
-        return AutonomousController(cfg)
+    """The driver of every mode; ``live=True`` (physical car) applies the ``live_r_*`` preset."""
     return RacingController(cfg, live=live)

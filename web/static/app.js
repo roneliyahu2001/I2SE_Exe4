@@ -136,7 +136,6 @@ async function loadOptions() {
   $("roiChk").checked = cal.show_roi_frame !== false;
   if (st.throttle_range) showThrottle(st.throttle_range);
   if (cal.manual_power_pct != null) { $("manualSpeed").value = cal.manual_power_pct; showManualPower(); }
-  if (st.autonomy) $("stackSel").value = st.autonomy.stack;
 }
 
 // ---- CV debug mini-screen: off = socket closed and nothing rendered on the server ----
@@ -144,12 +143,6 @@ const cvPlayer = makeStreamPlayer({ canvas: $("cvCanvas"), img: $("cvImg"), view
 $("cvChk").addEventListener("change", (e) => {
   $("cvWrap").hidden = !e.target.checked;
   cvPlayer.setEnabled(e.target.checked);
-});
-$("stackSel").addEventListener("change", async (e) => {
-  try { await api("/api/autonomy", "POST", { stack: e.target.value }); msg(`Autonomous driver: ${e.target.value}`); }
-  catch (err) { msg(err.message, true); }
-  const st = await api("/api/status");
-  $("stackSel").value = st.autonomy.stack;
 });
 
 // ---- speed: % of motor power, 0 % = stop byte 0x80, 100 % = 0xFF ----
@@ -278,10 +271,7 @@ function render(st) {
   $("start").disabled = (st.running && !st.manual_active) || st.estop_latched;
   $("stop").disabled = !st.running || st.manual_active;
   $("manualStart").disabled = busy;
-  // the driver can only change while the car stands still (the server refuses it mid-race)
-  $("stackSel").disabled = st.running;
-  $("stackSel").title = st.running ? "Stop the race to change the driver" : "";
-  $("stackHint").hidden = !st.running;
+  renderPulse(st);
   $("manualStop").disabled = !st.manual_active;
   $("dpad").classList.toggle("disabled", !st.manual_active);
   const mb = $("manualBadge");
@@ -348,7 +338,7 @@ async function loadRecordings() {
 
 function calPayload() {
   return {
-    polarity_mode: $("cal_polarity_mode").value,
+    theme: $("cal_theme").value,
     invert_steering: $("cal_invert_steering").checked,
     steering_trim: parseFloat($("cal_steering_trim").value),
     manual_power_pct: parseFloat($("manualSpeed").value),
@@ -412,12 +402,44 @@ $("saveCal").addEventListener("click", async () => {
   try { await api("/api/calibration", "POST", calPayload()); const r = await api("/api/config/save", "POST"); msg(`Saved to ${r.path.split(/[\\/]/).slice(-2).join("/")}`); }
   catch (e) { msg(e.message, true); }
 });
+// Test Left / Test Right / Gentle Forward: 1 s, then stop + centre. The answer stays next to the buttons.
+const PULSES = {
+  left: ["Front wheels fully left…", "The front wheels should have gone fully left and back. Other way round? Turn on Invert steering."],
+  right: ["Front wheels fully right…", "The front wheels should have gone fully right and back. Other way round? Turn on Invert steering."],
+  forward: ["Rolling forward…", "The car should have rolled straight. It drifted? Move the steering trim by 1-2. It only hummed? Raise the min speed."],
+};
+let pulseBusy = false, pulseShown = false;  // a result stays until the next state that blocks the buttons
+function pulseBlocked(st) {
+  if (st.estop_latched) return "E-STOP is latched: clear it to use these buttons.";
+  if (st.mode !== "live") return "These buttons move the real car: select Live RC Car first.";
+  if (st.running && !st.manual_active) return "Stop the race to use these buttons.";
+  return "";
+}
+function pulseMsg(text, isErr = false) {
+  $("pulseMsg").textContent = text;
+  $("pulseMsg").classList.toggle("err", isErr);
+}
+function renderPulse(st) {
+  const why = pulseBlocked(st);
+  for (const b of document.querySelectorAll("[data-pulse]")) b.disabled = pulseBusy || !!why;
+  if (why) { pulseMsg(why); pulseShown = false; }
+  else if (!pulseBusy && !pulseShown) pulseMsg("1 second each. Left / Right only steer; Gentle Forward drives: put the car on a straight.");
+}
 for (const b of document.querySelectorAll("[data-pulse]")) b.addEventListener("click", async () => {
+  if (pulseBusy) return;
+  const [during, after] = PULSES[b.dataset.pulse];
+  pulseBusy = pulseShown = true;
+  renderPulse(state);
+  pulseMsg("Contacting the car…");
   try {
     await api("/api/calibration", "POST", calPayload());
     const hw = await api(`/api/pulse/${b.dataset.pulse}`, "POST");
-    msg(`Pulse ${b.dataset.pulse} sent (${hw.mock ? "mock" : "car"}) · [${hw.last_packet_hex}]`);
-  } catch (e) { msg(e.message, true); }
+    pulseMsg(during);
+    await new Promise((r) => setTimeout(r, 1000 * hw.duration_sec + 300));
+    pulseMsg((hw.mock ? "Mock hardware, no real car moved. " : "") + after);
+  } catch (e) { pulseMsg(e.message, true); }
+  pulseBusy = false;
+  renderPulse(state);
 });
 $("refreshRec").addEventListener("click", loadRecordings);
 $("recDetails").addEventListener("toggle", (e) => { if (e.target.open) loadRecordings(); });
@@ -429,8 +451,8 @@ let lastManualSent = "";
 function computeManualCmd() {
   const speedPct = parseFloat($("manualSpeed").value) || 0;  // % of motor power
   let wheel = 50.0;
-  if (activeKeys.has("a") && !activeKeys.has("d")) wheel = 12.0;
-  else if (activeKeys.has("d") && !activeKeys.has("a")) wheel = 88.0;
+  if (activeKeys.has("a") && !activeKeys.has("d")) wheel = fullLock ? 0.0 : 12.0;
+  else if (activeKeys.has("d") && !activeKeys.has("a")) wheel = fullLock ? 100.0 : 88.0;
   let speed = 0.0;
   let reverse = false;
   if (activeKeys.has("w") && !activeKeys.has("s")) speed = speedPct;
@@ -525,9 +547,17 @@ window.addEventListener("keydown", (e) => {
   if (SLOWER.includes(keyCode(e))) { e.preventDefault(); nudgeMax(-2); }
 });
 
+let fullLock = false;  // Shift held: the whole steering range, as the autonomous driver uses it in a corner
+function setFullLock(on) {
+  if (fullLock === on) return;
+  fullLock = on;
+  if (activeKeys.size > 0) sendManualState(true);
+}
+
 window.addEventListener("keydown", (e) => {
   if (!state || !state.manual_active) return;
   if (isTyping(e)) return;
+  setFullLock(!!e.shiftKey);
   const code = keyCode(e);
   if (code === "KeyX") {
     e.preventDefault(); activeKeys.clear(); syncPadHighlights(); sendManualState(true); return;
@@ -542,10 +572,12 @@ window.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("keyup", (e) => {
+  setFullLock(!!e.shiftKey);
   const mapped = keyMap[keyCode(e)];
   if (mapped && activeKeys.has(mapped)) { activeKeys.delete(mapped); syncPadHighlights(); sendManualState(true); }
 });
 window.addEventListener("blur", () => {
+  fullLock = false;
   if (activeKeys.size > 0) { activeKeys.clear(); syncPadHighlights(); sendManualState(true); }
 });
 

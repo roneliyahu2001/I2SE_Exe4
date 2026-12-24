@@ -2,7 +2,7 @@
 
 > **Project:** Ex4 — *The Amazing Race: Real-Time Autonomous Control of Mini FPV RC Cars* (Ariel University, I2SE)
 > **Repository Root:** `c:\projects\OOP_projects\I2SE_Exe4`
-> **Last Updated:** 2026-12-21 (Forensic audit of 8 live-car runs `runs/20261221_*` + architecture gap analysis vs. working reference `c:\projects\last-ex` — see Section 14)
+> **Last Updated:** 2026-12-23 evening. **Start with Section 18**: final state, one driver, race-day checklist. Sections 5-17 are the history and name code that no longer exists.
 > **Purpose of This Document:** Complete technical handoff for the next AI agent or engineer joining this repository. Summarizes everything built so far, tools/protocols/architecture used, hard assignment constraints, known pitfalls already fixed, and a deeply detailed numbered To-Do roadmap for remaining work.
 
 ---
@@ -32,13 +32,13 @@
 | Layer | Technology / Library | Details |
 | :--- | :--- | :--- |
 | **Language & Runtime** | Python 3.12 (`>=3.10`), `.venv` | Managed via `requirements.txt` & `pyproject.toml` (`race-rc` CLI entry point). |
-| **Computer Vision** | `opencv-python>=4.9.0`, `numpy>=1.26.0` | **Early ROI band crop** (only the road band below the horizon is resized/warped), 240×240 BEV IPM, **neutral white balance** (bright-neutral gray-world, board-dominant scenes only), lighting-invariant luminance top-hat/black-hat (`stackBlur` background), RGB-chroma polarity auto-detection, barrier-bounded ego-corridor (LUT masks), 10-window likelihood search, 3-state Huber-Kalman filter. `vision.opencv_threads: 1`. |
-| **Control & Tuning** | Pure Python + `numpy` | Pure-Pursuit + PD damping + 1-Euro adaptive steering EMA + curvature/confidence speed adaptation + bounded 2-stage coordinate auto-tuner (`src/benchmark/tuner.py`). |
-| **3D FPV Simulator** | Custom vectorized NumPy + OpenCV raycaster | Bicycle kinematics (`wheelbase_m=0.085`, `max_steer_rad=0.58`, `max_speed_mps=0.95`, 1-frame actuation lag), Catmull-Rom spline tracks (`oval`, `s_curve`, `hairpin`), dual themes (`dark_mat`, `white_board`), **2× supersampled textures + per-row trilinear mip-LOD + near-field unsharp mask**, floor-to-horizon rendering (no fog smear), classroom backdrop panorama aligned to the true horizon, cached sensor noise. |
+| **Computer Vision** | `opencv-python>=4.9.0`, `numpy>=1.26.0` | `CorridorLaneDetector`: 320 px road band in the camera image, thin-line extraction, dash / solid classification, left border + dashes + right border traced together, border sweeps as corner cue, end of the traced path, mat vote (dark / light / pink). `vision.opencv_threads: 1`. |
+| **Control & Tuning** | Pure Python + `numpy` | `RacingController`: progressive P + zoned I + limited D to the middle of the lane, corner lock, vetoes, braking for the bend ahead; bounded 2-stage tuner (`src/benchmark/tuner.py`). The real car uses the `live_*` presets in `src/config.py`. |
+| **3D FPV Simulator** | Custom vectorized NumPy + OpenCV raycaster | Bicycle kinematics (`wheelbase_m=0.085`, `max_steer_rad=0.58`, `max_speed_mps=0.95`, 1-frame actuation lag), Catmull-Rom spline tracks (`oval`, `s_curve`, `hairpin`, `pink_course`, `pink_loop`), themes `dark_mat`, `white_board`, `pink_mat`, **2× supersampled textures + per-row trilinear mip-LOD + near-field unsharp mask**, floor-to-horizon rendering (no fog smear), classroom backdrop panorama aligned to the true horizon, cached sensor noise. |
 | **Physical Car Protocol** | Raw UDP (`socket`) + RTSP (bundled `ffmpeg` raw pipe via `imageio-ffmpeg`, single-threaded `cv2.VideoCapture` fallback) | Official `naomital/my-car-control` protocol: IP `172.16.11.1`, UDP port `23458`, RTSP `rtsp://172.16.11.1/live/ch00_1`. 16-byte packet `ca 47 d5 00 00 00 00 00 66 [steer] [thr] 80 00 00 [xor] 99`, XOR checksum `pkt[9] ^ pkt[10] ^ pkt[11]`, zero-wait send on byte change + 20 Hz keep-alive heartbeat, 0.5 s dead-man watchdog, 10× E-STOP burst. |
 | **Web Application** | `fastapi>=0.115.0`, `uvicorn[standard]>=0.30.0`, `qrcode>=7.4.2` | Zero-build vanilla HTML/CSS/JS mobile-first UI (`web/static/`), MJPEG live streaming, live calibration, E-STOP, ZIP bundle download, and **physical-car-only Live Feed + Manual Drive** (TCP reachability probe, Vision Overlay / Raw toggle, D-Pad + WASD/Arrows). |
 | **Config & Env** | `PyYAML>=6.0.1` + stdlib `.env` parser | `config/default.yaml` + `.env.example` supporting `MODE=SIMULATION`, `MODE=REAL_CAR`, `MODE=MOCK_HARDWARE`, plus `CAR_IP`, `CONTROL_PORT`, `RTSP_URL`, `SIM_TRACK`. |
-| **Testing & Plotting** | `pytest>=8.0.0`, `httpx>=0.27.0`, `matplotlib>=3.8.0` | 6 test suites (`56` tests passing across vision/latency + pink-mat, control + turn memory/speed shaping, recorder/overlay/async pipeline, simulator E2E, hardware/protocol parity, web API/live-car manual drive + low-latency streams, and `test_live_latency.py`: decoder flags/fallback, latest-frame slot, async post, UDP send/keep-alive/dead-man). |
+| **Testing & Plotting** | `pytest>=8.0.0`, `httpx>=0.27.0`, `matplotlib>=3.8.0` | See `docs/TESTING_STRATEGY.md`. Real frames and signals in `tests/data/`. |
 
 ---
 
@@ -49,7 +49,7 @@ I2SE_Exe4/
 ├── .env.example                          # Unified MODE & car network env template
 ├── config/
 │   ├── default.yaml                      # Centralized config (mode, vision, control, recording, hardware, sim, web)
-│   └── tracks/{oval,s_curve,hairpin}.yaml
+│   └── tracks/{oval,s_curve,hairpin,pink_course,pink_loop,pink_hairpins}.yaml
 ├── car_control/
 │   └── beginner_car_control.py           # Official starter manual keyboard driver (verbatim from naomital/my-car-control)
 ├── assets/
@@ -61,8 +61,12 @@ I2SE_Exe4/
 │   ├── pipeline.py                       # Unified AutonomousPipeline (hot path read->detect->compute->send; HUD/encode on worker thread)
 │   ├── cli.py                            # CLI: run | manual | video | sim | live | web | tune | benchmark
 │   ├── video_source.py                   # VideoFileSource, RealtimePacer, NoOpActuator
-│   ├── vision/lane_detector.py           # PolarityAdaptiveLaneDetector (early ROI crop + neutral WB + BEV IPM + Kalman)
-│   ├── control/controller.py             # AutonomousController (Pure-Pursuit + PD + speed adaptation)
+│   ├── realtime.py                       # Windows power-throttling opt-out, priorities, battery state
+│   ├── vision/
+│   │   ├── corridor_tracker.py           # CorridorLaneDetector (the only detector), build_lane_detector()
+│   │   ├── corridor_trace.py             # Row-by-row trace of both borders and the dashes, sweeps
+│   │   └── cv_debug.py                   # Drawing of the CV view
+│   ├── control/controller.py             # RacingController (the only driver), build_controller()
 │   ├── sim/
 │   │   ├── track.py                      # Catmull-Rom spline track + high-quality procedural textures
 │   │   ├── renderer.py                   # Vectorized 3D pinhole FPV renderer with smooth horizon fade
@@ -75,11 +79,14 @@ I2SE_Exe4/
 │   │   └── overlay_and_recorder.py       # Smooth-curve yellow centerline HUD + synchronized RaceRecorder (mp4v on Windows)
 │   └── benchmark/
 │       ├── tuner.py                      # Bounded 2-stage coordinate auto-tuner
-│       └── evaluator.py                  # Full 8-video + 3-track benchmark & chart generator
+│       ├── evaluator.py                  # Videos + 5 tracks, charts, generated part of RESULTS.md
+│       ├── real_car_check.py             # Emulated real car driven by the 16-byte packets
+│       └── live_stress.py                # Whole live path against a local 720p RTSP server
 ├── web/
+│   ├── cv_view.py                        # CV view worker (draws the detector's own snapshot)
 │   ├── server.py                         # FastAPI server (auto race, PHYSICAL-car live feed/manual drive, calibration, E-STOP, ZIP)
 │   └── static/{index.html,app.js,style.css}
-├── tests/                                # test_vision, test_controller, test_recorder, test_simulator_e2e, test_hardware, test_web_api
+├── tests/                                # see docs/TESTING_STRATEGY.md; real frames and signals in tests/data/
 └── docs/
     ├── AGENTS.md                         # THIS FILE — Agent handoff & detailed roadmap
     ├── SRS.md                            # Software Requirements Specification
@@ -889,3 +896,94 @@ New tests: `tests/test_real_course.py`, with real camera frames in `tests/data/`
 6. Start in the middle of a straight, *Record* on, a thumb on E-STOP. One slow lap first. Then 148-158, later 148-164.
 7. Watch the first hairpin exit. Running wide there at full lock is the turning circle, not the driver: slower does not help,
    more servo travel does (section 15).
+
+---
+
+## 18. Final State Before Submission (23 Dec 2026)
+
+**One stack.** `CorridorLaneDetector` + `RacingController` in every mode: video, simulator, car, web app, tuner, benchmark. The old
+"classic" driver and its BEV detector are deleted, with their config keys, the web app's driver switch and `--stack`. `--mat auto|dark|light|pink`
+replaces `--polarity`.
+
+### 18.1 Corner rules: the lock of commit `8841794` plus one narrow rule
+A first version of this section locked as soon as the traced path ended far to one side (`r_path_end` 0.65) and kept the lock while it still
+did. **On the car that was worse on every track** (runs `20261223_213640`..`214321`): full lock while the corner was still ahead, and no
+release after it (`214321` f478-517; 38 % of that run at the right stop, 23 % with the rules below). It is deleted. **Do not bring it back:** the path
+ends at the side of the picture long before the corner and long after it.
+
+What is left on top of `8841794` (`RacingController._sharp_apex`, `_corner_lock`; `live_r_apex_end` 0.85, 0 = off = the old driver, frame by frame):
+1. **Sharp apex.** For two frames running the path ends at >= 0.85, the lane ahead is >= 0.45 away from the lane beside the car, *and* it moved that way by >= 0.10 in
+   the last two frames (a wide curve: about 0.01). Never while the inner border still runs beside the car (`LaneDetection.inner_wall_left/right`), and not
+   within 0.5 s of a lock the other way.
+2. Then the wheel does not point away from the corner, and a car on the **inside** (`near` against the turn) may lock when
+   `look + 0.33 * inside offset >= 0.45`. In the lane's middle nothing changes.
+3. That lock is **provisional**: no 0.48 s minimum until the ordinary `look >= 0.45` confirms it, and it ends at once if the inner border comes back.
+4. **Release as in `8841794`:** below 0.40, except in the first 0.48 s of a new corner. No other hold.
+5. **False opposite cue** (`_veto`): a border cue against both the lane ahead and the end of the path is ignored (192650 f257).
+6. **Mat vote** compares how many thin lines are darker / lighter than the mat, and is locked only once a lane has been traced.
+
+`inner_wall` alone does **not** prevent early locks: in `214223` f181 and f610 the inner border is already out of the picture. The other conditions do.
+
+Unchanged on purpose: `kp 75` with straight-calm, `ki 29`, `kd 25`, `d_limit 30`, `near_weight 0.50`, `lost_hold 0.4 s`, `turn_hold 0.2 s`; no
+swing to the outside before a corner; forward only.
+
+### 18.2 Verified
+| Check | Result |
+| :--- | :--- |
+| `pytest` | 173 passed, 0 skipped |
+| 13 recordings, 15 873 frames, against `8841794` | wheel differs by more than 3 % on 38 frames; full lock on 4499 frames (`8841794`: 4484, first version: 6366) |
+| Simulator 3 x 3, actuation lag 1 and 7 | 18/18, 0 violations |
+| `real_car_check --delays 0 6 8` / `--real-course` | 18/18 / 2/2 clean |
+| Measured car, 2 pink mats, delay 6 and 8, 5 seeds, 148-153 | 20/20 clean |
+| `benchmark` | 5 tracks: 2-4 laps in 60 s, 0 violations; videos >= 70 FPS (on battery) |
+| `live_stress --duration 25`, **on battery** (CPU at 58 % clock) | **goal missed:** 6.00-7.05 ms in five runs, 1 skipped frame in one of them, 1:1:1. `8841794` in between: 6.14 / 6.16 ms, 0 skipped. Repeat on mains power |
+
+**Not verified:** not driven on the car. **Still open, as in `8841794`:**
+- The sharp corners hardly change: 192342 locks at f293 instead of f294, 192520 at f241 as before. (192650 let go at f277; fixed in section 19.)
+- `213640` (f118-130) and `213933` (f385-400) left a sharp corner on the **outside**: the lock came at f119 and f386, too late for the 0.25 s delay. The
+  long full lock after it is the car beside the mat with the lane far to one side; the old driver does the same there. Slower corners are the first thing to try.
+
+### 18.3 Pitfalls
+- **Bare floor:** a grey floor with specks can pass for a white mat (`data/raw_videos/20260629103348.mp4`, no track: false lane in 50 % of the frames;
+  the code before did the same as soon as the mat was "light"). A texture gate would separate them (fine grain 0.006-0.010 on the mats, about 0.02 on that floor)
+  but could refuse a dim, noisy real mat, so it was left out.
+- Windows slows background Python processes 5-10 times. Pools need `initializer=full_speed` (`src/realtime.py`); measure latency on mains power.
+- The tuner must never write `live_r_*`: they come from recordings of the real car.
+- `docs/RESULTS.md`: only the part between the two `benchmark:` markers is generated.
+
+### 18.4 Race-day checklist
+1. Laptop on mains power, other programs closed, joined to the car's Wi-Fi; car battery full.
+2. `config/default.yaml`: `throttle_min_move_byte: 148`, `throttle_max_byte: 153`, `steering_trim: -5.0`, `reverse_recovery_enabled: false`, mat `auto`.
+3. Web app -> Live RC Car: Test Left / Test Right, Gentle Forward, then E-STOP once and Clear.
+4. The overlay must name the right mat and draw the line in the car's own lane before Start.
+5. One lap at 148-151, then 148-153. Raise the max by 1-2 only after clean laps.
+6. If the course allows it, run it with the tight corners to the right (the car turns tighter to the right; radius and steering limits: section 19).
+7. Download the ZIP: `original.mp4`, `overlay.mp4`, `telemetry.csv`.
+
+---
+
+## 19. Hairpins (24 Dec 2026): verified offline only, NOT yet driven on the car
+
+**Input:** run `20261224_182218` and its video from above; sharp mat, limits 48/208, bytes 0x92-0x93. One clean lap; every lap missed the top-right hairpin or came close.
+
+**Measured from above:** radius at full lock about 12 cm right (10-14), 14 cm left; still in proportion to the steering byte up to 48/208. 12.7 cm/s, lap about 21 s.
+
+**Cause.** Mid-hairpin only the outer border is in view, across the whole picture (182218 f1458-1468, f1836-1846, f2639-2652). It was traced as left *and* right border, with a lane
+straight ahead between them, so the lock ended.
+
+**Changes (real camera / `live_*` only):**
+1. `CorridorLaneDetector._one_line_trace`: one label on both sides and fewer than 3 dash rows -> follow the part climbing to the bend's side as its outer border.
+2. `LaneDetection.outer_ahead_left/right`: a line at least 85 % of the picture wide, less than 1.4 lane widths ahead.
+3. `RacingController._corner_lock`: an existing lock is kept while (2) holds, at most `live_r_lock_facing_s` 1.0; a way out without dashes must last `live_r_lock_border_s` 0.24.
+   Both only **keep** a lock. Neither can arm one, so the rule about the inner border is untouched.
+4. `config/tracks/pink_hairpins.yaml`: the sharp mat with its real borders (`left_border_m`, `right_border_m`, `mat_m`); `TrackModel.in_lane` judges by them.
+5. `tests/data/corner_signals.csv` has the columns `mode`, `ahead_left`, `ahead_right`, taken from the same recordings.
+
+**Tried and removed. Do not add again without at least 12 runs per variant:**
+- No damping for 0.4 s after a lock: 4/4 clean at first, then 2/12 and 6/12 against 4/12 without. It also changed the stable corner exits.
+- Picking up a lost lane from a lone line across the picture: 10/12 against 9/12, and a wrong hard left in 192520 f612.
+
+**Results:** table in `docs/RESULTS.md`. 178 tests pass; `real_car_check` 18/18 and 2/2. Detector time against `8841794`, frame by frame: +0.05 to +0.14 ms.
+`live_stress` on mains power with other programs open: 4.81-6.33 ms in six runs, 0 skipped frames, so **the 5 ms goal was met in only one of them**. `8841794` in between: 4.94 / 4.96. Repeat with other programs closed.
+
+**Open:** the last corner at 148-151 (lane lost, 3 of 12); the 12 cm circle is too wide for the top-right hairpin. The config now has limits 40/216 and bytes 146-148 (replaces the 148-153 of 18.4); measure the circle first.

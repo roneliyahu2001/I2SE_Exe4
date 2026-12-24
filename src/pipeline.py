@@ -56,8 +56,8 @@ class PipelineSummary:
     mean_vision_ms: float
     p95_vision_ms: float
     mean_confidence: float
-    valid_detection_rate: float    # Fraction of frames with confidence >= min_confidence_to_drive
-    detected_polarity: str
+    valid_detection_rate: float    # Fraction of frames the driver accepts (confidence >= r_min_conf)
+    detected_theme: str            # mat seen on most frames: "dark" | "light" | "pink"
     mean_wheel: float
     std_wheel: float
     mean_abs_wheel_delta: float    # Steering smoothness metric
@@ -294,7 +294,7 @@ class AutonomousPipeline:
             mode_label=self.mode_label,
             config=self.config.recording,
             show_roi=bool(getattr(self.config.recording, "show_roi_frame", True)),
-            vision_config=self.config.vision,
+            vision_config=getattr(self.detector, "cfg", self.config.vision),
             diag_lines=live_diag_lines(hud, stats) if self.async_post else None,
             max_width=MAX_WIDTH,
         )
@@ -325,7 +325,7 @@ class AutonomousPipeline:
         confidences: list[float] = []
         wheels: list[float] = []
         speeds: list[float] = []
-        polarities: dict[str, int] = {}
+        themes: dict[str, int] = {}
 
         laps_completed = 0
         lane_violations = 0
@@ -420,7 +420,7 @@ class AutonomousPipeline:
                 confidences.append(detection.confidence)
                 wheels.append(command.wheel)
                 speeds.append(command.speed)
-                polarities[detection.detected_polarity] = polarities.get(detection.detected_polarity, 0) + 1
+                themes[detection.theme] = themes.get(detection.theme, 0) + 1
                 laps_completed = max(laps_completed, packet.lap_count)
                 lane_violations = max(lane_violations, packet.lane_violations)
         finally:
@@ -451,16 +451,16 @@ class AutonomousPipeline:
             proc_fps = 1000.0 / max(0.01, float(np.mean(c_arr)))
             e2e_fps = n / total_wall
             mean_conf = float(np.mean(conf_arr))
-            valid_rate = float(np.mean(conf_arr >= self.config.control.min_confidence_to_drive))
+            valid_rate = float(np.mean(conf_arr >= self.config.control.r_min_conf))
             mean_wheel = float(np.mean(w_arr))
             std_wheel = float(np.std(w_arr))
             mean_delta = float(np.mean(np.abs(np.diff(w_arr)))) if n > 1 else 0.0
             mean_speed = float(np.mean(s_arr))
-            dom_pol = max(polarities.items(), key=lambda kv: kv[1])[0]
+            dom_theme = max(themes.items(), key=lambda kv: kv[1])[0]
         else:
             mean_vis_ms = p95_vis_ms = proc_fps = e2e_fps = 0.0
             mean_conf = valid_rate = mean_wheel = std_wheel = mean_delta = mean_speed = 0.0
-            dom_pol = "unknown"
+            dom_theme = "unknown"
 
         def _mean(xs: list[float]) -> float:
             return float(np.mean(xs)) if xs else 0.0
@@ -498,7 +498,7 @@ class AutonomousPipeline:
             p95_vision_ms=p95_vis_ms,
             mean_confidence=mean_conf,
             valid_detection_rate=valid_rate,
-            detected_polarity=dom_pol,
+            detected_theme=dom_theme,
             mean_wheel=mean_wheel,
             std_wheel=std_wheel,
             mean_abs_wheel_delta=mean_delta,

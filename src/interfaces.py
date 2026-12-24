@@ -40,20 +40,19 @@ class LaneDetection:
     right_boundary_points: list[tuple[int, int]] = field(default_factory=list)
     dash_points: list[tuple[int, int]] = field(default_factory=list)
     target_point: Optional[tuple[int, int]] = None
-    lateral_offset: float = 0.0      # Normalized [-1, 1]: <0 lane left, >0 lane right
-    heading_error: float = 0.0       # Radians: <0 curves left, >0 curves right
-    curvature: float = 0.0           # Normalized curvature magnitude [0, ~2]
-    far_heading: float = 0.0         # Radians: bearing of the far field (u~0.55..0.90) vs the near tangent;
-                                     # a corner shows here ~0.5 s before it reaches the pure-pursuit point
+    # All steering signals: image half-widths, + = right
+    lateral_offset: float = 0.0      # lane centre beside the car
+    lookahead: float = 0.0           # lane centre a fixed ground distance ahead
+    path_end_x: float = 0.0          # where the traced path ends: its far bend
+    inner_wall_left: bool = False    # that border still runs on beside the car and past it: the apex of a
+    inner_wall_right: bool = False   # corner to that side is not reached yet
+    outer_ahead_left: bool = False   # one line crosses the whole picture close in front of the car: the outer
+    outer_ahead_right: bool = False  # border of a corner to that side, which is not finished yet
+    turn: float = 0.0                # early corner cue in [-1, +1] from the border sweeps
     lane_width_px: float = 0.0       # Estimated lane width near bottom of frame
     confidence: float = 0.0          # Detection confidence in [0.0, 1.0]
-    detected_polarity: str = "dark_road"  # "dark_road" | "light_road"
-    surface_colored: bool = False    # light_road on a colored mat (pink/red/blue foam)
-    detection_mode: str = "none"     # "dash+road" | "dash" | "boundary" | "road" | "hold" | "none"
+    detection_mode: str = "none"     # "dash" | "boundary" | "hold" | "off_mat" | "none"
     latency_ms: float = 0.0
-    # Perspective corridor tracker (src/vision/corridor_tracker.py) racing signals:
-    lookahead: float = 0.0           # lane-centre offset at the lookahead depth (image half-widths, + = right)
-    turn: float = 0.0                # signed early corner cue in [-1, +1] (border sweeps; - = left)
     found: bool = True               # False = off-mat / rejected frame (never drive on it)
     theme: str = ""                  # "dark" | "light" | "pink" (corridor tracker)
     curve_state: str = ""            # "" | "GUARD" | "RELEASE" | "HOLD"

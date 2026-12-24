@@ -2,8 +2,9 @@
 
 Method (documented in docs/BENCHMARK.md):
 1. **Candidate set** — a strictly bounded one-at-a-time coordinate search around the current
-   controller config (12 candidates by default: the baseline + +/- steps on 6 key gains).
-   The vision module is intentionally *not* tuned (it is locked to the verified version).
+   ``RacingController`` config (12 candidates by default: the baseline + steps on 6 key gains).
+   Vision is not tuned, and neither are the real car's own ``live_r_*`` values: the simulator's car
+   says nothing about them.
 2. **Stage 1 (screening)** — every candidate drives a short closed-loop rollout (default 20 s) on
    all 3 simulator tracks (oval/dark mat, s_curve/white board, hairpin/dark mat). Any out-of-lane
    violation disqualifies the candidate. Survivors are ranked by projected laps per minute.
@@ -29,12 +30,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.config import AppConfig, ControlConfig, load_config, resolve_repo_path
+from src.realtime import full_speed
 
 TRACKS = ["config/tracks/oval.yaml", "config/tracks/s_curve.yaml", "config/tracks/hairpin.yaml"]
-TUNED_KEYS = [
-    "kp_lateral", "kp_heading", "kd_lateral",
-    "speed_max_straight", "curvature_slowdown_gain", "speed_min_cruise",
-]
+TUNED_KEYS = ["r_kp", "r_kd", "r_near_weight", "r_max_speed", "r_min_speed", "r_brake_from"]
 
 
 @dataclass
@@ -69,13 +68,12 @@ class CandidateScore:
 
 def build_candidates(base: ControlConfig, limit: int = 12) -> list[Candidate]:
     """Deterministic one-at-a-time coordinate-search candidates around the baseline."""
+    # Every gain once first, so that a small budget still tries them all; then the opposite steps.
     steps: list[tuple[str, str, float]] = [
-        ("kp_lateral", "mul", 0.8), ("kp_lateral", "mul", 1.2),
-        ("kp_heading", "mul", 0.8), ("kp_heading", "mul", 1.2),
-        ("kd_lateral", "mul", 0.5), ("kd_lateral", "mul", 1.5),
-        ("speed_max_straight", "add", 8.0), ("speed_max_straight", "add", -8.0),
-        ("curvature_slowdown_gain", "mul", 0.8), ("curvature_slowdown_gain", "mul", 1.25),
-        ("speed_min_cruise", "add", 4.0),
+        ("r_kp", "mul", 1.2), ("r_kd", "mul", 1.5), ("r_near_weight", "add", -0.1),
+        ("r_max_speed", "add", 10.0), ("r_min_speed", "add", 5.0), ("r_brake_from", "add", 0.1),
+        ("r_kp", "mul", 0.8), ("r_kd", "mul", 0.5), ("r_near_weight", "add", 0.1),
+        ("r_max_speed", "add", -10.0), ("r_brake_from", "add", -0.1),
     ]
     cands = [Candidate("baseline", {})]
     for key, op, val in steps:
@@ -123,7 +121,7 @@ def _score(name: str, overrides: dict[str, float], results: list[RolloutResult])
 
 def _run_pool(jobs: list[tuple], workers: int) -> list[RolloutResult]:
     os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "mpl"))
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as ex:
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=full_speed) as ex:
         return list(ex.map(_rollout, jobs))
 
 

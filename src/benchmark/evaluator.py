@@ -1,12 +1,13 @@
-"""Full benchmark across all real FPV videos + all simulator tracks (``python3 -m src.cli benchmark``).
+"""Full benchmark: real FPV videos + every simulator track (``python -m src.cli benchmark``).
 
-Produces:
-- runs/benchmark/benchmark_summary.json, video_results.csv, sim_results.csv
-- docs/assets/benchmark_summary.json (small, tracked copy)
-- docs/assets/bench_video_fps.png, bench_video_quality.png, bench_video_wheel_traces.png,
-  bench_sim_traces.png
-- docs/assets/contact_sheet_dark_mat.png / contact_sheet_white_board.png (copied from verified runs)
-- docs/RESULTS.md (auto-populated with the measured numbers)
+One stack everywhere: ``CorridorLaneDetector`` + ``RacingController`` inside ``AutonomousPipeline``.
+
+- Videos: ``data/raw_videos/**/*.mp4`` and the real-track recordings of ``REAL_RUNS`` found in ``runs/``.
+- Simulator: three tracks with the simulator's car, and the two measured pink mats with a car that has the
+  real one's turning circle, camera, loop delay and steering pull (``real_car_check.PINK_COURSE_CAR``).
+
+Writes ``runs/benchmark/`` (full traces, CSV), ``docs/assets/`` (summary JSON, charts, contact sheets) and the
+generated part of ``docs/RESULTS.md`` (between its two markers; the text around them is written by hand).
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import csv
 import json
 import os
 import platform
-import shutil
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -27,12 +27,15 @@ from typing import Any, Optional
 import numpy as np
 
 from src.config import load_config, resolve_repo_path
+from src.realtime import full_speed
 
-TRACKS = ["config/tracks/oval.yaml", "config/tracks/s_curve.yaml", "config/tracks/hairpin.yaml"]
-CONTACT_SHEETS = {
-    "runs/verify_dark_mat/contact_sheet.png": "contact_sheet_dark_mat.png",
-    "runs/verify_white_board/contact_sheet.png": "contact_sheet_white_board.png",
-}
+TRACKS = ["config/tracks/oval.yaml", "config/tracks/s_curve.yaml", "config/tracks/hairpin.yaml",
+          "config/tracks/pink_course.yaml", "config/tracks/pink_loop.yaml"]
+# Clean real-track runs recorded with the car itself (recordings are not in git: absent ones are skipped)
+REAL_RUNS = ("20261223_184441", "20261223_184814", "20261223_191953", "20261223_192821")
+CONTACT_SHEETS = {"8": "contact_sheet_fpv_video.jpg", "20261223_192821": "contact_sheet_real_car.jpg"}
+NO_TRACK = {"20260629103348"}  # a bare laboratory floor: every lane found there is a false one
+MARK_START, MARK_END = "<!-- benchmark:start -->", "<!-- benchmark:end -->"
 
 
 def _mpl():
@@ -60,30 +63,37 @@ def _video_worker(args: tuple[str, Optional[str]]) -> dict[str, Any]:
     cfg = load_config(config_path)
     trace: dict[str, list[float]] = {"t": [], "wheel": [], "speed": [], "conf": []}
 
-    def on_frame(pkt, _overlay, det, cmd) -> None:
+    def on_frame(pkt, overlay, det, cmd) -> None:
         trace["t"].append(round(pkt.timestamp_sec, 3))
         trace["wheel"].append(round(cmd.wheel, 2))
         trace["speed"].append(round(cmd.speed, 2))
         trace["conf"].append(round(det.confidence, 3))
+        if sheet is not None:
+            sheet.add(overlay)
 
     vp = resolve_repo_path(video_rel)
+    name = vp.parent.name[:15] if vp.name == "original.mp4" else vp.stem
+    sheet = _ContactSheet(vp) if name in CONTACT_SHEETS else None
     pipe = AutonomousPipeline(
         source=VideoFileSource(vp), detector=build_lane_detector(cfg.vision, live=True),
         controller=build_controller(cfg.control, live=True), actuator=NoOpActuator(), config=cfg,
         mode_label="BENCH", record=False, run_name=f"bench_{vp.stem}", on_frame=on_frame,
     )
     s = pipe.run()
+    if sheet is not None:
+        sheet.save(resolve_repo_path("docs/assets") / CONTACT_SHEETS[name])
     w = np.asarray(trace["wheel"], dtype=np.float64)
     dw = np.abs(np.diff(w)) if w.size > 1 else np.zeros(1)
     return {
         "video": video_rel,
-        "name": vp.stem if vp.parent.name == "raw_videos" else f"{vp.parent.name}/{vp.stem}",
+        "name": name,
+        "track_in_view": name not in NO_TRACK,
         "frames": s.frames_processed,
         "source_fps": round(s.source_fps, 2),
         "core_fps": round(s.processing_fps, 1),
         "vision_mean_ms": round(s.mean_vision_ms, 2),
         "vision_p95_ms": round(s.p95_vision_ms, 2),
-        "polarity": s.detected_polarity,
+        "mat": s.detected_theme,
         "mean_conf": round(s.mean_confidence, 3),
         "valid_pct": round(s.valid_detection_rate * 100.0, 1),
         "mean_abs_dwheel": round(float(np.mean(dw)), 2),
@@ -98,11 +108,23 @@ def _sim_worker(args: tuple[str, float, int, Optional[str]]) -> dict[str, Any]:
     track_rel, duration, seed, config_path = args
     from src.control.controller import build_controller
     from src.pipeline import AutonomousPipeline
+    from src.benchmark.real_car_check import CHECK_THROTTLE, PINK_COURSE_CAR, PINK_COURSES, REAL_PACE, RealCarEmulator
     from src.sim.simulator import FPVSimulator
     from src.vision.corridor_tracker import build_lane_detector
 
     cfg = load_config(config_path)
-    sim = FPVSimulator(str(resolve_repo_path(track_rel)), config=cfg.simulator, duration_sec=duration, seed=seed)
+    track = Path(track_rel).stem
+    real = track in PINK_COURSES
+    detector, controller = build_lane_detector(cfg.vision, live=real), build_controller(cfg.control, live=real)
+    if real:
+        hw = cfg.hardware
+        hw.steering_trim = PINK_COURSE_CAR.steering_trim
+        hw.throttle_min_move_byte, hw.throttle_max_byte = CHECK_THROTTLE if track == "pink_course" else REAL_PACE
+        car = RealCarEmulator(cfg, track, None, duration, seed, PINK_COURSE_CAR)
+        car.speed_span = controller.speed_range
+        sim = car.sim
+    else:
+        car = sim = FPVSimulator(str(resolve_repo_path(track_rel)), config=cfg.simulator, duration_sec=duration, seed=seed)
     trace: dict[str, list[float]] = {"t": [], "wheel": [], "speed": [], "cte_cm": [], "laps": []}
 
     def on_frame(pkt, _overlay, _det, cmd) -> None:
@@ -114,8 +136,7 @@ def _sim_worker(args: tuple[str, float, int, Optional[str]]) -> dict[str, Any]:
         trace["laps"].append(pkt.lap_count)
 
     pipe = AutonomousPipeline(
-        source=sim, detector=build_lane_detector(cfg.vision),
-        controller=build_controller(cfg.control), actuator=sim, config=cfg,
+        source=car, detector=detector, controller=controller, actuator=car, config=cfg,
         mode_label="BENCH", record=False, run_name="bench_sim", on_frame=on_frame,
     )
     s = pipe.run()
@@ -124,11 +145,12 @@ def _sim_worker(args: tuple[str, float, int, Optional[str]]) -> dict[str, Any]:
     dw = np.abs(np.diff(w)) if w.size > 1 else np.zeros(1)
     return {
         "track": m.track_name,
+        "car": "measured real car" if real else "simulator car",
         "theme": m.theme,
         "duration_sec": round(m.duration_sec, 1),
         "frames": s.frames_processed,
         "core_fps": round(s.processing_fps, 1),
-        "polarity": s.detected_polarity,
+        "mat": s.detected_theme,
         "laps": m.laps_completed,
         "violations": m.lane_violations,
         "lane_stay_pct": round(m.lane_stay_pct, 2),
@@ -143,9 +165,40 @@ def _sim_worker(args: tuple[str, float, int, Optional[str]]) -> dict[str, Any]:
     }
 
 
+class _ContactSheet:
+    """12 evenly spaced overlay frames of one video, as a 4 x 3 JPEG."""
+
+    def __init__(self, video: Path, cols: int = 4, rows: int = 3, width: int = 400) -> None:
+        import cv2
+
+        cap = cv2.VideoCapture(str(video))
+        total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        cap.release()
+        self.cols, self.width, self.index, self.tiles = cols, width, 0, []
+        self.wanted = {int((i + 0.5) * total / (cols * rows)) for i in range(cols * rows)}
+
+    def add(self, overlay: np.ndarray) -> None:
+        if self.index in self.wanted:
+            import cv2
+
+            h, w = overlay.shape[:2]
+            self.tiles.append(cv2.resize(overlay, (self.width, round(self.width * h / w)), interpolation=cv2.INTER_AREA))
+        self.index += 1
+
+    def save(self, path: Path) -> None:
+        import cv2
+
+        tiles = self.tiles + [np.zeros_like(self.tiles[0])] * (-len(self.tiles) % self.cols)
+        rows = [np.hstack(tiles[i:i + self.cols]) for i in range(0, len(tiles), self.cols)]
+        cv2.imwrite(str(path), np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY, 88])
+
+
 # ----------------------------------------------------------------------
 # Charts
 # ----------------------------------------------------------------------
+
+
+MAT_COLORS = {"dark": "#37474f", "light": "#90caf9", "pink": "#f48fb1"}
 
 
 def _plot_video_fps(videos: list[dict], path: Path) -> None:
@@ -153,14 +206,14 @@ def _plot_video_fps(videos: list[dict], path: Path) -> None:
     names = [v["name"] for v in videos]
     x = np.arange(len(names))
     fig, ax = plt.subplots(figsize=(10, 4.2))
-    colors = ["#37474f" if v["polarity"] == "dark_road" else "#90caf9" for v in videos]
+    colors = [MAT_COLORS.get(v["mat"], "#bdbdbd") for v in videos]
     bars = ax.bar(x, [v["core_fps"] for v in videos], color=colors, edgecolor="black", linewidth=0.5)
     ax.axhline(30, color="#c62828", ls="--", lw=1.5, label="30 FPS real-time requirement")
     for b, v in zip(bars, videos):
         ax.text(b.get_x() + b.get_width() / 2, b.get_height() + 1, f"{v['core_fps']:.0f}", ha="center", fontsize=9)
     ax.set_xticks(x, names, rotation=20, ha="right")
     ax.set_ylabel("Core vision + control FPS")
-    ax.set_title("Real FPV videos — processing throughput (dark = dark mat, light = white board)")
+    ax.set_title("Real FPV videos — processing throughput (bar colour = mat)")
     ax.legend(loc="upper right")
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
@@ -202,7 +255,7 @@ def _plot_video_traces(videos: list[dict], path: Path) -> None:
         ax.plot(t["t"], t["wheel"], color="#f9a825", lw=1.0, label="wheel %")
         ax.plot(t["t"], t["speed"], color="#2e7d32", lw=0.8, alpha=0.8, label="speed %")
         ax.axhline(50, color="gray", lw=0.6, ls=":")
-        ax.set_title(f"{v['name']} ({v['polarity']})", fontsize=9)
+        ax.set_title(f"{v['name']} ({v['mat']})", fontsize=9)
         ax.set_ylim(0, 100)
         ax.grid(alpha=0.25)
     for ax in list(axes.flat)[n:]:
@@ -258,137 +311,89 @@ def _md_table(headers: list[str], rows: list[list[Any]]) -> str:
     return "\n".join(out)
 
 
-def write_results_md(summary: dict[str, Any], path: Path) -> None:
-    videos, sims = summary["videos"], summary["sims"]
+def results_section(summary: dict[str, Any]) -> str:
+    """The generated part of docs/RESULTS.md."""
+    videos, sims = [v for v in summary["videos"] if v["track_in_view"]], summary["sims"]
+    empty = [v for v in summary["videos"] if not v["track_in_view"]]
     tuning_path = resolve_repo_path("docs/assets/tuning_results.json")
-    tuning = json.loads(tuning_path.read_text()) if tuning_path.exists() else None
+    tuning = json.loads(tuning_path.read_text(encoding="utf-8")) if tuning_path.exists() else None
 
-    v_rows = [[f"`{v['name']}`", v["polarity"], v["frames"], f"{v['core_fps']:.1f}",
+    v_rows = [[f"`{v['name']}`", v["mat"], v["frames"], f"{v['core_fps']:.0f}",
                f"{v['vision_mean_ms']:.1f} / {v['vision_p95_ms']:.1f}", f"{v['valid_pct']:.1f}%",
-               f"{v['mean_conf']:.2f}", f"{v['mean_abs_dwheel']:.2f} / {v['max_abs_dwheel']:.2f}",
-               f"{v['mean_speed']:.1f}"] for v in videos]
-    s_rows = [[f"`{s['track']}`", s["theme"], s["polarity"], f"**{s['laps']}**", f"**{s['violations']}**",
-               f"{s['lane_stay_pct']:.1f}%", f"{s['distance_m']:.1f} / {s['track_length_m']:.1f}",
+               f"{v['mean_conf']:.2f}", f"{v['mean_abs_dwheel']:.2f}"] for v in videos]
+    s_rows = [[f"`{s['track']}`", s["theme"], s["car"], f"**{s['laps']}**", f"**{s['violations']}**",
+               f"{s['distance_m']:.1f} / {s['track_length_m']:.1f}",
                f"{s['cte_rmse_cm']:.1f}", f"{s['max_cte_cm']:.1f} / {s['lane_half_width_cm']:.0f}",
-               f"{s['core_fps']:.1f}", f"{s['mean_speed']:.1f}"] for s in sims]
-
-    min_fps = min(v["core_fps"] for v in videos)
-    mean_valid = float(np.mean([v["valid_pct"] for v in videos]))
-    total_viol = sum(s["violations"] for s in sims)
-    min_laps = min(s["laps"] for s in sims)
-
-    tuning_md = "_Auto-tuner has not been run yet (`python3 -m src.cli tune`)._"
+               f"{s['core_fps']:.0f}"] for s in sims]
+    head = [
+        ["Real FPV videos with a track in view", f"**{len(videos)}**", "—"],
+        ["Slowest vision + control rate on them", f"**{min(v['core_fps'] for v in videos):.0f} FPS**", "≥ 30 FPS"],
+        ["Mean share of frames with a usable lane", f"**{float(np.mean([v['valid_pct'] for v in videos])):.1f}%**", "—"],
+        ["Simulator tracks", f"**{len(sims)}**", "—"],
+        [f"Fewest laps in {sims[0]['duration_sec']:.0f} s", f"**{min(s['laps'] for s in sims)}**", "≥ 1"],
+        ["Times off the lane, all tracks", f"**{sum(s['violations'] for s in sims)}**", "0"],
+    ]
+    note = "".join(f"\n`{v['name']}` shows a bare floor without a track. The detector falsely reported a lane on "
+                   f"{v['valid_pct']:.1f}% of its {v['frames']} frames (see the limits above). It is left out of the "
+                   "averages.\n" for v in empty)
+    sheets = "\n\n".join(f"![Overlay frames of {name}](assets/{f})" for name, f in CONTACT_SHEETS.items()
+                         if (resolve_repo_path("docs/assets") / f).exists())
+    tuning_md = "_The tuner has not been run yet (`python -m src.cli tune`)._"
     if tuning:
         t_rows = [[("**" + c["name"] + "**") if c["name"] == tuning["recommended"] else c["name"],
-                   "DQ" if c["disqualified"] else "ok", f"{c['laps_per_min']:.2f}", f"{c['cte_rmse_cm']:.2f}"]
+                   "left the lane" if c["disqualified"] else "clean", f"{c['laps_per_min']:.2f}", f"{c['cte_rmse_cm']:.2f}"]
                   for c in tuning["stage1"]]
         v2 = [[r["candidate"], r["track"], r["laps"], r["violations"], f"{r['distance_m']:.2f}",
                f"{r['cte_rmse_cm']:.2f}"] for r in tuning["stage2"]]
         tuning_md = (
-            f"Bounded coordinate search: **{len(tuning['stage1'])} candidates** × 3 tracks × "
-            f"{tuning['short_rollout_sec']:.0f} s screening rollouts, then top-1 vs. baseline on full "
-            f"{tuning['full_race_sec']:.0f} s races (total runtime **{tuning['runtime_sec']:.0f} s**).\n\n"
-            + _md_table(["Candidate", "Status", "Laps/min (proj.)", "CTE RMSE (cm)"], t_rows)
-            + "\n\n**Stage 2 full-race validation**\n\n"
-            + _md_table(["Candidate", "Track", "Laps", "Violations", "Distance (m)", "CTE RMSE (cm)"], v2)
-            + f"\n\n**Recommendation:** `{tuning['recommended']}` "
-            + (f"{tuning['recommended_overrides']}" if tuning["recommended_overrides"] else "(keep current gains)")
-            + f" — applied to config: `{tuning['applied_to_config']}`.\n\n"
-            + "![Auto-tuner screening](assets/tuning_candidates.png)"
+            f"{len(tuning['stage1'])} candidates x {len(tuning['tracks'])} tracks x {tuning['short_rollout_sec']:.0f} s, "
+            f"then the best one against the current gains in full {tuning['full_race_sec']:.0f} s races "
+            f"({tuning['runtime_sec']:.0f} s in total). Only the simulator car's gains are tuned, never `live_r_*`.\n\n"
+            + _md_table(["Candidate", "Status", "Laps/min (projected)", "CTE RMSE (cm)"], t_rows)
+            + "\n\n" + _md_table(["Full race", "Track", "Laps", "Off the lane", "Distance (m)", "CTE RMSE (cm)"], v2)
+            + f"\n\nRecommendation: `{tuning['recommended']}` "
+            + (f"{tuning['recommended_overrides']}" if tuning["recommended_overrides"] else "(keep the current gains)")
+            + f"; written to the config: {'yes' if tuning['applied_to_config'] else 'no'}.\n\n"
+            + "![Tuner screening](assets/tuning_candidates.png)"
         )
+    return f"""_Generated by `python -m src.cli benchmark` on {summary['generated_at']} ({summary['platform']}), {summary['workers']}
+processes at once, so a single run is faster than the FPS shown._
 
-    md = f"""# Final Quantitative Results
+{_md_table(["Metric", "Result", "Required"], head)}
 
-> Auto-generated by `python3 -m src.cli benchmark` on {summary['generated_at']} ({summary['platform']}).
-> Benchmark runtime: {summary['runtime_sec']:.0f} s with {summary['workers']} parallel workers
-> (FPS values are therefore a *conservative lower bound* — single-process throughput is higher).
+### Real FPV videos
 
-## Headline
+{_md_table(["Video", "Mat", "Frames", "Vision + control FPS", "Vision ms (mean / P95)", "Usable lane", "Mean confidence", "Mean wheel change per frame (%)"], v_rows)}
+{note}
+Overlay frames (yellow = detected centreline, cyan = lane borders, orange = the point the driver aims at):
 
-| Metric | Result | Requirement |
-| :--- | ---: | :--- |
-| Real FPV videos processed | **{len(videos)}** (both track styles) | — |
-| Slowest core vision + control FPS | **{min_fps:.1f} FPS** | ≥ 30 FPS |
-| Mean valid-detection rate (8 videos) | **{mean_valid:.1f}%** | — |
-| Simulator tracks | **{len(sims)}** (oval, s-curve, hairpin) | — |
-| Minimum laps in 60 s (sim) | **{min_laps}** | ≥ 1 |
-| Total out-of-lane violations (sim) | **{total_viol}** | 0 |
+{sheets}
 
-## Visual proof — real FPV contact sheets
+![Throughput](assets/bench_video_fps.png)
 
-12 evenly-spaced overlay frames from each verification run (yellow = detected centerline,
-cyan = barrier-bounded lane edges, orange = Pure-Pursuit lookahead target).
+![Detection quality](assets/bench_video_quality.png)
 
-**Dark printed mat** (`2026110811251900.mp4`, white dashed centerline, colored curbs & tire walls):
+![Wheel and speed](assets/bench_video_wheel_traces.png)
 
-![Dark mat contact sheet](assets/contact_sheet_dark_mat.png)
+### Closed-loop simulator races, camera only
 
-**White marker board** (`Ex4_FPV/5.mp4`, black dashed centerline, solid black borders):
+{_md_table(["Track", "Mat", "Car", "Laps", "Off the lane", "Distance / lap (m)", "CTE RMSE (cm)", "Worst CTE / half lane (cm)", "Vision + control FPS"], s_rows)}
 
-![White board contact sheet](assets/contact_sheet_white_board.png)
+![Simulator races](assets/bench_sim_traces.png)
 
-Visual check: no curb crossings, no tire-wall locks, and no escapes onto the outer foam-board margin.
-The only off-board frame (`5.mp4`, T≈49 s) is where the human driver in the source footage
-physically drove off the board onto the classroom floor.
-
-## Real FPV video benchmark
-
-{_md_table(["Video", "Polarity", "Frames", "Core FPS", "Vision ms (mean / P95)", "Valid", "Mean conf", "|Δwheel| mean / max (%)", "Mean speed %"], v_rows)}
-
-![Video FPS](assets/bench_video_fps.png)
-
-![Video quality](assets/bench_video_quality.png)
-
-![Video wheel traces](assets/bench_video_wheel_traces.png)
-
-## Closed-loop FPV simulator benchmark (60 s races, vision-only)
-
-{_md_table(["Track", "Theme", "Detected polarity", "Laps", "Violations", "Lane stay", "Distance / lap length (m)", "CTE RMSE (cm)", "max |CTE| / half-width (cm)", "Core FPS", "Mean speed %"], s_rows)}
-
-![Simulator traces](assets/bench_sim_traces.png)
-
-## Auto-tuning results
+### Tuner
 
 {tuning_md}
-
-## Key engineering lessons
-
-1. **Polarity adaptation beats per-track tuning.** Measuring the neutral (low-chroma) near-field
-   road luminance in the bird's-eye view and switching between `dark_road` (white dashes on dark
-   asphalt) and `light_road` (black dashes on a white board) with hysteresis lets one detector
-   handle both physical track styles. RGB chroma (`max − min`) was essential: HSV saturation
-   explodes on dark, low-light asphalt and misclassified it as colorful barrier.
-2. **Barrier-bounded BEV sliding windows prevent "lane hijacking".** Earlier image-space
-   detectors locked onto curbs, tire walls or a neighboring loop of track. Warping the near/mid
-   field into a 240×240 top-down view, flood-filling only the drivable corridor under the car's
-   bumper (walls = colored curbs / solid black borders), and stacking 10 sliding windows *inside*
-   that corridor made it physically impossible for the centerline to jump across a barrier.
-3. **Pure-Pursuit bearing in BEV gives honest geometry.** Lateral offset and heading are computed
-   from a metric-proportional top-down quadratic `x(u) = c0 + c1·u + c2·u²`, so the steering law
-   does not suffer the perspective distortion of image-space slopes.
-4. **Confidence must shape filtering gently (the Kalman `1/conf` fix).** The hairpin failure was
-   caused by measurement noise scaling with `1/conf²` plus a tight innovation clamp: when only
-   the corridor (no dashes) was visible, confidence dropped to ~0.4, the filter effectively froze
-   the curve slope, and the car drifted out on the 180° turn. Scaling `R` by `1/conf` with
-   physically-sized innovation bounds (and allowing a 2-window fit) fixed it with 0 violations —
-   at the cost of slightly higher steering activity on real videos (still bounded by the
-   controller's slew limit).
-5. **Safety is layered, not a single check.** Forward-only clamping happens in the controller,
-   the command dataclass *and* the UDP byte encoder; the 20 Hz heartbeat has a 0.5 s watchdog;
-   E-STOP is latched and sends a 10× stop burst; and a frame-stall in the RTSP reader also ends
-   the race.
-
-## Conclusions
-
-- Both preliminary requirements are met: real FPV videos are processed in real time with a yellow
-  centerline overlay and synchronized `original.mp4` / `overlay.mp4` / `telemetry.csv` bundles, and
-  the simulator completes ≥ 1 lap within 60 s on all tracks with 0 lane violations.
-- The same detector + controller run unchanged on recorded video, the simulator and the physical
-  car (via the UDP adapter or its mock), and are operable from a phone through the web app.
-- Remaining risk for race day is physical calibration (steering trim / inversion / throttle
-  dead-band), which the web calibration panel and pulse tests address in under a minute.
 """
-    path.write_text(md, encoding="utf-8")
+
+
+def update_results_md(summary: dict[str, Any], path: Path) -> None:
+    """Replace the text between the two markers; a file without them gets the section appended."""
+    text = path.read_text(encoding="utf-8") if path.exists() else "# Results\n"
+    if MARK_START not in text or MARK_END not in text:
+        text = f"{text.rstrip()}\n\n{MARK_START}\n{MARK_END}\n"
+    before, rest = text.split(MARK_START, 1)
+    path.write_text(f"{before}{MARK_START}\n{results_section(summary)}{MARK_END}{rest.split(MARK_END, 1)[1]}", encoding="utf-8")
 
 
 # ----------------------------------------------------------------------
@@ -396,19 +401,11 @@ physically drove off the board onto the classroom floor.
 # ----------------------------------------------------------------------
 
 
-def copy_contact_sheets(log=print) -> list[Path]:
-    assets = resolve_repo_path("docs/assets")
-    assets.mkdir(parents=True, exist_ok=True)
-    copied = []
-    for src_rel, dst_name in CONTACT_SHEETS.items():
-        src = resolve_repo_path(src_rel)
-        dst = assets / dst_name
-        if src.exists():
-            shutil.copy2(src, dst)
-            copied.append(dst)
-        elif not dst.exists():
-            log(f"[benchmark] WARNING: missing contact sheet {src_rel}")
-    return copied
+def find_videos() -> list[str]:
+    root = resolve_repo_path(".")
+    videos = sorted(resolve_repo_path("data/raw_videos").rglob("*.mp4"))
+    videos += [p for run in REAL_RUNS for p in sorted(resolve_repo_path("runs").glob(f"{run}*/original.mp4"))]
+    return [p.relative_to(root).as_posix() for p in videos]
 
 
 def run_benchmark(
@@ -419,21 +416,19 @@ def run_benchmark(
     log=print,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
-    videos = sorted(
-        str(p.relative_to(resolve_repo_path(".")))
-        for p in resolve_repo_path("data/raw_videos").rglob("*.mp4")
-    )
+    workers = workers or max(1, min(6, (os.cpu_count() or 2) // 2))
+    videos = find_videos()
     log(f"[benchmark] {len(videos)} videos + {len(TRACKS)} sim tracks with {workers} workers ...")
     os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "mpl"))
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as ex:
+    resolve_repo_path("docs/assets").mkdir(parents=True, exist_ok=True)
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=full_speed) as ex:
         sim_futs = [ex.submit(_sim_worker, (t, duration_sec, seed, config_path)) for t in TRACKS]
         vid_futs = [ex.submit(_video_worker, (v, config_path)) for v in videos]
         sims = [f.result() for f in sim_futs]
         vids = [f.result() for f in vid_futs]
 
     for v in vids:
-        log(f"  VIDEO {v['name']:16s} {v['polarity']:10s} fps={v['core_fps']:6.1f} valid={v['valid_pct']:5.1f}% "
+        log(f"  VIDEO {v['name']:16s} {v['mat']:6s} fps={v['core_fps']:6.1f} valid={v['valid_pct']:5.1f}% "
             f"|dW| mean={v['mean_abs_dwheel']:.2f} max={v['max_abs_dwheel']:.2f}")
     for s in sims:
         log(f"  SIM   {s['track']:8s} laps={s['laps']} viol={s['violations']} cte_rmse={s['cte_rmse_cm']:.2f}cm "
@@ -466,7 +461,6 @@ def run_benchmark(
     _plot_video_quality(vids, assets / "bench_video_quality.png")
     _plot_video_traces(vids, assets / "bench_video_wheel_traces.png")
     _plot_sim_traces(sims, assets / "bench_sim_traces.png")
-    copy_contact_sheets(log)
-    write_results_md(summary, resolve_repo_path("docs/RESULTS.md"))
+    update_results_md(summary, resolve_repo_path("docs/RESULTS.md"))
     log(f"[benchmark] Done in {summary['runtime_sec']:.1f}s -> {out} , docs/RESULTS.md")
     return summary

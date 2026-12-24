@@ -1,5 +1,5 @@
 """Autonomous driving control package."""
 
-from src.control.controller import AutonomousController, RacingController, build_controller
+from src.control.controller import RacingController, build_controller
 
-__all__ = ["AutonomousController", "RacingController", "build_controller"]
+__all__ = ["RacingController", "build_controller"]

@@ -44,6 +44,8 @@ from src.interfaces import CarActuator, ControlCommand, FramePacket, FrameSource
 
 logger = logging.getLogger(__name__)
 
+PULSE_MAX_SEC = 1.0     # calibration tests: longest run and
+PULSE_MAX_BYTE = 0xA0   # fastest throttle (25 % power), whatever the speed sliders say
 STOP_BURST_COUNT = 10
 STOP_BURST_DURATION_SEC = 0.5
 REVERSE_FLOOR_BYTE = 0x6C  # lowest byte the OPTIONAL lost-lane reverse recovery may ever send
@@ -321,6 +323,7 @@ class RCCarAdapter(CarActuator):
         self._watchdog_tripped = False
         self._pulse_kind = ""
         self._pulse_until = 0.0
+        self._pulse_cmd = (50.0, 0.0)    # what the running test shows: wheel %, motor power %
         self._packets_sent = 0
         self._sent_packet: bytes = b""   # bytes actually on the wire last
         self._sent_at: float = 0.0       # monotonic time of that send
@@ -360,7 +363,7 @@ class RCCarAdapter(CarActuator):
             if self._estop:
                 return
             if self._pulse_kind and now < self._pulse_until:
-                return  # Manual pulse test owns the actuator for its short duration
+                return  # a calibration test owns the actuator for its short duration
             c = command.clamped()
             if c.safety_stop:
                 c = ControlCommand(wheel=c.wheel, speed=0.0, safety_stop=True, reason=c.reason)
@@ -394,6 +397,10 @@ class RCCarAdapter(CarActuator):
                 return
             w = float(np.clip(float(wheel), 0.0, 100.0))
             s = float(np.clip(float(speed), 0.0, 100.0))
+            if self._pulse_kind and now < self._pulse_until:
+                if w == 50.0 and s == 0.0:
+                    return  # nobody drives: the calibration test runs to its end
+                self._pulse_kind = ""  # a driving key always wins
             steer_byte = wheel_to_steering_byte(w, self.cfg)
             # manual ``speed`` is motor power % (the manual slider), independent of the autonomous window
             stop = int(self.cfg.throttle_stop_byte)
@@ -424,6 +431,7 @@ class RCCarAdapter(CarActuator):
         with self._lock:
             self._last_cmd = ControlCommand(wheel=50.0, speed=0.0, safety_stop=True, reason="stop")
             self._packet = stop_packet(self.cfg)
+            self._pulse_kind = ""
             self._armed = False
             self._transmit_locked(self._packet)  # safety: always on the wire, even if unchanged
 
@@ -465,25 +473,39 @@ class RCCarAdapter(CarActuator):
             self._rebuild_auto_packet_locked()
 
     def pulse(self, kind: str, duration_sec: Optional[float] = None) -> bool:
-        """Short manual actuation test: 'left', 'right' (steer only) or 'forward' (gentle throttle)."""
+        """Calibration test, at most 1 s, then stop + centre: 'left' / 'right' = full lock without throttle,
+        'forward' = straight ahead at the slowest driving speed."""
         kind = kind.lower()
         if kind not in ("left", "right", "forward"):
             raise ValueError(f"Unknown pulse kind: {kind}")
         with self._lock:
             if self._estop:
                 return False
-            dur = float(self.cfg.pulse_test_duration_sec if duration_sec is None else duration_sec)
-            if kind == "left":
-                steer, thr = wheel_to_steering_byte(15.0, self.cfg), self.cfg.throttle_stop_byte
-            elif kind == "right":
-                steer, thr = wheel_to_steering_byte(85.0, self.cfg), self.cfg.throttle_stop_byte
-            else:
-                steer, thr = wheel_to_steering_byte(50.0, self.cfg), self.cfg.throttle_min_move_byte
+            dur = min(PULSE_MAX_SEC, float(self.cfg.pulse_test_duration_sec if duration_sec is None else duration_sec))
+            wheel = {"left": 0.0, "right": 100.0, "forward": 50.0}[kind]
+            thr = int(self.cfg.throttle_stop_byte)
+            if kind == "forward":
+                thr = max(thr, min(PULSE_MAX_BYTE, int(self.cfg.throttle_min_move_byte)))
+            steer = wheel_to_steering_byte(wheel, self.cfg)
+            self._pulse_cmd = (wheel, byte_to_power(thr, self.cfg))
             self._pulse_kind = kind
             self._pulse_until = time.monotonic() + dur
             self._packet = build_packet(steer, thr, self.cfg)
             self._transmit_locked(self._packet)
         return True
+
+    def pulse_command(self) -> Optional[tuple[float, float]]:
+        """(wheel %, motor power %) of the calibration test that is running now, else None."""
+        with self._lock:
+            return self._pulse_cmd if self._pulse_kind and time.monotonic() < self._pulse_until else None
+
+    def cancel_pulse(self) -> None:
+        """End a running calibration test now (stop + centre)."""
+        with self._lock:
+            if self._pulse_kind:
+                self._pulse_kind = ""
+                self._packet = stop_packet(self.cfg)
+                self._send_if_changed_locked()
 
     def status(self) -> AdapterStatus:
         with self._lock:

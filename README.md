@@ -17,22 +17,24 @@ A production-clean, real-time autonomous driving framework for mini Wi-Fi FPV RC
 
 ## Headline Results & Visual Proof
 
-| Domain / Metric | Measured Result | Assignment Target |
+| What | Measured | Assignment target |
 | :--- | :--- | :--- |
-| **Real FPV Videos (`8` classroom clips, both track styles)** | **106.2 – 183.6 FPS** core throughput, **99.7% – 100.0%** valid detection | ≥ 30 FPS real-time + yellow centerline |
-| **Closed-Loop 60 s Simulator Races (`oval`, `s_curve`, `hairpin`)** | **2 – 3 full laps** per 60 s (`175 – 197 FPS`), **1.6 – 2.7 cm** CTE RMSE | ≥ 1 lap in < 60 s |
-| **Out-of-Lane Violations (all 3 simulator tracks)** | **0 violations** (`100.0%` lane stay) | 0 lane departures |
-| **Automated Test Suite (`pytest -v`)** | **56 / 56 passing** (vision + latency, control, recorder + async pipeline, sim E2E, starter UDP protocol parity, MODE factory, web API + physical-car live feed) | Full verification |
+| **Real FPV videos** (car's own camera, white and pink mats) | ≥ 70 FPS with six videos at once, laptop on battery; a usable lane in 98.0-100 % of the frames | ≥ 30 FPS, yellow centreline |
+| **60 s simulator races** (5 tracks, camera only) | 2-4 laps on every track | ≥ 1 lap in < 60 s |
+| **Lane departures in those races** | **0** | 0 |
+| **Live loop, 25 s stress run** (720p camera, recording, phone view) | on mains power 4.95 ms vision on average (23 Dec, three runs: 4.75-5.28), 0 skipped frames; on battery 6.0-7.1 ms, 1 skipped frame in five runs; 3 files in sync | real time |
+| **Physical car** | full 60 s autonomous runs on 23 Dec 2026 (see [results](docs/RESULTS.md#the-physical-car)) | ≥ 1 lap |
+| **Test suite** (`pytest -v`) | 178 passed, 0 skipped | — |
 
-### Dual-Surface Visual Proof (12-Frame Evenly-Spaced Overlay Contact Sheets)
+**The physical car on the white mat** (12 evenly spaced overlay frames of one 60 s autonomous run):
 
-**1. Dark Printed Asphalt Mat (`2026110811251900.mp4` — white dashed centerline, red/white curbs & yellow tire barriers):**
-![Dark Printed Mat Contact Sheet](docs/assets/contact_sheet_dark_mat.png)
+![Overlay frames, physical car](docs/assets/contact_sheet_real_car.jpg)
 
-**2. White Marker Board (`Ex4_FPV/5.mp4` — black dashed centerline & solid black outer borders on glossy classroom floor):**
-![White Marker Board Contact Sheet](docs/assets/contact_sheet_white_board.png)
+**An FPV video of the course** (`data/raw_videos/8.mp4`):
 
-*(Full per-video tables, simulator CTE/lap telemetry charts, and bounded auto-tuner validation are in [`docs/RESULTS.md`](docs/RESULTS.md).)*
+![Overlay frames, FPV video](docs/assets/contact_sheet_fpv_video.jpg)
+
+*(Per-video tables, simulator charts, the tuner's results and the limits of the real car are in [`docs/RESULTS.md`](docs/RESULTS.md).)*
 
 ---
 
@@ -41,7 +43,7 @@ A production-clean, real-time autonomous driving framework for mini Wi-Fi FPV RC
 Given a live first-person-view (FPV) camera stream from a mini roof-mounted Wi-Fi RC car, drive **fully autonomously** (zero human-in-the-loop) to complete as many racing laps as possible in **60 seconds** without leaving the lane.
 
 - **Minimum Pass Gate:** Complete **≥ 1 full lap in < 60 seconds** with **0 lane departures**.
-- **Track Agnosticism:** Automatically adapts via RGB-chroma near-field polarity detection across completely different track surfaces (**dark printed asphalt mats with white dashed centerlines** and **white marker boards with black dashed centerlines**) without manual retuning.
+- **Any mat:** the detector votes on the mat from the first frames (**dark printed mat** with light lines, **white marker board** or **pink foam mat** with dark lines) and locks the vote once it has traced a lane. No retuning; the mat can also be set by hand.
 - **Control Convention (Hard Constraint):**
   - `wheel` ∈ `[0, 100]` (`50%` = straight forward, `< 50%` = steer left, `> 50%` = steer right; e.g., `55%` = slightly right).
   - `speed` ∈ `[0, 100]` (forward throttle only — **strictly no reverse**).
@@ -51,7 +53,11 @@ Given a live first-person-view (FPV) camera stream from a mini roof-mounted Wi-F
 
 ## System Architecture
 
-All three operating modes plug into the **exact same** `PolarityAdaptiveLaneDetector` (240×240 BEV IPM + barrier-bounded ego-corridor flood-fill + 10-window unified likelihood search + 3-state Huber-Kalman filter), `AutonomousController` (BEV Pure-Pursuit + PD damping + 1-Euro adaptive steering EMA + curvature speed adaptation), and `RaceRecorder` via clean abstract interfaces (`src/interfaces.py`):
+All modes run the **same** detector, driver, pipeline and recorder behind small abstract interfaces (`src/interfaces.py`). There is no second driver to choose.
+
+- **`CorridorLaneDetector`** (`src/vision/corridor_tracker.py`): works in the camera image, on a 320 px wide band below the horizon. It extracts thin lines, classifies them as dashes or solid borders, and traces left border, dashes and right border together from the bumper upwards. It reports the lane centre beside the car and further ahead, where the traced path ends, and an early corner cue from a border that turns sideways.
+- **`RacingController`** (`src/control/controller.py`): steers to the middle of the lane (progressive P, zoned I, limited D), brakes before a bend and holds full lock through a corner. Built for a loop delay of about 0.25 s.
+- The physical car has its own preset (`live_*` values in `src/config.py`), because its camera, delay and turning circle differ from the simulator's car.
 
 ```mermaid
 flowchart LR
@@ -61,9 +67,9 @@ flowchart LR
         L["Live RC Car\n(Threaded Latest-Frame RTSP)"]
     end
 
-    subgraph Core["Unified Real-Time Autonomy Core (100+ FPS)"]
-        LD["BEV Polarity-Adaptive\nLaneDetector\n(Barrier Corridor + Sliding Window + Kalman)"]
-        CT["AutonomousController\n(Pure-Pursuit/PD Wheel 0-100%\n+ Curvature Speed 0-100%)"]
+    subgraph Core["One autonomy core (vision < 5 ms)"]
+        LD["CorridorLaneDetector\n(left border + dashes + right border,\nmat vote, corner cue)"]
+        CT["RacingController\n(wheel 0-100%, corner lock,\nforward-only speed 0-100%)"]
         OV["Overlay & RaceRecorder\n(Yellow Centerline + Live HUD)"]
     end
 
@@ -104,16 +110,16 @@ pip install -r requirements.txt
 ### 2. Preliminary Requirement 1 — Process a Real FPV Video
 Run the autonomous vision, yellow centerline overlay, and telemetry CSV recorder on any video in `data/raw_videos/`:
 ```bash
-python3 -m src.cli video --input data/raw_videos/2026110811251900.mp4
-# Or test on a White Marker Board track video:
-python3 -m src.cli video --input data/raw_videos/Ex4_FPV/5.mp4
+python3 -m src.cli video --input data/raw_videos/8.mp4
+# The mat is detected; it can also be given:
+python3 -m src.cli video --input data/raw_videos/8.mp4 --mat light
 ```
 Outputs are automatically saved to `runs/<timestamp>_video_<name>/` containing `original.mp4`, `overlay.mp4`, and `telemetry.csv`.
 
 ### 3. Preliminary Requirement 2 — Run a 1-Minute Autonomous Race in Simulation
 ```bash
 python3 -m src.cli sim --track config/tracks/oval.yaml --duration 60
-# Or verify all 3 tracks (oval, s_curve, hairpin) back-to-back:
+# Or every track in config/tracks/ back-to-back:
 python3 -m src.cli sim --all-tracks --duration 60
 ```
 
@@ -177,8 +183,10 @@ Scan the **ASCII QR code** printed in your terminal with any smartphone on the s
 | **FPV Simulation** | `python3 -m src.cli sim --track <track.yaml> --duration 60` | Runs the strict vision-only closed-loop controller inside the low-angle FPV 3D simulator, counting completed laps and lane violations. |
 | **Live RC Car** | `python3 -m src.cli live --real` *(or `--mock` offline)* | Connects to the physical car's RTSP stream (`172.16.11.1`) and UDP control port (`23458`) with a 20 Hz heartbeat, 0.5 s frame-stall watchdog, and auto-fallback to byte-level mock hardware when offline. |
 | **Web App** | `python3 -m src.cli web` | Starts the FastAPI mobile-first controller: autonomous Simulator / Video races, **physical-car live feed + manual drive** (Live RC Car only), race-day calibration, giant red E-STOP, and `.zip` bundle downloader (with terminal LAN URL + ASCII QR code). |
-| **Auto-Tuner** | `python3 -m src.cli tune` | Bounded two-stage coordinate search (`10–12` candidates screened across 3 tracks, top-1 validated on full 60 s races subject to 0 lane violations). Add `--apply` to persist improved gains. |
-| **Benchmark** | `python3 -m src.cli benchmark` | Evaluates FPS, latency, valid-detection %, steering smoothness, laps, and CTE across all 8 real videos and 3 simulator tracks, generating charts in `docs/assets/` and [`docs/RESULTS.md`](docs/RESULTS.md). |
+| **Auto-Tuner** | `python3 -m src.cli tune` | Tries a few steps on six `RacingController` gains in short races, then checks the best one against the current gains in full 60 s races; leaving the lane disqualifies. `--apply` writes an improvement to the config. The real car's `live_r_*` values are never touched. |
+| **Benchmark** | `python3 -m src.cli benchmark` | Speed, detection quality, laps and lane departures on the real FPV videos and all 5 simulator tracks. Writes the charts in `docs/assets/` and the tables in [`docs/RESULTS.md`](docs/RESULTS.md). |
+| **Real-Car Check** | `python3 -m src.benchmark.real_car_check [--real-course]` | The same driver against an emulated car with the real one's delay, turning circle, camera and throttle bytes. |
+| **Live Stress** | `python3 -m src.benchmark.live_stress --duration 25` | The whole live path with a 720p RTSP camera, recording and a phone watching: latency, skipped frames, file sync. |
 
 ---
 
@@ -186,9 +194,26 @@ Scan the **ASCII QR code** printed in your terminal with any smartphone on the s
 
 Every recorded run (Video, Simulation, Live Car, or Web App) creates a directory under `runs/` with three strictly frame-synchronized files:
 
-1. **`original.mp4`** — Raw unmodified FPV video encoded in QuickTime/browser-compatible H.264 (`avc1` with automatic `mp4v` fallback).
-2. **`overlay.mp4`** — Annotated FPV video with the **yellow centerline**, cyan barrier-bounded lane edges, orange lookahead target marker, confidence gauge, `Wheel: XX%` steering gauge, `Speed: XX%` bar, FPS, and lap/timer HUD.
+1. **`original.mp4`** — The camera frames without any overlay, H.264 (plays in phones and browsers).
+2. **`overlay.mp4`** — Annotated FPV video with the **yellow centerline**, cyan lane borders, orange look-ahead point, confidence gauge, `Wheel: XX%` steering gauge, `Speed: XX%` bar, FPS, and lap/timer HUD.
 3. **`telemetry.csv`** — Exact schema `time,frame,wheel,speed`, containing **1 row per video frame** at the exact source frame rate (zero dropped or misaligned frames).
+
+---
+
+## Assignment Checklist
+
+| # | Assignment item | Where |
+| ---: | :--- | :--- |
+| 1 | Repository, problem and scope | this file |
+| 2 | Requirements | [`docs/SRS.md`](docs/SRS.md) |
+| 3 | Review of simulators | [`docs/SIMULATION_REVIEW.md`](docs/SIMULATION_REVIEW.md) |
+| 4, 5 | FPV simulation and one control loop | `src/sim/`, `src/pipeline.py`, `python3 -m src.cli sim --all-tracks` |
+| 6 | Real FPV video with yellow centreline, wheel and speed | `python3 -m src.cli video --input data/raw_videos/8.mp4` |
+| 7 | Tuning and benchmark | [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
+| 8 | Testing strategy | [`docs/TESTING_STRATEGY.md`](docs/TESTING_STRATEGY.md) |
+| 9 | Recorded races (three files, original FPS) | [Mandatory Race Recording Bundle](#mandatory-race-recording-bundle) |
+| 10 | Class demo and phone app | [`docs/DEMO_GUIDE.md`](docs/DEMO_GUIDE.md) |
+| 11 | Results and conclusions | [`docs/RESULTS.md`](docs/RESULTS.md) |
 
 ---
 

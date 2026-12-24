@@ -1,5 +1,5 @@
 name: "oval"
-description: "Classic high-speed indoor racing oval on a dark printed race mat with curbs and checkered start/finish."
+description: "High-speed indoor racing oval on a dark printed race mat with curbs and checkered start/finish."
 theme: "dark_mat"              # "dark_mat" | "white_board"
 lane_width_m: 0.28
 pixels_per_meter: 280

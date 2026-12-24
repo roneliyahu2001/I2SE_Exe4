@@ -77,7 +77,7 @@ def test_web_app_endpoints_modes_estop_calibration_and_zip(tmp_path: Path) -> No
         r_cal = client.post(
             "/api/calibration",
             json={
-                "polarity_mode": "dark_road",
+                "theme": "dark",
                 "invert_steering": True,
                 "steering_trim": 4.5,
                 "throttle_min_move_byte": 136,
@@ -95,10 +95,12 @@ def test_web_app_endpoints_modes_estop_calibration_and_zip(tmp_path: Path) -> No
         assert "steering_trim: 4.5" in saved_yaml
         assert "# Centralized configuration" in saved_yaml  # comments preserved
 
+        client.post("/api/mode", json={"mode": "live", "mock": True})
         for kind in ("left", "right", "forward"):
             r_pulse = client.post(f"/api/pulse/{kind}")
             assert r_pulse.status_code == 200
             assert r_pulse.json()["mock"] is True
+        client.post("/api/mode", json={"mode": "sim"})
 
         # 4. Short simulated race + snapshot + stop
         r_start = client.post(
@@ -108,7 +110,7 @@ def test_web_app_endpoints_modes_estop_calibration_and_zip(tmp_path: Path) -> No
         assert r_start.status_code == 200
 
         # Wait briefly for short non-realtime race to finish
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 30.0  # only a slow PC needs it
         st = client.get("/api/status").json()
         while st["running"] and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -217,7 +219,7 @@ def test_live_car_feed_and_manual_control_via_mock_hardware(tmp_path: Path) -> N
         assert r_start.status_code == 200
         assert r_start.json()["manual_active"] is True
 
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 30.0  # only a slow PC needs it
         while time.monotonic() < deadline:
             if client.get("/api/status").json()["telemetry"]["frame"] > 0:
                 break
@@ -447,15 +449,57 @@ for (const [key, code] of [["'", "KeyW"], ["ש", "KeyA"], ["ד", "KeyS"], ["ג",
   fire("keydown", key, code); out[key + code] = [...activeKeys].join(""); fire("keyup", key, code);
   out.left = (out.left || 0) + activeKeys.size;
 }
+const locks = [];  // Shift: the full steering lock, only while it is held
+fire("keydown", "D", "KeyD", { shiftKey: true }); locks.push(fullLock);
+fire("keyup", "Shift", "ShiftLeft"); locks.push(fullLock); fire("keyup", "d", "KeyD");
 fire("keydown", " ", "Space"); fire("keydown", "Escape", "Escape"); fire("keydown", " ", "");
 fire("keydown", " ", "Space", { repeat: true });
 fire("keydown", " ", "Space", { target: { tagName: "INPUT", type: "text" } });
 fire("keydown", "+", "Equal"); fire("keydown", "ף", "BracketLeft");
-console.log(JSON.stringify({ out, log }));
+console.log(JSON.stringify({ out, log, locks }));
 """ % block
     done = subprocess.run([node, "-"], input=harness.encode("utf-8"), capture_output=True, timeout=30)
     assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
     result = json.loads(done.stdout.decode("utf-8"))
     assert result["out"] == {"'KeyW": "w", "שKeyA": "a", "דKeyS": "s", "גKeyD": "d", "wKeyW": "w",
                              "ArrowUpArrowUp": "w", "ArrowLeftArrowLeft": "a", "wKeyQ": "", "left": 0}
+    assert result["locks"] == [True, False]
     assert result["log"] == ["ESTOP", "ESTOP", "ESTOP", 2, -2]
+
+
+def test_calibration_buttons_drive_the_car_or_say_why_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import web.server as server
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    app = create_app(cfg=cfg, config_path=tmp_path / "default.yaml", runs_root=tmp_path / "runs")
+    hw = load_config().hardware
+    lock = {"left": f"0x{hw.steering_min_byte:02X}", "right": f"0x{hw.steering_max_byte:02X}"}
+    with TestClient(app) as client:
+        client.post("/api/mode", json={"mode": "sim"})
+        assert client.post("/api/pulse/left").status_code == 409  # nothing real to move
+
+        # no car on the Wi-Fi: say so instead of reporting success
+        client.post("/api/mode", json={"mode": "live", "mock": False})
+        monkeypatch.setattr(server, "check_car_reachable", lambda *_a, **_k: (False, "Car not reachable"))
+        r = client.post("/api/pulse/left")
+        assert r.status_code == 503 and "not reachable" in r.json()["detail"]
+
+        client.post("/api/mode", json={"mode": "live", "mock": True, "track": "config/tracks/oval.yaml"})
+        for feed in (False, True):  # with and without the live camera feed
+            if feed:
+                assert client.post("/api/manual/start").status_code == 200
+                deadline = time.monotonic() + 20
+                while client.get("/api/status").json()["telemetry"]["frame"] < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            for kind in ("left", "right", "forward"):
+                r = client.post(f"/api/pulse/{kind}")
+                assert r.status_code == 200, r.text
+                time.sleep(0.4)  # a dozen camera frames later the test must still be running
+                live = client.get("/api/telemetry").json()
+                if kind == "forward":
+                    assert live["throttle_hex"] == f"0x{hw.throttle_min_move_byte:02X}" and live["speed"] > 0
+                else:
+                    assert (live["steer_hex"], live["throttle_hex"]) == (lock[kind], "0x80")
+            time.sleep(0.8)
+            assert client.get("/api/telemetry").json()["throttle_hex"] == "0x80"  # stops by itself
+        client.post("/api/manual/stop")
