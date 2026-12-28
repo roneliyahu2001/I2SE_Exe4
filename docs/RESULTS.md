@@ -144,6 +144,8 @@ back by itself. Laps of the other runs are counted from the wheel pattern, which
 3. **Recordings were the best tool.** A replay shows what the driver would do on a frame, but not where the car would then
    be: the first sharp-turn fix passed on recordings, in the simulator and on the emulated car, and failed on the mat. Only a drive proves a change.
 4. **What is left is mechanical.** The turning circle, above all to the left, sets which corners the car can take.
+5. **The steering range belongs to the course.** Few sharp turns: a narrower one such as 64/192 (4 clean laps on the white board). Tight U-turns: 40/216. Wider is not better: at 0/255 the car weaved.
+   The two ranges were not compared on the same course with the present version.
 
 ## Live path under load
 

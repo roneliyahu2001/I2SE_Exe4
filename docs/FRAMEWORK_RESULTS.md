@@ -213,6 +213,9 @@ records everything. The same code drives the simulator, analyses videos and driv
 3. **Simulation is for finding mistakes, the mat is for proof.** One corner rule passed on every recording and in the simulator, and failed on the real mat.
 4. **Recording everything paid off.** Each improvement began with a recording of a failure, replayed frame by frame.
 5. **The rest is mechanics.** The turning circle limits the difficult course more than the software does.
+6. **Fit the steering range to the course.** A wide range makes tight U-turns possible, but every correction gets stronger too: at 0/255 the car weaved. The filmed white board race was driven
+   with 64/192, the difficult pink mat with 40/216. For a course with few sharp turns we therefore recommend the narrower range
+   ([how to set it](DEMO_GUIDE.md#3-30-second-race-day-calibration--pulse-test-checklist)).
 
 **Limits**
 
