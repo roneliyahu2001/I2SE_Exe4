@@ -10,6 +10,7 @@ import asyncio
 import io
 import re
 import socket
+import sys
 import threading
 import time
 import zipfile
@@ -1152,16 +1153,25 @@ def create_app(
 # ----------------------------------------------------------------------
 
 
+def routed_ip() -> Optional[str]:
+    """This computer's address on the Wi-Fi, or None without a network (no packets are actually sent)."""
+    for target in ("10.255.255.255", "172.16.11.1"):  # any network with a router; the car's own Wi-Fi has none
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((target, 1))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith(("127.", "0.")):
+                    return ip
+        except OSError:
+            pass
+    return None
+
+
 def detect_lan_ip() -> str:
-    """Best-effort LAN IP detection (no packets are actually sent)."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("10.255.255.255", 1))
-            ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
-    except OSError:
-        pass
+    """Best-effort LAN IP detection."""
+    ip = routed_ip()
+    if ip:
+        return ip
     try:
         ip = socket.gethostbyname(socket.gethostname())
         if ip and not ip.startswith("127."):
@@ -1175,7 +1185,7 @@ def ascii_qr(text: str) -> str:
     try:
         import qrcode
 
-        qr = qrcode.QRCode(border=1)
+        qr = qrcode.QRCode(border=4)  # phones need the empty margin of 4
         qr.add_data(text)
         qr.make(fit=True)
         out = io.StringIO()
@@ -1185,17 +1195,67 @@ def ascii_qr(text: str) -> str:
         return f"(install 'qrcode' for a scannable QR) {text}\n"
 
 
-def run_server(cfg: Optional[AppConfig] = None, host: Optional[str] = None, port: Optional[int] = None) -> None:
+CAR_NET = "172.16.11."
+
+
+def print_phone_link(ip: str, port: int) -> None:
+    if ip.startswith(CAR_NET):
+        print("  The laptop is on the car's Wi-Fi, which accepts one device only. To use a phone, stop the app and start it with:")
+        print("      python -m src.cli web --hotspot\n", flush=True)
+        return
+    url = f"http://{ip}:{port}"
+    print(f"  Open on your phone (same Wi-Fi): {url}\n")
+    print(ascii_qr(url), flush=True)
+
+
+def watch_phone_link(port: int, shown: Optional[str], stop: threading.Event, every: float = 2.0) -> None:
+    """Print the link and QR code again whenever the Wi-Fi, and with it the address, has changed."""
+    while not stop.wait(every):
+        ip = routed_ip()
+        if ip and ip != shown:
+            shown = ip
+            print("\n=== The Wi-Fi has changed: use this new QR code ===", flush=True)
+            print_phone_link(ip, port)
+
+
+def print_hotspot(port: int) -> bool:
+    """Open the laptop's own Wi-Fi for the phone. True if this call switched it on."""
+    from web.hotspot import HOTSPOT_IP, start_hotspot, wait_for_address, wifi_qr_text
+
+    print("  Opening a Wi-Fi network for the phone ...", flush=True)
+    spot = start_hotspot()
+    if not spot.get("ok"):
+        print(f"  Could not open it: {spot.get('error')}")
+        print("  Connect the laptop to the car's Wi-Fi first, or switch on Mobile hotspot in the Windows settings.\n", flush=True)
+        return False
+    if not wait_for_address():
+        print("  The network is open but has no address yet; the link below may need a few more seconds.")
+    print(f"\n  STEP 1 - scan to join the laptop's Wi-Fi: {spot['ssid']}   password: {spot['password']}\n")
+    print(ascii_qr(wifi_qr_text(spot["ssid"], spot["password"])))
+    url = f"http://{HOTSPOT_IP}:{port}"
+    print(f"  STEP 2 - then scan to open the app: {url}   (stay connected if the phone says 'no internet')\n")
+    print(ascii_qr(url), flush=True)
+    return bool(spot.get("started"))
+
+
+def run_server(cfg: Optional[AppConfig] = None, host: Optional[str] = None, port: Optional[int] = None, hotspot: bool = False) -> None:
     import uvicorn
 
     cfg = cfg or load_config()
     host = host or cfg.web.host
     port = int(port or cfg.web.port)
-    url = f"http://{detect_lan_ip()}:{port}"
+    ip = routed_ip()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # the QR blocks must never stop the start
     print("\n=== Ex4 Amazing Race — Smartphone Race Control ===")
-    print(f"  Open on your phone (same Wi-Fi): {url}")
-    print(f"  Local: http://127.0.0.1:{port}\n")
-    print(ascii_qr(url))
+    print(f"  Local: http://127.0.0.1:{port}")
+    opened = False
+    if hotspot:
+        opened = print_hotspot(port)
+    elif ip:
+        print_phone_link(ip, port)
+    else:
+        print("  No Wi-Fi yet: the QR code for the phone appears here once it is connected.\n")
     print("  Press Ctrl+C to stop (car is stopped, streams closed, exits in ~1-2 s).\n")
     boost_process()
     app = create_app(cfg)
@@ -1209,5 +1269,18 @@ def run_server(cfg: Optional[AppConfig] = None, host: Optional[str] = None, port
             session.request_shutdown()
             super().handle_exit(sig, frame)
 
+        async def shutdown(self, sockets: Any = None) -> None:
+            await super().shutdown(sockets)  # the car is stopped in here, first of all
+            if opened:
+                from web.hotspot import stop_hotspot
+
+                await run_in_threadpool(stop_hotspot)
+
     config = uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=2)
-    _Server(config).run()
+    stop = threading.Event()
+    if not hotspot:
+        threading.Thread(target=watch_phone_link, args=(port, ip, stop), name="phone-link", daemon=True).start()
+    try:
+        _Server(config).run()
+    finally:
+        stop.set()

@@ -303,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_web = sub.add_parser("web", help="Launch KISS smartphone web app with LAN URL + ASCII QR code")
     p_web.add_argument("--host", type=str, default=None, help="Bind host (default from config: 0.0.0.0)")
     p_web.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8000)")
+    p_web.add_argument("--hotspot", action="store_true",
+                       help="Open the laptop's own Wi-Fi for the phone (the car's Wi-Fi accepts one device only; Windows)")
 
     # tune subcommand (Phase 5)
     p_tune = sub.add_parser("tune", help="Run bounded closed-loop controller auto-tuner in simulation")
@@ -448,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "web":
         from web.server import run_server
 
-        run_server(cfg=cfg, host=args.host, port=args.port)
+        run_server(cfg=cfg, host=args.host, port=args.port, hotspot=args.hotspot)
         return 0
 
     if args.command == "tune":

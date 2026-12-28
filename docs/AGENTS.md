@@ -1055,3 +1055,14 @@ Benchmark: 0 violations on 5 tracks. `live_stress`: 0 skipped frames, but **the 
 192847 filmed from above: 18.5, 18.2, 18.5 s; the middle of the car crosses the outer line once per lap (1.8 cm at most). **Open:** the four departures of 192623 have not been analysed.
 
 **Pitfalls.** Do not widen 40/216 without lowering the gain by the same factor. The turning circle is still wider than the hairpins' centre line, so touching the outer line there remains possible.
+
+---
+
+## 22. Phone and Real Car Together (28 Dec 2026): web app only
+
+**Symptom.** The QR code did not open the app on a phone. **Causes:** the address was read once, at the start, even without Wi-Fi; and the car's Wi-Fi accepts one device only, so the phone cannot join the laptop there.
+
+**Changes.** `web/server.py`: `routed_ip`, `watch_phone_link` (prints a new QR code when the address changes), `print_hotspot`. `web/hotspot.py`: switches Windows Mobile Hotspot on and off (`python -m src.cli web --hotspot`), address `192.168.137.1`.
+Nothing that sees or drives was changed. The web app is the recommended way to use the project.
+
+**Pitfalls.** The hotspot is stopped in `_Server.shutdown`, after the car; code after `run()` is not reached on every way out. If the hotspot was already on, it is left on. The password is printed in the terminal only: never log or record it.

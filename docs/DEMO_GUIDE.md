@@ -8,7 +8,7 @@ A step-by-step **under-5-minute** checklist for setting up, calibrating, racing,
 
 1. **Power on the Mini Wi-Fi FPV RC Car** and place it **wheels-off-ground** (on a small box/stand or held gently) during initial power-up.
 2. **Connect the Laptop to the Car Wi-Fi AP** (default car IP: `172.16.11.1`, RTSP: `rtsp://172.16.11.1/live/ch00_1`, UDP port: `23458`).
-   - *Tip (Smartphone Access):* Connect your smartphone to the **same Wi-Fi network** as the laptop (either the car's Wi-Fi AP if it allows 2 clients, or your laptop's Internet Sharing / local hotspot if bridging). You can also open `http://127.0.0.1:8000` directly on the laptop browser at any time.
+   - *Smartphone:* do **not** connect it to the car's Wi-Fi, which accepts one device only. It gets its own network in step 2.
 3. **Verify Real Hardware Mode:** In `config/default.yaml`, `mock_mode` defaults to `true` for safe offline testing. For the physical car:
    - Either uncheck **"Mock hardware"** in the smartphone Web UI under **Live RC Car**, **or**
    - Run via CLI with `--real`: `python3 -m src.cli live --real --duration 60`.
@@ -17,17 +17,21 @@ A step-by-step **under-5-minute** checklist for setting up, calibrating, racing,
 
 ## 2. Launch the Smartphone Race-Control App (15 seconds)
 
-From the repository root on the laptop:
+**The web app is the recommended way to run the demo.** From the repository root on the laptop, which is already on the car's Wi-Fi:
 
 ```bash
 # Windows (PowerShell)
-.venv\Scripts\python.exe -m src.cli web
-# macOS / Linux
+.venv\Scripts\python.exe -m src.cli web --hotspot
+# macOS / Linux: no --hotspot; use the browser on the laptop
 source .venv/bin/activate && python3 -m src.cli web
 ```
 
-- The terminal prints the detected **LAN URL** (e.g., `http://192.168.x.x:8000`) and a scannable **ASCII QR code**.
-- Scan the QR code with your phone camera to open **Ex4 Race Control** (zero app install, mobile-first dark UI with a giant red **E-STOP** button at thumb height).
+1. Scan the **first QR code** with the phone: it joins the laptop's own Wi-Fi. If it says "no internet", stay connected. Do this within about 5 minutes, since Windows may switch off an unused hotspot.
+2. Scan the **second QR code** (`http://192.168.137.1:8000`): it opens **Ex4 Race Control** (zero app install, mobile-first dark UI with a giant red **E-STOP** button at thumb height).
+3. `Ctrl+C` on the laptop stops the car, ends the app and switches the hotspot off.
+
+- **Without the car** (simulator, videos): leave out `--hotspot`, put laptop and phone on the same Wi-Fi and scan the one QR code.
+- **Without a phone:** open `http://127.0.0.1:8000` on the laptop.
 
 ---
 
@@ -107,6 +111,8 @@ This needs neither the car nor its Wi-Fi. A video from above does not work: the 
 | Symptom | Cause | Immediate Fix |
 | :--- | :--- | :--- |
 | `[live] Car not reachable... Falling back to MOCK` | Laptop Wi-Fi disconnected from car AP (`172.16.11.1`) | Reconnect laptop Wi-Fi to the car's network; verify `ping 172.16.11.1`. |
+| The phone cannot open the page | It is not on the laptop's Wi-Fi, or an old QR code was scanned | Real car: start with `--hotspot` and scan both codes, the first one first. Otherwise: same Wi-Fi for both, mobile data and VPN off, scan the last code printed. |
+| `Could not open it` after `--hotspot` | Windows refused the hotspot | Connect the laptop to the car's Wi-Fi and start again, or switch on *Mobile hotspot* in the Windows settings. Fallback: `http://127.0.0.1:8000` on the laptop. |
 | Car turns right when lane curves left | Servo mounted the other way round on that car unit | Check **`Invert steering`** in Calibration → **`💾 Save Config`**. |
 | Car stops suddenly mid-run (`watchdog=TRIPPED`) | Wi-Fi RTSP video stalled for `> 0.5 s` (safety watchdog worked as designed) | Move laptop closer to track center for stronger Wi-Fi RSSI, then restart race. |
 | `Start Race` button disabled | **`E-STOP`** latch is active from previous stop | Tap **`Clear`** on the red `E-STOP LATCHED` banner. |
