@@ -79,6 +79,7 @@ So 50 % is straight, below 50 % is left and 55 % is slightly right, as in the as
 - **Slew limit:** 600 % per second normally, 2000 % per second in a corner. A single wrong frame cannot throw the wheel over.
 - **Corner lock:** when the lane ahead reaches a corner, the wheel goes to full lock and stays there until the lane ahead is straight again. A small car with a
   wide turning circle has no better line through a hairpin. Following the error alone would open the wheel half way round.
+  A doubtful sighting does not end the lock, and a corner cue waits while the inner border still runs beside the car.
 
 ## 4. Speed
 

@@ -2,7 +2,7 @@
 
 Tables and details. The two races on video, their analysis and the conclusions are in [`FRAMEWORK_RESULTS.md`](FRAMEWORK_RESULTS.md).
 
-State of 24 December 2026. The simulator and video tables are written by `python -m src.cli benchmark`; everything outside the two
+State of 28 December 2026. The simulator and video tables are written by `python -m src.cli benchmark`; everything outside the two
 markers is written by hand.
 
 ## The physical car
@@ -30,7 +30,8 @@ measured [from above](BENCHMARK.md#4-the-real-car-laps-from-above-topdownpy).
 Earlier on 24 December (18:22), with the steering limits widened to 48/208 and speed bytes `0x92`-`0x93`, the car drove the **sharp** pink mat (recording 182218, 110 s): one lap
 was clean, the others left the mat at the same hairpin. After the change described below the car drove 7 laps in a row (recording 210751).
 
-The four runs of 23 December were driven with the version of commit `8841794`, recording 210751 with the final one. On easy corners both behave almost
+The four runs of 23 December were driven with the version of commit `8841794`, recording 210751 with that of 24 December (`ace069b`). On 28 December one bug was
+fixed; see [below](#u-turns-on-the-class-mat-one-bug-fix-28-december). On easy corners both behave almost
 exactly alike (see below).
 
 ### Sharp turns: what was tried, and what stayed
@@ -54,7 +55,7 @@ Frames at full lock when each driver gets the same recorded signals:
 | 214223 | 963 | 86 | 333 | 86 |
 | 214321 | 2498 | 794 | 1171 | 798 |
 
-All columns use the present detector, which finds the mat more reliably. Over all 13 recordings (15 873 frames) the wheel differs from `8841794` by more than 3 % on
+"Now" is the version of 24 December, and all columns use its detector, which finds the mat more reliably. Over all 13 recordings (15 873 frames) the wheel differs from `8841794` by more than 3 % on
 38 frames.
 
 | Place | `8841794` | First fix | Now |
@@ -90,6 +91,39 @@ borders of a lane straight ahead. The wheel opened to 30-60 %, or even pointed t
 
 (The 12 cm row was driven with a third rule that was removed afterwards. Without it: 4 of 12 in shorter runs, which is no real difference.) Before the change the 12 cm car made
 0 of 8 runs clean and left the mat 1.4 times per lap. At 11 cm the old version was clean in all 4 runs tried too: there the wider lock does most of the work.
+
+### U-turns on the class mat: one bug fix (28 December)
+
+On 27 and 28 December the car drove another pink mat, in class, and kept leaving it in the U-turns. The recordings showed a bug: **a small black mark beside the right U-turn passed for a dash
+of the centre line.** The detector then took the lane's outer border for the inner one, the lane jumped to the other side, and the wheel turned left in the middle of a right turn.
+
+**The fix:** in a bend the outer border can no longer become the inner one from one frame to the next, unless two dashes confirm it. Three small adjustments came with it: a gentler gain
+(58 instead of 75) so that the car does not weave, a corner cue waits while the inner border still runs beside the car, and a doubtful sighting neither ends a corner nor starts the opposite one.
+The driving logic, the steering limits (40/216), the speeds and the trim are the same.
+
+| Recording | Frames steered the wrong way in a U-turn, before | After |
+| :--- | ---: | ---: |
+| 20261228_141833 | 7 | **0** |
+| 20261228_141958 | 5 | **0** |
+| 20261228_175434 | 6 | **0** |
+| 20261224_210751 (filmed race) | 9 | 10 |
+
+(Both versions replayed on the same pictures.)
+
+**On the car, 28 December, with the fix:**
+
+| Recording | Course | Length | Result |
+| :--- | :--- | ---: | :--- |
+| 192341 | pink mat | 60 s | 4 laps, no stop |
+| 192505 | white board | 71 s | 47 s without a stop |
+| 192623 | white board | 89 s | **left the board four times** |
+| 192800 | pink mat | 25 s | no stop |
+| 192847 | pink mat | 90 s | left the mat once after 13 s, then 74 s without a stop |
+| 200126 | pink mat | 90 s | 5 laps, no stop; 130 camera frames skipped, most of them within one second |
+| 201615 | white board | 60 s | 4 laps, no stop |
+
+Run 192847 was filmed from above: three laps in 18.5, 18.2 and 18.5 s. In each lap the middle of the car crosses the outer line once in a U-turn, by at most 1.8 cm and for at most 1.1 s, and it comes
+back by itself. Laps of the other runs are counted from the wheel pattern, which does not show whether the car stayed inside the lane.
 
 ### Limits of this car
 
@@ -132,16 +166,20 @@ border flags cost 0.06 ms per frame. Race on mains power.
 Final version on mains power, 25 December, two runs: **5.04 and 5.19 ms** on average (P95 8.4 and 8.7), 0 skipped frames, three files of equal length. That is just above our own goal of 5 ms;
 a camera frame arrives every 40 ms.
 
+With the bug fix, 28 December, other programs open: **5.4-6.3 ms**, 0 skipped frames, files equal in length. The version before it, run in turn with it, needed the same (5.82 and 5.83 ms against 5.78 and
+5.94 ms), so the fix costs no time. The goal of 5 ms was not met in these runs.
+
 ## Emulated real car
 
 | Check | Clean runs |
 | :--- | ---: |
 | Measured car on `pink_course` and `pink_loop`, delay 6 and 8 frames, 5 random seeds, 45 s, bytes 148-153 | **20 of 20** |
-| `real_car_check --real-course` | **2 of 2** |
+| `real_car_check --real-course` | **4 of 4** |
 | `real_car_check --delays 0 6 8` (generic car, 3 tracks x 2 mats) | **17 of 18** |
 | Simulator car, 3 tracks x 3 mats, delay 1 and 7 frames, 40 s | **18 of 18** |
 
-Clean means: never off the lane and never standing still for more than 1.5 s. The two `real_car_check` rows were repeated with the final version and the steering limits 40/216.
+Clean means: never off the lane and never standing still for more than 1.5 s. The two `real_car_check` rows were repeated with the present version (28 December) and the steering limits 40/216,
+as was the last row; the first row is from 24 December.
 
 **The one miss** is the `hairpin` track on the dark mat without any delay, which no real car has. The corner is tight enough for chance to matter, so it was driven again with four random starts each:
 without delay 3 of 4 runs were clean (2 of 4 with the old limits 64/192), with a delay of 6 frames 4 of 4, with 8 frames 3 of 4.

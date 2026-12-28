@@ -91,6 +91,7 @@ flowchart LR
 | 23 Dec | white board and pink mat | full lock through corners, at least 0.48 s; steering trim -5 |
 | 23 Dec, late | six runs with a new corner rule | locking at the first sight of a corner is too early: rule removed |
 | 24 Dec | the difficult pink mat | keep the lock while only the outer border is in view; wider steering limits (40/216) |
+| 27-28 Dec | another pink mat, in class | a black mark beside a U-turn was taken for a dash: bug fixed; gentler gain (58 instead of 75) against weaving |
 
 Values set by hand on race day: the motor power window (white board 14-20 %, pink mat 13-15 %) and the steering trim (-5 on both).
 

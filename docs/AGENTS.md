@@ -987,7 +987,7 @@ straight ahead between them, so the lock ended.
 
 ## 20. Submission State (24 Dec 2026, evening): driven on the car
 
-**The driver is frozen.** Commit `ace069b` drove the difficult pink mat; nothing in `src/` that drives, and no value in `config/`, has been changed since. Do not touch it without a new drive.
+**Superseded on 28 Dec by one bug fix, see section 21.** Until then the driver was frozen: commit `ace069b` drove the difficult pink mat; nothing in `src/` that drives, and no value in `config/`, has been changed since. Do not touch it without a new drive.
 
 | Race | Laps (from above) | Lap times (s) | Settings |
 | :--- | ---: | :--- | :--- |
@@ -1010,7 +1010,7 @@ Benchmark: 0 times off the lane on 5 tracks. `git diff ace069b -- src config car
 
 ---
 
-## 21. Weaving and Hairpins (28 Dec 2026, branch `nisuy`): not driven on the car yet
+## 21. Weaving and Hairpins (28 Dec 2026): bug fix, driven on the car
 
 **Symptom.** Runs `20261228_141833`, `_141958`, `_175434`: the car weaves on straights and meets the hairpins at a random angle; it leaves the mat at the right hairpin.
 
@@ -1050,5 +1050,8 @@ A replay cannot reach zero: the camera itself swings in these pictures. Whether 
 
 **Verified:** 365 tests pass. `real_car_check` 17/18 (miss: `hairpin`, dark mat, delay 0, as in section 20), `--real-course` 4/4 (two seeds). 3 x 3 matrix, lag 1 and 7: 18/18, 0 violations, 2-3 laps each.
 Benchmark: 0 violations on 5 tracks. `live_stress`: 0 skipped frames, but **the 5 ms goal is not met**: 5.4-6.3 ms with other programs open. `300a1da` run in turn with it: 5.82 / 5.83 ms against 5.78 / 5.94 ms, so the change itself costs nothing measurable.
+
+**On the car, 28 Dec (class mats):** pink 192341 60 s, 192800 25 s and 200126 90 s without a stop; pink 192847 off once at 13 s, then 74 s; white board 192505 47 s, 192623 off four times, 201615 60 s without a stop.
+192847 filmed from above: 18.5, 18.2, 18.5 s; the middle of the car crosses the outer line once per lap (1.8 cm at most). **Open:** the four departures of 192623 have not been analysed.
 
 **Pitfalls.** Do not widen 40/216 without lowering the gain by the same factor. The turning circle is still wider than the hairpins' centre line, so touching the outer line there remains possible.

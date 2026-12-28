@@ -60,6 +60,11 @@ A 70 × 100 cm foam mat with two tight U-turns and a left bend between them. Mot
 
 The car kept going after the video ended. Its steering pattern repeats for **7 laps in a row** in the 131 seconds of this recording.
 
+### After these races: one bug fix
+
+Both races were driven before 28 December. On that day a bug was fixed that showed up in the U-turns of another pink mat, in class ([section 4.4](#44-from-the-first-run-to-this-one),
+[details](RESULTS.md#u-turns-on-the-class-mat-one-bug-fix-28-december)). The driving logic is the same, so the analysis below still describes how the car drives.
+
 ## 3. How the laps were measured
 
 The car sees only the lane in front of it, so it cannot count laps; its overlay always says `Laps: 0`. They were measured from outside, with
@@ -123,11 +128,13 @@ The reason is mechanical. At full lock the car needs a circle of about 22 cm (es
 | 23 Dec | **4 laps on the white board** | full lock through corners, calm steering on straights |
 | 23 Dec, late | worse on every course | a corner rule that locked the wheel too early; removed the next day |
 | 24 Dec, 18:22 | difficult course: one clean lap, then off at the same U-turn | wheel kept locked while the corner's outer border fills the picture; wider steering limits (40/216) |
-| 24 Dec, 21:07 | **difficult course: 3 laps on video, 7 in a row in the recording** | none, this is the final version |
+| 24 Dec, 21:07 | **difficult course: 3 laps on video, 7 in a row in the recording** | none |
+| 28 Dec, class | another pink mat: left the mat in the U-turns | **bug fix:** a black mark beside the lane was taken for a dash and turned the wheel the wrong way; steering a little gentler |
+| 28 Dec, 20:01 | same class: 90 s on a pink mat and 60 s on a white board without a stop | none, this is the present version |
 
 ## 5. All recorded races
 
-Every run is in [`runs/`](../runs/README.md): **127 recordings**, among them all races of the real car. Each folder has the files the assignment asks for:
+Every run is in [`runs/`](../runs/README.md): **183 recordings**, among them all races of the real car. Each folder has the files the assignment asks for:
 
 | File | Content |
 | :--- | :--- |
@@ -135,7 +142,7 @@ Every run is in [`runs/`](../runs/README.md): **127 recordings**, among them all
 | `overlay.mp4` | the same frames with lane centre, wheel and speed |
 | `telemetry.csv` | `time,frame,wheel,speed`, one row per video frame |
 
-In all 127 recordings the two videos have the same number of frames, and the CSV has one row for each of them.
+In all 183 recordings the two videos have the same number of frames, and the CSV has one row for each of them.
 
 Races of the real car with at least two laps in a row:
 
@@ -153,15 +160,19 @@ Races of the real car with at least two laps in a row:
 | `20261224_222307` | pink, difficult | 48 s | 2 | wheel pattern |
 | `20261224_222640` | pink, difficult | 99 s | 4 | wheel pattern |
 | `20261224_222849` | pink, difficult | 93 s | 3 | wheel pattern |
+| `20261228_192341` | pink, class | 60 s | 4 | wheel pattern |
+| `20261228_192847` | pink, class | 90 s | 3 | video from above (not in the repository) |
+| `20261228_200126` | pink, class | 90 s | 5 | wheel pattern |
+| `20261228_201615` | white board, class | 60 s | 4 | wheel pattern |
 
 *Wheel pattern:* every lap has the same order of turns, so the wheel commands repeat. This counts laps, but **it does not show whether the car stayed inside the lane**. For that only
-the two filmed races are evidence.
+the filmed races are evidence. The four runs of 28 December were driven with the present version.
 
 The runs that failed are included on purpose. They are where the improvements came from.
 
 ## 6. Simulator races
 
-Six recorded races of 60 s, driven from the simulated camera image alone, with the final version (`runs/20261224_2351*_sim_*`):
+Six recorded races of 60 s, driven from the simulated camera image alone, on 24 December (`runs/20261224_2351*_sim_*`):
 
 | Track | Laps | Times off the lane | Mean / worst distance to the centre (cm) | Half lane (cm) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -173,6 +184,8 @@ Six recorded races of 60 s, driven from the simulated camera image alone, with t
 | `pink_hairpins` | 3 | 0 | 2.9 / 10.1 | 16.5 |
 
 (Mean: root mean square.) At its worst moment the car was only 0.7 cm from the edge of the lane on `hairpin`, the same kind of corner that is hard for the real car.
+
+The six races were repeated with the present version on 28 December, with the same laps, 0 times off the lane and the same distances to the centre.
 
 ## 7. Class demo
 
@@ -203,8 +216,8 @@ records everything. The same code drives the simulator, analyses videos and driv
 
 **Limits**
 
-- The outer line is still touched in one corner of the difficult course.
-- The lane is judged from two filmed races. The other recordings have no view from above.
+- The outer line is still touched in one corner of the difficult course, and crossed for up to about a second in the U-turns of the class mat.
+- The lane is judged from the filmed races. The other recordings have no view from above.
 - On a bare floor without a track the detector can see a lane that is not there. Put the car on the mat before Start.
 - The laptop should be on mains power. On battery the vision time grows.
 
