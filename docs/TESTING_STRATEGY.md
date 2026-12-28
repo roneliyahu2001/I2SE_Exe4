@@ -32,7 +32,7 @@ flowchart TB
 | `test_simulator_e2e.py` | 60 s races on `oval`, `s_curve` and `hairpin`: at least one lap, 0 departures |
 | `test_edge_cases.py` | Extreme situations, see section 3 |
 | `test_video_upload.py` | Uploading a video in the web app: listed, replayed and recorded frame by frame; broken, empty, too large and wrongly named files |
-| `test_web_api.py` | Modes, calibration and saving, pulses, race start and stop, streams, manual drive, E-STOP latch, ZIP download |
+| `test_web_api.py` | Modes, calibration and saving, pulses, race start and stop, streams, manual drive, E-STOP latch, ZIP download; QR code after a Wi-Fi change, the laptop's own Wi-Fi for the phone |
 
 Real frames and signals live in `tests/data/`. They are small, so the tests need no recording from `runs/`.
 

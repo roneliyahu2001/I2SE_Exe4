@@ -52,7 +52,7 @@ the lane was taken for a dash of the centre line, and the wheel turned the wrong
 | **Simulator races**, 60 s, 6 tracks, camera only | 2-4 laps on every track, **0** times off the lane | ≥ 1 lap, stay in the lane |
 | **Real FPV videos** | a usable lane in 98-100 % of the frames, at least 59 FPS with five videos at once | yellow centre line in real time |
 | **During the two races** | 5-6 ms vision per frame, 0 skipped camera frames | real time |
-| **Tests** (`pytest`) | 365 passed | — |
+| **Tests** (`pytest`) | 367 passed | — |
 
 The laps were measured in the videos from above ([how](docs/FRAMEWORK_RESULTS.md#3-how-the-laps-were-measured)). More tables and the limits of the car: [`docs/RESULTS.md`](docs/RESULTS.md).
 
@@ -173,7 +173,7 @@ cp .env.example .env
      python3 car_control/beginner_car_control.py
      # or: python3 -m src.cli manual
      ```
-  3. Launch autonomous driving on the real car:
+  3. Launch autonomous driving on the real car. **The most convenient way is the [web app](#5-use-the-web-app-recommended).** From the terminal:
      ```bash
      # Linux / macOS:
      MODE=REAL_CAR python3 -m src.cli run --duration 60
@@ -190,12 +190,37 @@ cp .env.example .env
   </tr>
 </table>
 
-### 5. Launch the Smartphone App (Local Wi-Fi + ASCII QR Code)
+### 5. Use the Web App (Recommended)
+
+**We recommend driving everything from the web app.** It is the most convenient way: every mode, the live picture with the overlay, calibration, the E-STOP and the recordings are on one page, and nothing has to be typed after the start.
+
+**A. Real car, controlled from a phone (Windows)**
+
+The car's Wi-Fi accepts **one device only**, and that is the laptop. With `--hotspot` the laptop stays on the car's Wi-Fi and opens a second Wi-Fi network of its own for the phone.
+
+1. Switch on the car and connect the **laptop** to the car's Wi-Fi (`WL_FPV_CAR_...`). Do not connect the phone to it.
+2. Start the app on the laptop:
+   ```bash
+   python -m src.cli web --hotspot
+   ```
+3. Scan the **first QR code** with the phone: it joins the laptop's Wi-Fi. If the phone says "no internet", stay connected.
+4. Scan the **second QR code**: it opens the app (`http://192.168.137.1:8000`).
+5. In the app choose **Live RC Car**, make sure *Mock hardware* is off, tap **Start Live Feed** and check the yellow line, then tap **Start Autonomous Race**. The red **E-STOP** stops the car at any time.
+6. To finish, press `Ctrl+C` on the laptop. The car is stopped and the laptop's Wi-Fi network is switched off.
+
+Join within about 5 minutes: Windows may switch off a hotspot that nobody uses. The name and password are those of *Mobile hotspot* in the Windows settings.
+
+**B. Real car, controlled from the laptop (any system)**
+
+Connect the laptop to the car's Wi-Fi, run `python3 -m src.cli web` and open `http://127.0.0.1:8000` in the laptop's browser. Then continue with step 5.
+
+**C. Simulator and videos, without the car**
+
+Connect laptop and phone to the same Wi-Fi, run the command below and scan the QR code. If the Wi-Fi changes, the app prints a new code; always scan the last one.
 ```bash
 python3 -m src.cli web
 # Starts in Simulation by default; set MODE=REAL_CAR to start directly in Live Car mode
 ```
-Scan the **ASCII QR code** printed in your terminal with any smartphone on the same Wi-Fi network to view the live FPV overlay, switch between `Video Replay` / `FPV Simulator` / `Live RC Car`, run race-day steering/throttle pulse tests, trigger the giant red **E-STOP**, or download recorded race `.zip` bundles in one tap.
 
 **Your own video:** select **Video Replay** → **⬆ Upload your own video** → **Start Autonomous Race**. Any video from the car's camera works (MP4, MOV, AVI, MKV or WebM, up to 500 MB). The lane centre, wheel and speed are
 drawn over it, and with *Record bundle* on, the three files are saved. Three recorded races are in the list too, so this mode works right after cloning.
@@ -213,7 +238,8 @@ drawn over it, and with *Record bundle* on, the three files are saved. Three rec
 | **Video Replay** | `python3 -m src.cli video --input <path.mp4>` | Runs real-time lane detection, control calculation, yellow centerline HUD, and synchronized bundle recording on recorded FPV footage. Add `--batch` to process all videos in `data/raw_videos/`. In the web app you can also upload a video. |
 | **FPV Simulation** | `python3 -m src.cli sim --track <track.yaml> --duration 60` | Runs the strict vision-only closed-loop controller inside the low-angle FPV 3D simulator, counting completed laps and lane violations. |
 | **Live RC Car** | `python3 -m src.cli live --real` *(or `--mock` offline)* | Connects to the physical car's RTSP stream (`172.16.11.1`) and UDP control port (`23458`) with a 20 Hz heartbeat, 0.5 s frame-stall watchdog, and auto-fallback to byte-level mock hardware when offline. |
-| **Web App** | `python3 -m src.cli web` | Starts the FastAPI mobile-first controller: autonomous Simulator / Video races, **physical-car live feed + manual drive** (Live RC Car only), race-day calibration, giant red E-STOP, and `.zip` bundle downloader (with terminal LAN URL + ASCII QR code). |
+| **Web App (recommended)** | `python3 -m src.cli web` | Starts the FastAPI mobile-first controller: autonomous Simulator / Video races, **physical-car live feed + manual drive** (Live RC Car only), race-day calibration, giant red E-STOP, and `.zip` bundle downloader (with terminal LAN URL + ASCII QR code). [Steps](#5-use-the-web-app-recommended) |
+| **Web App: phone + real car** | `python -m src.cli web --hotspot` | The same app when the laptop is on the car's Wi-Fi, which accepts one device only: opens the laptop's own Wi-Fi for the phone and prints two QR codes, first to join it, then to open the app (Windows). |
 | **Auto-Tuner** | `python3 -m src.cli tune` | Tries a few steps on six `RacingController` gains in short races, then checks the best one against the current gains in full 60 s races; leaving the lane disqualifies. `--apply` writes an improvement to the config. The real car's `live_r_*` values are never touched. |
 | **Benchmark** | `python3 -m src.cli benchmark` | Speed, detection quality, laps and lane departures on the real FPV videos and 5 simulator tracks. Writes the charts in `docs/assets/` and the tables in [`docs/RESULTS.md`](docs/RESULTS.md). |
 | **Real-Car Check** | `python3 -m src.benchmark.real_car_check [--real-course]` | The same driver against an emulated car with the real one's delay, turning circle, camera and throttle bytes. |

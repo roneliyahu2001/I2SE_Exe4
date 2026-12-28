@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from src.config import DEFAULT_CONFIG_PATH, load_config
 from src.interfaces import ControlCommand, FramePacket, LaneDetection
 from src.recording.overlay_and_recorder import RaceRecorder, render_hud_overlay
-from web.server import ascii_qr, create_app, detect_lan_ip
+from web.server import ascii_qr, create_app, detect_lan_ip, watch_phone_link
 
 import numpy as np
 import pytest
@@ -34,6 +34,40 @@ def _seed_dummy_bundle(runs_dir: Path, name: str = "20261210_120000_test_run") -
         rec.write(pkt, overlay, cmd)
     rec.close()
     return bundle_dir
+
+
+def test_new_qr_code_when_the_wifi_connects_after_the_start(monkeypatch, capsys) -> None:
+    class Ticks:
+        left = 5
+
+        def wait(self, _seconds: float) -> bool:
+            self.left -= 1
+            return self.left < 0
+
+    answers = iter([None, "10.0.0.8", "10.0.0.8", None, "192.168.1.7"])
+    monkeypatch.setattr("web.server.routed_ip", lambda: next(answers))
+    watch_phone_link(8000, None, Ticks())
+    out = capsys.readouterr().out
+    assert out.count("http://10.0.0.8:8000") == 1 and out.count("http://192.168.1.7:8000") == 1
+
+
+def test_phone_joins_the_laptops_own_wifi(monkeypatch, capsys) -> None:
+    """The car's Wi-Fi accepts one device only, so the phone gets a network of its own."""
+    from web import hotspot
+    from web.server import print_hotspot, print_phone_link
+
+    monkeypatch.setattr(hotspot, "start_hotspot", lambda: {"ok": True, "started": True, "ssid": "My;Net", "password": "a:b"})
+    monkeypatch.setattr(hotspot, "wait_for_address", lambda: True)
+    assert print_hotspot(8000) is True
+    assert "http://192.168.137.1:8000" in capsys.readouterr().out
+    assert hotspot.wifi_qr_text("My;Net", "a:b") == "WIFI:T:WPA;S:My\\;Net;P:a\\:b;;"
+
+    monkeypatch.setattr(hotspot, "start_hotspot", lambda: {"ok": False, "error": "no network"})
+    assert print_hotspot(8000) is False and "no network" in capsys.readouterr().out  # the app starts all the same
+
+    print_phone_link("172.16.11.5", 8000)
+    out = capsys.readouterr().out
+    assert "--hotspot" in out and "http://172.16.11.5" not in out
 
 
 def test_lan_ip_and_ascii_qr_helpers() -> None:

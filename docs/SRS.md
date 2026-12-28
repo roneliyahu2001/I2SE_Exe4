@@ -56,6 +56,7 @@ The software MUST execute one unified control loop across three interchangeable 
 - **FR-WEB-02 (Live Monitoring & Mode Control):** Display the live FPV + overlay stream, live Wheel/Speed gauges, lap timer, mode switcher (`Video` / `Simulation` / `Live RC Car`), Start/Stop controls, and one-tap ZIP download of race bundles.
 - **FR-WEB-04 (Own Videos):** In Video Replay the user can upload an FPV video (MP4, MOV, AVI, MKV or WebM, up to 500 MB) and see it with the overlay. Files that cannot be played are refused with a clear message, existing videos are never overwritten, and uploading is blocked while a race runs.
 - **FR-WEB-03 (Race-Day Calibration Panel):** Expose the track mat, `invert_steering`, `steering_trim`, the autonomous speed window (throttle bytes) and short safe pulse-test buttons (pulse left / pulse right / gentle forward) for rapid 30-second trackside calibration.
+- **FR-WEB-05 (Phone Beside the Car's Wi-Fi):** The car's Wi-Fi accepts one device only. With `--hotspot` the laptop stays on it and opens its own Wi-Fi for the phone, with one QR code to join and one to open the app (Windows). Without Wi-Fi at the start, or after a change, the QR code is printed again.
 
 ---
 
