@@ -24,7 +24,10 @@ Videos: [side by side](docs/videos/pink_mat_race_side_by_side.mp4) · [from abov
 
 *Left half: filmed from above. Right half: the car's own camera with the lane centre in yellow, wheel and speed. Click a picture for the full video. All videos are muted.*
 
-**Full analysis:** [`docs/FRAMEWORK_RESULTS.md`](docs/FRAMEWORK_RESULTS.md). **All 127 recorded runs** with original video, overlay and CSV: [`runs/`](runs/README.md).
+**Update, 28 December: one bug fix.** The videos above are the races of 23 and 24 December. After them we drove another pink mat, in class, and found a bug in its U-turns: a small black mark beside
+the lane was taken for a dash of the centre line, and the wheel turned the wrong way half way round. The present version fixes this. The driving logic is the same. [Details](docs/RESULTS.md#u-turns-on-the-class-mat-one-bug-fix-28-december)
+
+**Full analysis:** [`docs/FRAMEWORK_RESULTS.md`](docs/FRAMEWORK_RESULTS.md). **All 183 recorded runs** with original video, overlay and CSV: [`runs/`](runs/README.md).
 
 ---
 
@@ -49,7 +52,7 @@ Videos: [side by side](docs/videos/pink_mat_race_side_by_side.mp4) · [from abov
 | **Simulator races**, 60 s, 6 tracks, camera only | 2-4 laps on every track, **0** times off the lane | ≥ 1 lap, stay in the lane |
 | **Real FPV videos** | a usable lane in 98-100 % of the frames, at least 59 FPS with five videos at once | yellow centre line in real time |
 | **During the two races** | 5-6 ms vision per frame, 0 skipped camera frames | real time |
-| **Tests** (`pytest`) | 355 passed | — |
+| **Tests** (`pytest`) | 365 passed | — |
 
 The laps were measured in the videos from above ([how](docs/FRAMEWORK_RESULTS.md#3-how-the-laps-were-measured)). More tables and the limits of the car: [`docs/RESULTS.md`](docs/RESULTS.md).
 

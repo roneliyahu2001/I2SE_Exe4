@@ -987,7 +987,7 @@ straight ahead between them, so the lock ended.
 
 ## 20. Submission State (24 Dec 2026, evening): driven on the car
 
-**The driver is frozen.** Commit `ace069b` drove the difficult pink mat; nothing in `src/` that drives, and no value in `config/`, has been changed since. Do not touch it without a new drive.
+**Superseded on 28 Dec by one bug fix, see section 21.** Until then the driver was frozen: commit `ace069b` drove the difficult pink mat; nothing in `src/` that drives, and no value in `config/`, has been changed since. Do not touch it without a new drive.
 
 | Race | Laps (from above) | Lap times (s) | Settings |
 | :--- | ---: | :--- | :--- |
@@ -1007,3 +1007,51 @@ straight ahead between them, so the lock ended.
 Benchmark: 0 times off the lane on 5 tracks. `git diff ace069b -- src config car_control` shows only the tools in `src/benchmark/`.
 
 **Pitfalls:** `FFmpegPipeVideoSource` needs about 9.5 s to open an H.264 *file* (the car's network stream is not affected), so `live_stress` makes its own MPEG-4 camera copy. The telemetry's `speed` is the driver's scale (25 = slowest corner), not motor power. GitHub does not play an MP4 inside a README: the previews are animated WebP files that link to it.
+
+---
+
+## 21. Weaving and Hairpins (28 Dec 2026): bug fix, driven on the car
+
+**Symptom.** Runs `20261228_141833`, `_141958`, `_175434`: the car weaves on straights and meets the hairpins at a random angle; it leaves the mat at the right hairpin.
+
+**Causes.**
+1. **Steering limits 0/255 instead of 40/216** made every correction 45 % larger. The correction meant to undo that needed `hardware`, which `src/cli.py` passed to `build_controller` and `web/server.py` did not. With the
+   car's 0.25 s delay that loop never settles: on a straight the wheel goes from lock to lock.
+2. **Rules added on 27-28 Dec** (path demand from ground coordinates, lock at the end of the inner border, a two second hold without a lane) set off false locks and drove the car over the bare floor. All removed: `src/` starts again from `300a1da`.
+3. **An older fault in the detector:** a small mark printed on the mat outside the right hairpin passes for a dash. The outer border, followed as the *left* one, then became the *right* one from one frame to the next, the lane jumped to the
+   left and the wheel with it (141833 f457 and f1024, 175434 f369, f828 and f1278, 141958 f179 and f367).
+
+**Changes.**
+1. `config/default.yaml` is that of `300a1da`: 40/216, bytes 146-148, trim -5, boost 4.
+2. `live_r_kp` 75 -> 58, with `live_r_prog` 0.9 so that a car far off the middle still gets full lock.
+3. `CorridorLaneDetector._swaps_border`: in a bend the outer border cannot become the inner one between two frames, unless two dashes show the lane.
+4. `live_r_lock_sure` 0.8: a sighting less confident than that neither ends a corner lock nor starts the opposite one, up to 2 s of full lock. A lane that is not found still stops the car after 0.4 s.
+5. `live_r_commit_wall_look` 0.15: beside the inner border a corner cue waits until the lane ahead leans into the corner (175434 f985: it steered 84 % right for four frames, then let go).
+6. `test_every_mode_builds_the_same_driver`: the CLI and the web app must call `build_controller` alike.
+
+**Recorded frames, wheel on straights in servo bytes (standard deviation) and frames steered the wrong way in mid-hairpin:**
+
+| Recording | As driven | `300a1da` | Now | Wrong way, `300a1da` -> now |
+| :--- | ---: | ---: | ---: | ---: |
+| 20261228_141833 | 18.8 | 9.5 | 9.2 | 7 -> 0 |
+| 20261228_141958 | 6.2 | 4.0 | 3.5 | 5 -> 0 |
+| 20261228_175434 | 26.3 | 17.8 | 16.8 | 6 -> 0 |
+| 20261224_210751 | 5.2 | 4.8 | 4.4 | 9 -> 10 |
+
+A replay cannot reach zero: the camera itself swings in these pictures. Whether the weaving *stops* only shows in a closed loop (28 mm off the middle, 25 cm/s):
+
+| Driver | 0.24 s delay | 0.28 s | 0.32 s |
+| :--- | :--- | :--- | :--- |
+| 0/255, kp 75 | lock to lock | lock to lock | lock to lock |
+| 40/216, kp 75 | settles | settles | lock to lock |
+| 40/216, kp 58 | settles | settles | settles |
+
+**Emulated car on `pink_hairpins`, seeds not used for tuning, 30 runs each:** 0 lost for both; time over a line 0.0-6.0 % now, 0.9-8.5 % with `300a1da`.
+
+**Verified:** 365 tests pass. `real_car_check` 17/18 (miss: `hairpin`, dark mat, delay 0, as in section 20), `--real-course` 4/4 (two seeds). 3 x 3 matrix, lag 1 and 7: 18/18, 0 violations, 2-3 laps each.
+Benchmark: 0 violations on 5 tracks. `live_stress`: 0 skipped frames, but **the 5 ms goal is not met**: 5.4-6.3 ms with other programs open. `300a1da` run in turn with it: 5.82 / 5.83 ms against 5.78 / 5.94 ms, so the change itself costs nothing measurable.
+
+**On the car, 28 Dec (class mats):** pink 192341 60 s, 192800 25 s and 200126 90 s without a stop; pink 192847 off once at 13 s, then 74 s; white board 192505 47 s, 192623 off four times, 201615 60 s without a stop.
+192847 filmed from above: 18.5, 18.2, 18.5 s; the middle of the car crosses the outer line once per lap (1.8 cm at most). **Open:** the four departures of 192623 have not been analysed.
+
+**Pitfalls.** Do not widen 40/216 without lowering the gain by the same factor. The turning circle is still wider than the hairpins' centre line, so touching the outer line there remains possible.

@@ -45,8 +45,17 @@ Before placing the car on the live track, open the **Mode** card → select **Li
 
 **Measuring the turning circle:** in manual drive hold **Shift** with `A` / `D`. Without Shift the keys stop at 88 % wheel, about three quarters of the lock.
 
+**Steering range by course:**
+
+| Course | `steering_min_byte` / `steering_max_byte` | Why |
+| :--- | :--- | :--- |
+| Few sharp turns | **64/192** | gentler corrections; circle about 27 cm across. Used in the filmed white board race |
+| Tight U-turns | **40/216** (saved default) | circle about 22 cm (estimate). Used in the filmed pink mat race |
+
+If the car runs wide in a corner at 64/192, go to 48/208 and then 40/216. Try the range on the course before the race.
+
 **Sharp mat: a tighter circle first.** The turning circle is set by `steering_min_byte` / `steering_max_byte` in `config/default.yaml` (restart the web app after a change). The saved default is **40/216**: about 22 cm across to the right (estimate). The three laps on the pink mat were driven with it. At 48/208 it was about 24 cm; the sharp mat's tightest hairpin needs 23 cm or less.
-   - Still too wide: change both limits by the same amount, next step 32/224.
+   - Still too wide: change both limits by the same amount, next step 32/224. Do not go to 0/255: the car then weaves on straights.
    - Tap `Test Left` / `Test Right`, then measure the circle with **Shift** + `D`. Aim for **22 cm**.
    - *The servo buzzes at full lock, or the circle does not get smaller:* go back one step. The servo is at its stop.
    - Drive the sharp mat at **13-15 %**. In the emulator 148-151 lost the last corner in 3 of 12 runs.

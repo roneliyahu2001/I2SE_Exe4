@@ -9,7 +9,9 @@ Each folder holds:
 - `telemetry.csv`: `time,frame,wheel,speed`, one row per video frame
 - `diagnostics.csv` (most runs of the real car): times and detector state per frame
 
-**Laps** are full laps in a row, counted from the repeating wheel pattern; two races were also filmed from above. `-` means not counted, usually a short test or a run that left the mat.
+**Laps** are full laps in a row, counted from the repeating wheel pattern; three races were also filmed from above. `-` means not counted, usually a short test or a run that left the mat.
+
+**26 to 28 December** are tests on the mats in class, with several steering limits and trial versions of the driver. The present version drove the runs from `20261228_192341` on.
 
 **About the files:** the videos of 13 to 21 December were compressed again to save space; their frames and frame rate are unchanged. Runs of the real car on 14 December are stored with 30 FPS; the camera delivers 25, so their times are probably too short.
 
@@ -174,3 +176,79 @@ Each folder holds:
 | [`20261224_235128_sim_pink_course_pink_mat`](20261224_235128_sim_pink_course_pink_mat/) | simulator, pink_course_pink_mat | 60 | 1800 | - |
 | [`20261224_235130_sim_pink_loop_pink_mat`](20261224_235130_sim_pink_loop_pink_mat/) | simulator, pink_loop_pink_mat | 60 | 1800 | - |
 | [`20261224_235131_sim_pink_hairpins_pink_mat`](20261224_235131_sim_pink_hairpins_pink_mat/) | simulator, pink_hairpins_pink_mat | 60 | 1800 | - |
+
+## 25 December 2026
+
+| Run | What | Length (s) | Frames | Laps |
+| :--- | :--- | ---: | ---: | ---: |
+| [`20261225_011150_web_live_car`](20261225_011150_web_live_car/) | real car | 51 | 1268 | - |
+| [`20261225_011256_web_live_car`](20261225_011256_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261225_011409_web_live_car`](20261225_011409_web_live_car/) | real car | 5 | 127 | - |
+| [`20261225_011434_web_live_car`](20261225_011434_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261225_011628_web_live_car`](20261225_011628_web_live_car/) | real car | 31 | 768 | - |
+| [`20261225_011712_web_live_car`](20261225_011712_web_live_car/) | real car | 33 | 834 | - |
+| [`20261225_011753_web_live_car`](20261225_011753_web_live_car/) | real car | 54 | 1343 | - |
+| [`20261225_012248_web_live_car`](20261225_012248_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261225_012454_web_live_car`](20261225_012454_web_live_car/) | real car | 41 | 1018 | - |
+| [`20261225_012544_web_live_car`](20261225_012544_web_live_car/) | real car | 60 | 1494 | - |
+
+## 26 December 2026
+
+| Run | What | Length (s) | Frames | Laps |
+| :--- | :--- | ---: | ---: | ---: |
+| [`20261226_224727_web_live_car`](20261226_224727_web_live_car/) | real car | 57 | 1433 | - |
+| [`20261226_224927_web_live_car`](20261226_224927_web_live_car/) | real car | 25 | 617 | - |
+
+## 27 December 2026
+
+| Run | What | Length (s) | Frames | Laps |
+| :--- | :--- | ---: | ---: | ---: |
+| [`20261227_153800_web_live_car`](20261227_153800_web_live_car/) | real car | 41 | 1026 | - |
+| [`20261227_153856_web_live_car`](20261227_153856_web_live_car/) | real car | 32 | 801 | - |
+| [`20261227_153944_web_live_car`](20261227_153944_web_live_car/) | real car | 51 | 1280 | - |
+| [`20261227_154105_web_live_car`](20261227_154105_web_live_car/) | real car | 18 | 455 | - |
+| [`20261227_154307_web_live_car`](20261227_154307_web_live_car/) | real car | 38 | 961 | - |
+| [`20261227_154442_web_live_car`](20261227_154442_web_live_car/) | real car | 37 | 928 | - |
+| [`20261227_154732_web_live_car`](20261227_154732_web_live_car/) | real car | 18 | 448 | - |
+| [`20261227_154820_web_live_car`](20261227_154820_web_live_car/) | real car | 60 | 1499 | - |
+| [`20261227_154938_web_live_car`](20261227_154938_web_live_car/) | real car | 24 | 608 | - |
+| [`20261227_155805_web_live_car`](20261227_155805_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261227_155917_web_live_car`](20261227_155917_web_live_car/) | real car | 58 | 1451 | - |
+| [`20261227_162713_web_live_car`](20261227_162713_web_live_car/) | real car | 25 | 629 | - |
+| [`20261227_162833_web_live_car`](20261227_162833_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261227_163005_web_live_car`](20261227_163005_web_live_car/) | real car | 27 | 686 | - |
+| [`20261227_163114_web_live_car`](20261227_163114_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261227_163237_web_live_car`](20261227_163237_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261227_163538_web_live_car`](20261227_163538_web_live_car/) | real car | 50 | 1249 | - |
+| [`20261227_163642_web_live_car`](20261227_163642_web_live_car/) | real car | 60 | 1500 | - |
+| [`20261227_163830_web_live_car`](20261227_163830_web_live_car/) | real car | 18 | 456 | - |
+| [`20261227_163900_web_live_car`](20261227_163900_web_live_car/) | real car | 20 | 507 | - |
+| [`20261227_163931_web_live_car`](20261227_163931_web_live_car/) | real car | 60 | 1495 | - |
+| [`20261227_164050_web_live_car`](20261227_164050_web_live_car/) | real car | 23 | 567 | - |
+| [`20261227_164455_web_live_car`](20261227_164455_web_live_car/) | real car | 38 | 958 | - |
+| [`20261227_164548_web_live_car`](20261227_164548_web_live_car/) | real car | 16 | 413 | - |
+| [`20261227_165257_web_live_car`](20261227_165257_web_live_car/) | real car | 8 | 193 | - |
+| [`20261227_165445_web_live_car`](20261227_165445_web_live_car/) | real car | 25 | 628 | - |
+| [`20261227_165528_web_live_car`](20261227_165528_web_live_car/) | real car | 23 | 568 | - |
+| [`20261227_165742_web_live_car`](20261227_165742_web_live_car/) | real car | 33 | 836 | - |
+| [`20261227_165829_web_live_car`](20261227_165829_web_live_car/) | real car | 55 | 1387 | - |
+| [`20261227_171240_web_live_car`](20261227_171240_web_live_car/) | real car | 60 | 1498 | - |
+| [`20261227_171356_web_live_car`](20261227_171356_web_live_car/) | real car | 40 | 1000 | - |
+
+## 28 December 2026
+
+| Run | What | Length (s) | Frames | Laps |
+| :--- | :--- | ---: | ---: | ---: |
+| [`20261228_141833_web_live_car`](20261228_141833_web_live_car/) | real car | 60 | 1501 | - |
+| [`20261228_141958_web_live_car`](20261228_141958_web_live_car/) | real car | 18 | 454 | - |
+| [`20261228_175434_web_live_car`](20261228_175434_web_live_car/) | real car | 56 | 1396 | - |
+| [`20261228_192341_web_live_car`](20261228_192341_web_live_car/) | real car | 60 | 1500 | 4 |
+| [`20261228_192505_web_live_car`](20261228_192505_web_live_car/) | real car | 71 | 1785 | - |
+| [`20261228_192623_web_live_car`](20261228_192623_web_live_car/) | real car | 89 | 2228 | - |
+| [`20261228_192800_web_live_car`](20261228_192800_web_live_car/) | real car | 25 | 624 | - |
+| [`20261228_192847_web_live_car`](20261228_192847_web_live_car/) | real car | 90 | 2251 | 3 |
+| [`20261228_193727_web_sim_oval_dark_mat`](20261228_193727_web_sim_oval_dark_mat/) | simulator, oval_dark_mat | 4 | 132 | - |
+| [`20261228_193739_web_sim_oval_white_board`](20261228_193739_web_sim_oval_white_board/) | simulator, oval_white_board | 4 | 124 | - |
+| [`20261228_193812_web_video_20261223_191953_web_live_car`](20261228_193812_web_video_20261223_191953_web_live_car/) | video replay of 20261223_191953 | 65 | 1621 | - |
+| [`20261228_200126_web_live_car`](20261228_200126_web_live_car/) | real car | 90 | 2243 | 5 |
+| [`20261228_201615_web_live_car`](20261228_201615_web_live_car/) | real car | 60 | 1500 | 4 |

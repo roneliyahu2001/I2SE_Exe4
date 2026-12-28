@@ -158,6 +158,9 @@ class ControlConfig:
     r_lock_inside: float = 0.33          # share of an inside offset that counts as turn still to do
     r_apex_end: float = 0.0              # a path ending this far to a side can be a sharp apex (0 = rule off)
     r_lock_border_s: float = 0.0         # a way out of the corner seen without dashes must last this long (0 = off)
+    r_lock_sure: float = 0.0             # a sighting less confident than this does not end a corner lock (0 = off),
+    r_lock_sure_s: float = 2.0           # ... up to this full-lock time
+    r_commit_wall_look: float = -1.0     # beside the inner border commit only if the lane ahead leans this far in
     r_lock_facing_s: float = 0.0         # keep the lock at most this long while the car faces the outer border
     r_max_speed: float = 100.0
     r_min_speed: float = 25.0
@@ -178,7 +181,8 @@ class ControlConfig:
     # it. Checked on its recordings and on src/benchmark/real_car_check.py --real-course.
     live_r_max_speed: Optional[float] = None
     live_r_min_speed: Optional[float] = None
-    live_r_kp: Optional[float] = 75.0
+    live_r_kp: Optional[float] = 58.0             # with 40/216 steering bytes: higher weaves on straights (0.25 s delay)
+    live_r_prog: Optional[float] = 0.9            # far off the middle still full lock with that gain
     live_r_ki: Optional[float] = None
     live_r_straight_calm: Optional[float] = 0.2
     live_r_curve_gain: Optional[float] = None
@@ -189,6 +193,8 @@ class ControlConfig:
     live_r_int_bend: Optional[float] = 0.12
     live_r_lock_border_s: Optional[float] = 0.24
     live_r_lock_facing_s: Optional[float] = 1.0
+    live_r_lock_sure: Optional[float] = 0.8
+    live_r_commit_wall_look: Optional[float] = 0.15
     live_r_apex_end: Optional[float] = 0.85
     # OPTIONAL lost-lane reverse recovery. Keep OFF for official forward-only grading: with False the
     # autonomous throttle byte is never below 0x80.

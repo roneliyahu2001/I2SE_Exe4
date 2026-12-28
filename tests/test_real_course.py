@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -530,3 +531,22 @@ def test_track_with_drawn_borders_is_judged_by_those_borders() -> None:
     away = centre + 1.15 * (outer - centre)
     far = away[np.linalg.norm(outer - centre, axis=1) > 0.9 * np.linalg.norm(outer - centre, axis=1).max()]
     assert len(far) and not any(track.in_lane(float(x), float(y), 0.0) for x, y in far)
+
+
+def test_a_mark_beside_the_hairpin_does_not_turn_its_outer_border_into_the_inner_one() -> None:
+    """28 Dec 2026: a small mark on the mat outside the right hairpin passed for a dash, the outer (left) border
+    for the right one, and the car steered left in the middle of the turn."""
+    det = build_lane_detector(load_config().vision, live=True)
+    det._tracker = SimpleNamespace(geometry=CorridorGeometry.prior(4.0, -10.0))
+    rows = range(60, 30, -2)
+    det._outer_line = (1, np.array([(float(r), 200.0 - r) for r in reversed(rows)]))
+
+    def seen(shift: float, dashes: int) -> Trace:
+        return Trace([TraceRow(float(r), 40.0, right=200.0 - r + shift, right_kind=SOLID, right_label=1, dash=40.0,
+                               dash_kind=DASH, dash_label=2 + i % dashes) for i, r in enumerate(rows)])
+
+    assert det._swaps_border(seen(6.0, 1))        # the same line in the other role, one "dash"
+    assert not det._swaps_border(seen(6.0, 2))    # two dashes: the lane is back
+    assert not det._swaps_border(seen(150.0, 1))  # another line
+    det._outer_line = None
+    assert not det._swaps_border(seen(6.0, 1))

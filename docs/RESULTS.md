@@ -2,7 +2,7 @@
 
 Tables and details. The two races on video, their analysis and the conclusions are in [`FRAMEWORK_RESULTS.md`](FRAMEWORK_RESULTS.md).
 
-State of 24 December 2026. The simulator and video tables are written by `python -m src.cli benchmark`; everything outside the two
+State of 28 December 2026. The simulator and video tables are written by `python -m src.cli benchmark`; everything outside the two
 markers is written by hand.
 
 ## The physical car
@@ -30,7 +30,8 @@ measured [from above](BENCHMARK.md#4-the-real-car-laps-from-above-topdownpy).
 Earlier on 24 December (18:22), with the steering limits widened to 48/208 and speed bytes `0x92`-`0x93`, the car drove the **sharp** pink mat (recording 182218, 110 s): one lap
 was clean, the others left the mat at the same hairpin. After the change described below the car drove 7 laps in a row (recording 210751).
 
-The four runs of 23 December were driven with the version of commit `8841794`, recording 210751 with the final one. On easy corners both behave almost
+The four runs of 23 December were driven with the version of commit `8841794`, recording 210751 with that of 24 December (`ace069b`). On 28 December one bug was
+fixed; see [below](#u-turns-on-the-class-mat-one-bug-fix-28-december). On easy corners both behave almost
 exactly alike (see below).
 
 ### Sharp turns: what was tried, and what stayed
@@ -54,7 +55,7 @@ Frames at full lock when each driver gets the same recorded signals:
 | 214223 | 963 | 86 | 333 | 86 |
 | 214321 | 2498 | 794 | 1171 | 798 |
 
-All columns use the present detector, which finds the mat more reliably. Over all 13 recordings (15 873 frames) the wheel differs from `8841794` by more than 3 % on
+"Now" is the version of 24 December, and all columns use its detector, which finds the mat more reliably. Over all 13 recordings (15 873 frames) the wheel differs from `8841794` by more than 3 % on
 38 frames.
 
 | Place | `8841794` | First fix | Now |
@@ -91,6 +92,39 @@ borders of a lane straight ahead. The wheel opened to 30-60 %, or even pointed t
 (The 12 cm row was driven with a third rule that was removed afterwards. Without it: 4 of 12 in shorter runs, which is no real difference.) Before the change the 12 cm car made
 0 of 8 runs clean and left the mat 1.4 times per lap. At 11 cm the old version was clean in all 4 runs tried too: there the wider lock does most of the work.
 
+### U-turns on the class mat: one bug fix (28 December)
+
+On 27 and 28 December the car drove another pink mat, in class, and kept leaving it in the U-turns. The recordings showed a bug: **a small black mark beside the right U-turn passed for a dash
+of the centre line.** The detector then took the lane's outer border for the inner one, the lane jumped to the other side, and the wheel turned left in the middle of a right turn.
+
+**The fix:** in a bend the outer border can no longer become the inner one from one frame to the next, unless two dashes confirm it. Three small adjustments came with it: a gentler gain
+(58 instead of 75) so that the car does not weave, a corner cue waits while the inner border still runs beside the car, and a doubtful sighting neither ends a corner nor starts the opposite one.
+The driving logic, the steering limits (40/216), the speeds and the trim are the same.
+
+| Recording | Frames steered the wrong way in a U-turn, before | After |
+| :--- | ---: | ---: |
+| 20261228_141833 | 7 | **0** |
+| 20261228_141958 | 5 | **0** |
+| 20261228_175434 | 6 | **0** |
+| 20261224_210751 (filmed race) | 9 | 10 |
+
+(Both versions replayed on the same pictures.)
+
+**On the car, 28 December, with the fix:**
+
+| Recording | Course | Length | Result |
+| :--- | :--- | ---: | :--- |
+| 192341 | pink mat | 60 s | 4 laps, no stop |
+| 192505 | white board | 71 s | 47 s without a stop |
+| 192623 | white board | 89 s | **left the board four times** |
+| 192800 | pink mat | 25 s | no stop |
+| 192847 | pink mat | 90 s | left the mat once after 13 s, then 74 s without a stop |
+| 200126 | pink mat | 90 s | 5 laps, no stop; 130 camera frames skipped, most of them within one second |
+| 201615 | white board | 60 s | 4 laps, no stop |
+
+Run 192847 was filmed from above: three laps in 18.5, 18.2 and 18.5 s. In each lap the middle of the car crosses the outer line once in a U-turn, by at most 1.8 cm and for at most 1.1 s, and it comes
+back by itself. Laps of the other runs are counted from the wheel pattern, which does not show whether the car stayed inside the lane.
+
 ### Limits of this car
 
 - **Turning circle.** It depends on the steering limits in `config/default.yaml`. By hand at 64/192: about 27 cm across to the right. From above at 48/208: about 24 cm to the
@@ -110,6 +144,8 @@ borders of a lane straight ahead. The wheel opened to 30-60 %, or even pointed t
 3. **Recordings were the best tool.** A replay shows what the driver would do on a frame, but not where the car would then
    be: the first sharp-turn fix passed on recordings, in the simulator and on the emulated car, and failed on the mat. Only a drive proves a change.
 4. **What is left is mechanical.** The turning circle, above all to the left, sets which corners the car can take.
+5. **The steering range belongs to the course.** Few sharp turns: a narrower one such as 64/192 (4 clean laps on the white board). Tight U-turns: 40/216. Wider is not better: at 0/255 the car weaved.
+   The two ranges were not compared on the same course with the present version.
 
 ## Live path under load
 
@@ -132,16 +168,20 @@ border flags cost 0.06 ms per frame. Race on mains power.
 Final version on mains power, 25 December, two runs: **5.04 and 5.19 ms** on average (P95 8.4 and 8.7), 0 skipped frames, three files of equal length. That is just above our own goal of 5 ms;
 a camera frame arrives every 40 ms.
 
+With the bug fix, 28 December, other programs open: **5.4-6.3 ms**, 0 skipped frames, files equal in length. The version before it, run in turn with it, needed the same (5.82 and 5.83 ms against 5.78 and
+5.94 ms), so the fix costs no time. The goal of 5 ms was not met in these runs.
+
 ## Emulated real car
 
 | Check | Clean runs |
 | :--- | ---: |
 | Measured car on `pink_course` and `pink_loop`, delay 6 and 8 frames, 5 random seeds, 45 s, bytes 148-153 | **20 of 20** |
-| `real_car_check --real-course` | **2 of 2** |
+| `real_car_check --real-course` | **4 of 4** |
 | `real_car_check --delays 0 6 8` (generic car, 3 tracks x 2 mats) | **17 of 18** |
 | Simulator car, 3 tracks x 3 mats, delay 1 and 7 frames, 40 s | **18 of 18** |
 
-Clean means: never off the lane and never standing still for more than 1.5 s. The two `real_car_check` rows were repeated with the final version and the steering limits 40/216.
+Clean means: never off the lane and never standing still for more than 1.5 s. The two `real_car_check` rows were repeated with the present version (28 December) and the steering limits 40/216,
+as was the last row; the first row is from 24 December.
 
 **The one miss** is the `hairpin` track on the dark mat without any delay, which no real car has. The corner is tight enough for chance to matter, so it was driven again with four random starts each:
 without delay 3 of 4 runs were clean (2 of 4 with the old limits 64/192), with a delay of 6 frames 4 of 4, with 8 frames 3 of 4.
@@ -149,13 +189,13 @@ without delay 3 of 4 runs were clean (2 of 4 with the old limits 64/192), with a
 ## Benchmark
 
 <!-- benchmark:start -->
-_Generated by `python -m src.cli benchmark` on 2026-12-25 00:06 (Windows AMD64, Python 3.12.4), 5
+_Generated by `python -m src.cli benchmark` on 2026-12-28 19:04 (Windows AMD64, Python 3.12.4), 6
 processes at once, so a single run is faster than the FPS shown._
 
 | Metric | Result | Required |
 | :--- | ---: | ---: |
 | Real FPV videos with a track in view | **6** | — |
-| Slowest vision + control rate on them | **59 FPS** | ≥ 30 FPS |
+| Slowest vision + control rate on them | **72 FPS** | ≥ 30 FPS |
 | Mean share of frames with a usable lane | **99.4%** | — |
 | Simulator tracks | **5** | — |
 | Fewest laps in 60 s | **2** | ≥ 1 |
@@ -165,12 +205,12 @@ processes at once, so a single run is faster than the FPS shown._
 
 | Video | Mat | Frames | Vision + control FPS | Vision ms (mean / P95) | Usable lane | Mean confidence | Mean wheel change per frame (%) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `8` | light | 1455 | 59 | 15.9 / 24.5 | 99.9% | 0.98 | 2.58 |
-| `20261223_184441` | pink | 1500 | 65 | 14.4 / 19.8 | 100.0% | 1.00 | 1.68 |
-| `20261223_184814` | pink | 1500 | 65 | 14.5 / 21.4 | 100.0% | 0.99 | 1.67 |
-| `20261223_191953` | light | 1621 | 69 | 13.5 / 19.0 | 99.6% | 0.99 | 2.59 |
-| `20261223_192821` | light | 1608 | 123 | 7.5 / 11.7 | 98.0% | 0.97 | 2.77 |
-| `20261224_210751` | pink | 3288 | 147 | 6.4 / 10.0 | 98.8% | 0.97 | 2.36 |
+| `8` | light | 1455 | 72 | 13.0 / 19.6 | 99.9% | 0.98 | 2.47 |
+| `20261223_184441` | pink | 1500 | 79 | 11.8 / 17.2 | 100.0% | 1.00 | 1.55 |
+| `20261223_184814` | pink | 1500 | 82 | 11.4 / 16.6 | 100.0% | 0.99 | 1.42 |
+| `20261223_191953` | light | 1621 | 86 | 10.9 / 15.5 | 99.6% | 0.99 | 2.45 |
+| `20261223_192821` | light | 1608 | 86 | 10.9 / 15.9 | 98.0% | 0.97 | 2.72 |
+| `20261224_210751` | pink | 3288 | 153 | 6.1 / 10.7 | 98.8% | 0.97 | 2.22 |
 
 `20260629103348` shows a bare floor without a track. The detector falsely reported a lane on 50.0% of its 1505 frames (see the limits above). It is left out of the averages.
 
@@ -192,11 +232,11 @@ Overlay frames (yellow = detected centreline, cyan = lane borders, orange = the 
 
 | Track | Mat | Car | Laps | Off the lane | Distance / lap (m) | CTE RMSE (cm) | Worst CTE / half lane (cm) | Vision + control FPS |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `oval` | dark_mat | simulator car | **3** | **0** | 30.5 / 8.2 | 1.6 | 3.7 / 14 | 124 |
-| `s_curve` | white_board | simulator car | **3** | **0** | 28.8 / 9.0 | 2.2 | 4.7 / 14 | 112 |
-| `hairpin` | dark_mat | simulator car | **2** | **0** | 27.8 / 11.6 | 2.7 | 6.9 / 14 | 123 |
-| `pink_course` | pink_mat | measured real car | **2** | **0** | 14.8 / 7.3 | 5.2 | 13.0 / 14 | 110 |
-| `pink_loop` | pink_mat | measured real car | **4** | **0** | 25.0 / 5.6 | 3.0 | 8.2 / 14 | 111 |
+| `oval` | dark_mat | simulator car | **3** | **0** | 30.5 / 8.2 | 1.6 | 3.7 / 14 | 109 |
+| `s_curve` | white_board | simulator car | **3** | **0** | 28.8 / 9.0 | 2.2 | 4.7 / 14 | 99 |
+| `hairpin` | dark_mat | simulator car | **2** | **0** | 27.8 / 11.6 | 2.7 | 6.9 / 14 | 109 |
+| `pink_course` | pink_mat | measured real car | **2** | **0** | 15.1 / 7.3 | 4.8 | 12.5 / 14 | 98 |
+| `pink_loop` | pink_mat | measured real car | **4** | **0** | 24.4 / 5.6 | 3.3 | 8.8 / 14 | 99 |
 
 ![Simulator races](assets/bench_sim_traces.png)
 

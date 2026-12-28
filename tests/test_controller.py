@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import csv
+import math
 from pathlib import Path
 from typing import NamedTuple
 
@@ -113,9 +115,12 @@ class Frame(NamedTuple):
     stable: float        # wheel of the version that drove these tracks for a minute without leaving the lane
 
 
-def _recorded(run: str) -> dict[int, Frame]:
+def _recorded(run: str, kp: float | None = None) -> dict[int, Frame]:
     """The detector's signals of a real run through the real car's driver."""
-    ctrl, out = build_controller(load_config().control, live=True), {}
+    cfg = load_config().control
+    if kp is not None:
+        cfg.live_r_kp, cfg.live_r_prog = kp, 0.7
+    ctrl, out = build_controller(cfg, live=True), {}
     with (Path(__file__).parent / "data" / "corner_signals.csv").open(newline="") as fh:
         for r in csv.DictReader(fh):
             if r["run"] == run:
@@ -132,15 +137,19 @@ def _recorded(run: str) -> dict[int, Frame]:
     return out
 
 
-@pytest.mark.parametrize("run,first,last", [
-    ("214223_a", 165, 200),  # f181: the inner border has just left the picture, the corner is still ahead
-    ("214223_b", 560, 626),  # f610: the lock ends at f607 and must not come back
-    ("214321", 440, 530),    # f478: not before f482; f509: released, not held on until the car is across the lane
+@pytest.mark.parametrize("run,first,last,early", [
+    ("214223_a", 165, 200, {170, 171}),  # f181: the inner border has just left the picture, the corner is still ahead
+    ("214223_b", 560, 626, set()),  # f610: the lock ends at f607 and must not come back
+    ("214321", 440, 530, {475, 476, *range(517, 525)}),    # f478: not before f482; f509: released, not held on until the car is across the lane
 ])
-def test_approach_and_exit_drive_like_the_stable_version(run: str, first: int, last: int) -> None:
-    out = _recorded(run)
+def test_approach_and_exit_drive_like_the_stable_version(run: str, first: int, last: int, early: set[int]) -> None:
+    """``early``: there it steered right beside the inner border with the lane still straight on or to the left."""
+    out = _recorded(run, kp=75.0)  # the gain the stable wheel was recorded with: this compares the corner logic
     for f in range(first, last + 1):
-        assert out[f].wheel == pytest.approx(out[f].stable, abs=1.0), f"frame {f}"
+        if f in early:
+            assert out[f].wheel < out[f].stable, f"frame {f}"
+        else:
+            assert out[f].wheel == pytest.approx(out[f].stable, abs=1.0), f"frame {f}"
 
 
 def test_no_full_lock_before_the_corner_and_prompt_release_after_it() -> None:
@@ -208,3 +217,88 @@ def test_does_not_steer_out_of_a_sharp_apex() -> None:
     for look in (-0.3, -0.2, -0.1, 0.0):
         cmd = ctrl.compute(_det(-0.7, look, 0.0, 0.95), DT)
     assert ctrl._lock_dir == 0 and cmd.wheel >= 50.0
+
+
+# ---------------------------------------------------------------- steady straights, unbroken hairpins (28 Dec 2026)
+
+
+def _weave(gain: float, delay_s: float, kp: float | None = None) -> float:
+    """A car 28 mm off the middle of a straight lane, its wheels answering ``delay_s`` late: how far the wheel
+    (signed %) still swings after four seconds. ``gain`` scales the steering bytes (1 = 40..216)."""
+    cfg = load_config().control
+    if kp is not None:
+        cfg.live_r_kp, cfg.live_r_prog = kp, 0.7
+    ctrl, y, heading, late = build_controller(cfg, live=True), 0.028, 0.0, []
+    queue = [0.0] * round(delay_s / 0.04)
+    for i in range(225):
+        near = max(-1.0, min(1.0, -(y / 0.045 + 0.9 * heading)))
+        look = max(-1.0, min(1.0, -(0.4 * y / 0.045 + heading)))
+        signed = (ctrl.compute(_det(near, look), 0.04).wheel - 50.0) * 2.0
+        queue.append(max(-1.0, min(1.0, signed / 100.0 * gain)))
+        wheel = queue.pop(0)
+        for _ in range(4):  # 25 cm/s, full lock = 11.5 cm radius
+            heading += 0.25 * wheel / 0.115 * 0.01
+            y += 0.25 * math.sin(heading) * 0.01
+        if i >= 100:
+            late.append(abs(signed))
+    return max(late)
+
+
+@pytest.mark.parametrize("delay_s", [0.24, 0.28, 0.32])
+def test_no_weaving_on_a_straight_with_the_cars_delay(delay_s: float) -> None:
+    assert _weave(1.0, delay_s) < 5.0  # (percent of full lock, and still fading)
+
+
+def test_steering_range_and_gain_that_made_the_car_weave() -> None:
+    hw = load_config().hardware
+    assert (hw.steering_min_byte, hw.steering_max_byte) == (40, 216)
+    assert _weave(1.45, 0.24, kp=75.0) > 50.0  # 0..255 with the old gain: from lock to lock
+
+
+def _in_right_lock() -> RacingController:
+    ctrl = build_controller(ControlConfig(), live=True)
+    _drive(ctrl, _det(), 5)
+    _drive(ctrl, _det(0.5, 0.9, 0.8), 30)  # 1 s: past the least time of a lock
+    assert ctrl._lock_dir == 1
+    return ctrl
+
+
+def test_doubtful_sighting_neither_ends_a_hairpin_nor_turns_the_car_the_other_way() -> None:
+    ctrl = _in_right_lock()
+    for _ in range(6):
+        assert ctrl.compute(_det(-0.8, -0.75, conf=0.35), DT).wheel == pytest.approx(100.0)
+        assert ctrl._lock_dir == 1
+    _drive(ctrl, _det(-0.1, 0.0, conf=1.0), 3)  # a clear straight lane ends it at once
+    assert ctrl._lock_dir == 0
+
+
+def test_doubtful_sightings_cannot_hold_a_lock_for_ever() -> None:
+    ctrl = _in_right_lock()
+    _drive(ctrl, _det(0.0, 0.0, conf=0.35), 50)
+    assert ctrl._lock_dir == 0
+
+
+def test_lane_lost_in_a_lock_stops_after_the_short_hold() -> None:
+    ctrl = _in_right_lock()
+    assert _drive(ctrl, _det(found=False), 11).speed > 0.0
+    assert _drive(ctrl, _det(found=False), 3).speed == 0.0
+
+
+def test_no_commit_beside_the_inner_border_before_the_lane_leans_in() -> None:
+    for look, wall, commits in ((-0.05, True, False), (0.20, True, True), (-0.05, False, True)):
+        ctrl = build_controller(ControlConfig(), live=True)
+        _drive(ctrl, _det(-0.1, look), 5)
+        ctrl.compute(_det(-0.1, look, 0.5, wall=wall), DT)
+        assert (ctrl.state == "COMMIT") is commits
+
+
+def test_every_mode_builds_the_same_driver() -> None:
+    """The CLI and the web app must not differ in what they hand to the driver."""
+    root, seen = Path(__file__).parents[1], {}
+    for name in ("web/server.py", "src/cli.py"):
+        for node in ast.walk(ast.parse((root / name).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "build_controller":
+                assert [ast.unparse(a) for a in node.args] == ["cfg.control"]
+                assert {k.arg for k in node.keywords} <= {"live"}
+                seen[name] = seen.get(name, 0) + 1
+    assert seen.keys() == {"web/server.py", "src/cli.py"}
