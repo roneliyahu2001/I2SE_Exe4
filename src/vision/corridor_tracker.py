@@ -184,6 +184,7 @@ class CorridorLaneDetector(LaneDetector):
         self.f_offset = SignalFilter(0.65, 0.35)
         self.f_look = SignalFilter(0.55, 0.35)
         self.f_curv = SignalFilter(0.75, 0.30, release=0.30)
+        self._outer_line: Optional[tuple[int, np.ndarray]] = None  # outer border followed last: (bend, (row, x))
         self._bend_dir = 0      # bend the car is in (last clear turn cue), forgotten when dashes are followed
         self._uturn_dir = 0
         self._uturn_left = 0
@@ -459,7 +460,7 @@ class CorridorLaneDetector(LaneDetector):
         row_list = rows.tolist()
         for i, x in sorted(seeds.values(), key=lambda s: abs(s[1] - ref) + 2.0 * s[0])[:4]:
             tried.append(self._on_mat(tracker.trace_from(row_list, crossings, i, x)))
-        good = [t for t in tried if self._trace_ok(t, fresh)]
+        good = [t for t in tried if self._trace_ok(t, fresh) and (fresh or not self._swaps_border(t))]
         if not fresh and self._trust > 0:  # the lane cannot jump sideways: that is a neighbour, or a fork
             near = [t for t in good if t is tried[0] or abs(
                 t.rows[0].center - float(np.interp(t.rows[0].row, prev[::-1, 0], prev[::-1, 1]))
@@ -565,6 +566,19 @@ class CorridorLaneDetector(LaneDetector):
             if len(ys) and geo.hl(float(ys[0])) + geo.hr(float(ys[0])) >= self.focal / reach:
                 return True
         return False
+
+    def _swaps_border(self, trace: Trace) -> bool:
+        """Is the outer border of the present bend, followed until now, suddenly the lane's inner one? It cannot be:
+        a mark printed on the mat outside the lane passed for a dash. Two dashes in a row are a lane again."""
+        if self._outer_line is None or len(trace.dash_labels) >= 2:
+            return False
+        d, line = self._outer_line
+        inner = [(t.row, x) for t in trace.rows for x in ((t.right if d > 0 else t.left),) if x is not None]
+        if not inner:
+            return False
+        geo = self._tracker.geometry
+        off = [abs(x - float(np.interp(r, line[:, 0], line[:, 1]))) / max(24.0, geo.hl(r)) for r, x in inner]
+        return float(np.median(off)) <= 0.5
 
     def _on_outer_border(self, trace: Optional[Trace]) -> bool:
         """The acquired lane is followed along the long border on the outside of the present bend."""
@@ -978,7 +992,13 @@ class CorridorLaneDetector(LaneDetector):
         self._strong_streak = self._strong_streak + 1 if strong else 0
         self._weak_frames = 0 if strong else self._weak_frames + 1
         # A tight bend shows nothing but its outer border for seconds: that border is lane evidence
-        self._bend_frames = self._bend_frames + 1 if self._real and self._on_outer_border(trace) else 0
+        along = self._real and self._on_outer_border(trace)
+        self._bend_frames = self._bend_frames + 1 if along else 0
+        if trace is not None:
+            side = "left" if self._bend_dir > 0 else "right"
+            self._outer_line = (self._bend_dir, np.array(
+                [(t.row, getattr(t, side)) for t in reversed(trace.rows) if getattr(t, side) is not None]
+            )) if along and not trace.n_true_dash_rows else None
         if 0 < self._bend_frames <= int(getattr(c, "weak_bend_frames", 150)):
             self._weak_frames = 0
         if self._strong_streak >= 3:

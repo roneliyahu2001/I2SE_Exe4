@@ -141,7 +141,7 @@ class RacingController(Controller):
         wall = {1: detection.inner_wall_right, -1: detection.inner_wall_left}
         apex = self._sharp_apex(near, look, end, wall)
         lock = self._corner_lock(near, look, cue, apex, wall, dt, detection.detection_mode == "dash",
-                                 {1: detection.outer_ahead_right, -1: detection.outer_ahead_left})
+                                 {1: detection.outer_ahead_right, -1: detection.outer_ahead_left}, detection.confidence)
         w = self._p("r_near_weight", 0.5)
         e = _median3(self._e_buf, w * near + (1.0 - w) * look)  # the middle of the lane, always
         zone, bleed, i_max = self._p("r_int_zone", 0.25), self._p("r_int_bleed_s", 0.5), self._p("r_int_max", 0.5)
@@ -168,7 +168,7 @@ class RacingController(Controller):
         commit = self._p("r_curve_feed_from", 0.40)
         if self._spent_dir and cue * self._spent_dir < commit:
             self._spent_dir = 0
-        curv = self._veto(self._held_curvature(cue, look, dt), near, look, end)
+        curv = self._veto(self._held_curvature(cue, look, dt), near, look, end, wall)
         committed = abs(curv) >= commit
         feed = 0.0
         if committed:
@@ -240,7 +240,7 @@ class RacingController(Controller):
         return 0
 
     def _corner_lock(self, near: float, look: float, cue: float, apex: int, wall: dict[int, bool],
-                     dt: float, dashes: bool = True, facing: dict[int, bool] | None = None) -> int:
+                     dt: float, dashes: bool = True, facing: dict[int, bool] | None = None, conf: float = 1.0) -> int:
         """Direction of the full-lock latch (+1 right, -1 left, 0 none)."""
         on = self._p("r_lock_look", 0.45)
         if on <= 0.0:
@@ -274,6 +274,10 @@ class RacingController(Controller):
         least = self._p("r_lock_min_s", 0.0)
         guarded = bool(d) and self._lock_fresh and not self._lock_early and least > 0.0 and (
             self._full_time < least if full == d else self._lock_age < 0.25)
+        # Half way round a hairpin the lane is hardly in view, and what is seen may be a mark beside it: a doubtful
+        # sighting neither ends this turn nor starts one the other way (a lane not seen at all still stops the car).
+        if d and conf < self._p("r_lock_sure", 0.0) and self._full_time < self._p("r_lock_sure_s", 2.0):
+            guarded, armed = True, armed and lead == d
         ahead = look * d + inside * max(0.0, -near * d)
         out = ahead < self._p("r_lock_release", 0.40) and not guarded
         # Half way round a hairpin only borders are in view and the lane ahead can look straight for a moment:
@@ -321,7 +325,8 @@ class RacingController(Controller):
             return cue
         return self._hold_dir * self._hold_level
 
-    def _veto(self, curv: float, near: float, look: float, end: float = 0.0) -> float:
+    def _veto(self, curv: float, near: float, look: float, end: float = 0.0,
+              wall: dict[int, bool] | None = None) -> float:
         """0 for a turn cue that the lane itself contradicts."""
         if curv == 0.0:
             return curv
@@ -333,6 +338,9 @@ class RacingController(Controller):
         if away or path or (side > 0.0 and min(off, ahead) <= -side):
             if self._hold_dir == d:
                 self._hold_left = 0.0
+            return 0.0
+        # Beside the inner border the corner has not begun until the lane ahead leans into it (the cue is kept).
+        if wall and wall.get(d) and ahead < self._p("r_commit_wall_look", -1.0):
             return 0.0
         return curv
 
